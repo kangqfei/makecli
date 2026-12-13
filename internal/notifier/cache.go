@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 encoding/json、os、path/filepath、strings、time；依赖 internal/config 的 Dir 与 ReplaceFile（平台感知的原子替换）
- * [OUTPUT]: 对外提供（包内）cacheData 类型与 readCache/writeCache/cachePath/cleanStaleTemps，及 expired 方法
- * [POS]: internal/notifier 的本地缓存层，持久化最近一次 GitHub 检测结果，供 Start/Finish 消费
+ * [OUTPUT]: 对外提供 RecordLatest；包内 cacheData 类型与 readCache/writeCache/cachePath/cleanStaleTemps，及 expired 方法
+ * [POS]: internal/notifier 的本地缓存层，持久化最近一次 GitHub 检测结果，后台及手动检查共用
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 
@@ -18,14 +18,19 @@ import (
 )
 
 // cacheData 是 update-check.json 的结构。
-// Channel 标记检测结果所属通道：跨通道缓存视为不可用（Start 触发刷新、
-// shouldNotify 短路）。旧版二进制写的缓存无此字段 → 空串与任何通道不匹配，
+// Channel 标记检测结果所属通道：跨通道缓存由 Start 丢弃并刷新。
+// 旧版二进制写的缓存无此字段 → 空串与任何通道不匹配，
 // 触发一次刷新后自愈，无需迁移逻辑。
 type cacheData struct {
 	CheckedAt     time.Time `json:"checked_at"`
 	LatestVersion string    `json:"latest_version"`
 	HTMLURL       string    `json:"html_url"`
 	Channel       string    `json:"channel"`
+}
+
+// RecordLatest 让手动检查发现的版本立即对后续命令可见。缓存不可写时检查仍有效。
+func RecordLatest(channel, tag, url string) {
+	_ = writeCache(cacheData{CheckedAt: time.Now(), Channel: channel, LatestVersion: tag, HTMLURL: url})
 }
 
 // cacheFileName 缓存文件名

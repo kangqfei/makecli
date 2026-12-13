@@ -1,6 +1,6 @@
 /**
- * [INPUT]: 依赖 net/http、time、archive/tar、archive/zip、compress/gzip、encoding/json、github.com/Masterminds/semver/v3；依赖同包 checksum.go 的 fetchChecksums/verifyChecksum 做完整性校验、install_method.go 的 detectInstallMethod/applyViaPackageManager 做安装方式分流
- * [OUTPUT]: 对外提供 CheckLatest / ListReleases / NormalizeTag / GetRelease / CompareVersions / Apply 函数、Release / Asset 结构体
+ * [INPUT]: 依赖 net/http、regexp、time、archive/tar、archive/zip、compress/gzip、encoding/json、github.com/Masterminds/semver/v3；依赖同包 checksum.go 的 fetchChecksums/verifyChecksum 做完整性校验、install_method.go 的 detectInstallMethod/applyViaPackageManager 做安装方式分流
+ * [OUTPUT]: 对外提供 CheckLatest / ListReleases / NormalizeTag / GetRelease / BaseVersion / CompareVersions / Apply 函数、Release / Asset 结构体
  * [POS]: internal/update 的核心引擎，被 cmd/update.go 消费；Apply 先按安装方式分流（npm/pnpm 安装交还包管理器），裸二进制在替换前强制 SHA-256 校验（fail-closed）
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -518,21 +519,15 @@ func SetAPIBaseURLForTest(url string) string {
 	return old
 }
 
-// isNewer 使用 semver 比较版本，DEV 版本视为始终可更新
+// git describe --tags --always --dirty 的提交距离在 semver 中会被当成预发布段。
+// 只识别 Make 发布标签后的构建后缀，保留 beta.N 参与排序。
+var describeVersion = regexp.MustCompile(`^(v?[0-9]+\.[0-9]+\.[0-9]+(?:-beta\.[0-9]+)?)(?:-[0-9]+-g[0-9a-f]+(?:-dirty)?|-dirty)$`)
+
+// BaseVersion 返回检查更新时使用的基准标签。展示和显式指定版本安装仍用完整版本。
+func BaseVersion(current string) string {
+	return describeVersion.ReplaceAllString(current, "$1")
+}
+
 func isNewer(current, remote string) bool {
-	remote = strings.TrimPrefix(remote, "v")
-	current = strings.TrimPrefix(current, "v")
-
-	cur, err := semver.NewVersion(current)
-	if err != nil {
-		// DEV 或非法版本，视为始终可更新
-		return true
-	}
-
-	rem, err := semver.NewVersion(remote)
-	if err != nil {
-		return false
-	}
-
-	return rem.GreaterThan(cur)
+	return CompareVersions(remote, BaseVersion(current)) > 0
 }

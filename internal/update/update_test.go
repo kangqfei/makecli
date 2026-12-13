@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 testing、net/http/httptest、encoding/json
  * [OUTPUT]: 对外提供 update 包的单元测试
- * [POS]: internal/update 的测试文件，覆盖版本比较、asset 匹配、API 调用
+ * [POS]: internal/update 的测试文件，覆盖本地构建与发布版本比较、asset 匹配、API 调用
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 
@@ -28,12 +28,16 @@ func TestIsNewer(t *testing.T) {
 		want    bool
 	}{
 		{"1.0.0", "v1.0.1", true},
+		{"v0.5.23-2-g1f8d604", "v0.5.24", true},
+		{"v0.5.24-1-gd6eba8c-dirty", "v0.5.24", false},
+		{"v0.5.24-dirty", "v0.5.24", false},
+		{"v0.5.24-beta.1-2-g1f8d604", "v0.5.24-beta.2", true},
 		{"1.0.0", "v1.0.0", false},
 		{"1.0.1", "v1.0.0", false},
 		{"v2.0.0", "v3.0.0", true},
-		{"DEV", "v1.0.0", true},       // DEV 始终可更新
-		{"invalid", "v1.0.0", true},   // 非法版本始终可更新
-		{"1.0.0", "invalid", false},   // 远程版本非法则不更新
+		{"DEV", "v1.0.0", true},     // DEV 始终可更新
+		{"invalid", "v1.0.0", true}, // 非法版本始终可更新
+		{"1.0.0", "invalid", false}, // 远程版本非法则不更新
 	}
 
 	for _, tt := range tests {

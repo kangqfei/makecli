@@ -29,6 +29,12 @@ git -C $(brew --repo qfeius/makecli) pull && brew upgrade makecli
 ```
 npm 安装的 makecli 执行 `makecli update` 时会自动委托给 `npm install -g @qfeius/makecli@<版本>`（pnpm 安装则委托 `pnpm add -g`），不会绕过包管理器原地替换二进制。
 
+## 自动更新提示
+
+`makecli app list` 等命令发现新版本时，终端会在结果末尾显示当前版本、可用版本和升级命令。通过管道或 Agent 调用时，JSON 对象中的 `_notice.update` 包含同样的信息。Agent 可读取 `_notice.update.message` 向用户转述提示。
+
+默认每 24 小时检查一次。首次运行、缓存过期或切换通道时，版本检查与命令并行，输出前最多等 1 秒。运行 `makecli update --check` 可立即检查并刷新缓存。用 `makecli settings set check-for-updates false` 关闭自动提示。
+
 ## 发布通道（stable / beta）
 
 makecli 二进制与已安装的 Make platform skills 共用两个发布通道：

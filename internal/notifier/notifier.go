@@ -1,7 +1,7 @@
 /**
- * [INPUT]: 依赖 os、time；依赖 github.com/mattn/go-isatty、internal/build 的 Version、internal/config 的 LoadSettings、internal/update 的 CheckLatest
+ * [INPUT]: 依赖 os、sync、sync/atomic、time；依赖 github.com/mattn/go-isatty、internal/build 的 Version、internal/config 的 LoadSettings、internal/update 的 CheckLatest
  * [OUTPUT]: 对外提供 Notifier 类型、Start(cmdName)、(*Notifier).Finish；包内 isStderrTTY 钩子
- * [POS]: internal/notifier 的编排入口，被 cmd.Execute 在命令头尾钩入：Start 读缓存过判定链写 pending（零网络）、缓存过期或跨通道再起 goroutine 按通道刷新并重写 pending（失败也落盘退避标记 + 清扫孤儿 temp）；Finish 收尾把 pending 渲染到 stderr（仅 TTY）；channelOf 对未知通道值 fail-safe 回退 stable
+ * [POS]: 命令启动时读缓存并按需异步刷新，JSON 输出与 Finish 共享一次限时等待，失败保留同通道缓存
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 
@@ -9,6 +9,8 @@ package notifier
 
 import (
 	"os"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mattn/go-isatty"
@@ -19,7 +21,7 @@ import (
 
 const (
 	checkInterval  = 24 * time.Hour
-	finishDeadline = 250 * time.Millisecond
+	finishDeadline = time.Second
 	envEnable      = "MAKE_CLI_UPDATE_NOTIFIER"
 )
 
@@ -30,7 +32,9 @@ var isStderrTTY = func() bool {
 
 // Notifier 协调后台刷新与收尾提示
 type Notifier struct {
-	done chan struct{}
+	done    chan struct{}
+	wait    sync.Once
+	pending atomic.Pointer[Update]
 }
 
 // channelOf 从 Settings 提取通道，未知值回退 stable——notifier 侧 fail-safe
@@ -42,59 +46,61 @@ func channelOf(s config.Settings) string {
 	return config.ChannelStable
 }
 
-// Start 读缓存过判定链写入 pending（零网络，立即返回）；缓存过期或跨通道才起后台
-// goroutine 刷新，刷新落盘后再过一次判定链重写 pending。不阻塞主命令。
-// cmdName 为本次调用的顶级命令名（由 cmd 层解析传入），skipCommands 据此抑制。
+// Start 先发布本地结果，缓存过期或切换通道时与主命令并行检查。
 func Start(cmdName string) *Notifier {
 	n := &Notifier{done: make(chan struct{})}
-	pending.Store(nil)
-
+	defer active.Store(n)
 	settings, _ := config.LoadSettings()
 	channel := channelOf(settings)
-	enabled := notifierEnabled(os.Getenv(envEnable), settings.CheckForUpdates)
-	ci := os.Getenv("CI")
-	// publish 把一份缓存快照过判定链后写入 pending；启动时与刷新后各调一次
-	publish := func(c cacheData) {
-		if enabled {
-			pending.Store(pendingUpdate(build.Version, cmdName, ci, c, channel))
-		}
-	}
-
-	cache, _ := readCache()
-	publish(cache)
-	if !cache.expired(checkInterval, time.Now()) && cache.Channel == channel {
+	current := build.Version
+	if !notifierEnabled(os.Getenv(envEnable), settings.CheckForUpdates) ||
+		!shouldCheck(current, cmdName, os.Getenv("CI"), channel) {
 		close(n.done)
 		return n
 	}
 
-	go func() {
-		defer close(n.done)
-		defer func() { _ = recover() }() // 兜底 panic，绝不影响主流程
-
-		cleanStaleTemps(time.Now()) // 清扫此前 writeCache 夭折的孤儿临时文件
-
-		// 刷新失败也落盘退避标记：CheckedAt 前进、版本留空（pendingUpdate
-		// 已对空版本短路）、通道记当前（避免下次误判跨通道再刷）。否则慢/
-		// 离线机器每次命令都重新 spawn 并再付一次 finishDeadline 等待。
-		fresh := cacheData{CheckedAt: time.Now(), Channel: channel}
-		if release, _, err := update.CheckLatest(build.Version, channel == config.ChannelBeta); err == nil && release != nil {
-			fresh.LatestVersion = release.TagName
-			fresh.HTMLURL = release.HTMLURL
-		}
-		_ = writeCache(fresh)
-		publish(fresh)
-	}()
+	cache, _ := readCache()
+	if cache.Channel != channel {
+		cache = cacheData{Channel: channel}
+	}
+	n.pending.Store(pendingUpdate(current, cache))
+	if cache.expired(checkInterval, time.Now()) {
+		go n.refresh(current, cache)
+	} else {
+		close(n.done)
+	}
 	return n
 }
 
-// Finish 给后台刷新一个极短的收尾窗口，然后把待提示更新渲染到 stderr。
-// 仅 TTY 渲染：非 TTY 的 agent 从 JSON 出口的 _notice 拿同一份数据（cmd/output writeJSON）。
-func (n *Notifier) Finish() {
-	select {
-	case <-n.done:
-	case <-time.After(finishDeadline):
+func (n *Notifier) refresh(current string, cache cacheData) {
+	defer close(n.done)
+	defer func() { _ = recover() }() // 检查失败不影响主命令
+	cleanStaleTemps(time.Now())
+
+	// 网络失败时保留上次已知版本，仍记录检查时间以免每次调用都重试。
+	release, _, err := update.CheckLatest(current, cache.Channel == config.ChannelBeta)
+	if err == nil && release != nil && release.TagName != "" {
+		cache.LatestVersion = release.TagName
+		cache.HTMLURL = release.HTMLURL
+		n.pending.Store(pendingUpdate(current, cache))
 	}
-	if u := Pending(); u != nil && isStderrTTY() {
+	RecordLatest(cache.Channel, cache.LatestVersion, cache.HTMLURL)
+}
+
+// result 在首次输出前给后台刷新一次收尾机会，Finish 不重复等待。
+func (n *Notifier) result() *Update {
+	n.wait.Do(func() {
+		select {
+		case <-n.done:
+		case <-time.After(finishDeadline):
+		}
+	})
+	return n.pending.Load()
+}
+
+// Finish 仅在终端渲染文本，非 TTY 的 agent 从 JSON 的 _notice 获取提示。
+func (n *Notifier) Finish() {
+	if u := n.result(); u != nil && isStderrTTY() {
 		renderNotice(os.Stderr, u)
 	}
 }

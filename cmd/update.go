@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 依赖 github.com/spf13/cobra、internal/update、internal/build、internal/config（通道常量）、internal/skillsync；client.go 的 resolveChannel
+ * [INPUT]: 依赖 github.com/spf13/cobra、internal/update、internal/build、internal/config（通道常量）、internal/notifier（同步检测缓存）、internal/skillsync；client.go 的 resolveChannel
  * [OUTPUT]: 对外提供 newUpdateCmd 函数；包内 runUpdateCheck / changelogFileURL / channelSuffix / hintBetaAboveStable
  * [POS]: cmd 模块的 update 子命令，从 GitHub Releases 自更新二进制；
  *        无 arg 走 latest 流程（按 [settings] channel 选通道：stable 走 /releases/latest、beta 走列表取 semver 最高），有 arg 走指定版本流程；降级需 --force；DEV 版本跳过比较；
@@ -17,6 +17,7 @@ import (
 
 	"github.com/qfeius/makecli/internal/build"
 	"github.com/qfeius/makecli/internal/config"
+	"github.com/qfeius/makecli/internal/notifier"
 	"github.com/qfeius/makecli/internal/skillsync"
 	"github.com/qfeius/makecli/internal/update"
 	"github.com/spf13/cobra"
@@ -73,6 +74,7 @@ func runUpdateCheck(cmd *cobra.Command, currentVersion string) error {
 	if err != nil {
 		return err
 	}
+	notifier.RecordLatest(channel, release.TagName, release.HTMLURL)
 
 	out := cmd.OutOrStdout()
 	if !newer {
@@ -113,6 +115,7 @@ func runUpdateLatest(cmd *cobra.Command, currentVersion string, skipSkills bool)
 	if err != nil {
 		return err
 	}
+	notifier.RecordLatest(channel, release.TagName, release.HTMLURL)
 
 	if !newer {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Already up to date (%s)%s\n", release.TagName, channelSuffix(channel))

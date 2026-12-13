@@ -1,6 +1,6 @@
 /**
- * [INPUT]: 依赖 cmd 包内的 runUpdate / runUpdateCheck / applyFunc（白盒），internal/update 的 Release 类型 + SetAPIBaseURLForTest，internal/build 的 Version
- * [OUTPUT]: 覆盖 update 子命令决策逻辑（含 --check），已是最新测试隔离本机更新通道配置
+ * [INPUT]: 依赖 cmd 包内的 runUpdate / runUpdateCheck / applyFunc（白盒），internal/update 的 Release 类型 + SetAPIBaseURLForTest，internal/build 的 Version、internal/notifier 的 Start 与 Pending
+ * [OUTPUT]: 覆盖 update 子命令决策逻辑（含 --check 同步检测缓存），已是最新测试隔离本机更新通道配置
  * [POS]: cmd 模块 update.go 的配套测试，applyFunc 钩子打桩避免真实替换二进制
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -21,6 +21,7 @@ import (
 
 	"github.com/qfeius/makecli/internal/build"
 	"github.com/qfeius/makecli/internal/config"
+	"github.com/qfeius/makecli/internal/notifier"
 	"github.com/qfeius/makecli/internal/skillsync"
 	"github.com/qfeius/makecli/internal/update"
 	"github.com/spf13/cobra"
@@ -409,6 +410,11 @@ func TestRunUpdate_SkipSkillsPassesSkipOption(t *testing.T) {
 // ----------------------------------------------------------------------
 
 func TestRunUpdateCheck_UpdateAvailable(t *testing.T) {
+	t.Setenv(config.EnvConfigDir, t.TempDir())
+	t.Setenv("CI", "")
+	t.Setenv("MAKE_CLI_UPDATE_NOTIFIER", "true")
+	setPendingUpdate(t, nil)
+	notifier.RecordLatest(config.ChannelStable, "v0.3.4", "")
 	setBuildVersion(t, "0.3.4")
 	cleanup := mockReleaseServer(t, 0, update.Release{
 		TagName: "v0.3.6",
@@ -443,6 +449,10 @@ func TestRunUpdateCheck_UpdateAvailable(t *testing.T) {
 	}
 	if len(*syncCalls) != 0 {
 		t.Fatalf("--check must not sync skills, got calls: %+v", *syncCalls)
+	}
+	notifier.Start("app")
+	if u := notifier.Pending(); u == nil || u.Latest != "0.3.6" {
+		t.Fatalf("notice after --check = %+v", u)
 	}
 }
 

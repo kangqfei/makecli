@@ -1,6 +1,6 @@
 /**
- * [INPUT]: 依赖 notifier 包内 Start / Finish / Pending / SetPendingForTest / isStderrTTY（白盒）；internal/build、internal/update 的测试钩子
- * [OUTPUT]: 覆盖后台刷新落盘、新鲜缓存跳过、pending 发布（缓存即时 / 刷新后 / 抑制态）、Finish 收尾不阻塞与仅 TTY 渲染的单元测试
+ * [INPUT]: 依赖 testing/synctest、notifier 包内 Start / Finish / Pending / result / isStderrTTY（白盒）；internal/build、internal/update 的测试钩子
+ * [OUTPUT]: 覆盖后台刷新落盘、新鲜缓存跳过、pending 发布（缓存即时 / 刷新后 / 抑制态）、JSON 与 Finish 共用等待窗口与仅 TTY 渲染的单元测试
  * [POS]: internal/notifier 模块 notifier.go 的配套测试，用 httptest 隔离网络
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/qfeius/makecli/internal/build"
@@ -25,6 +26,8 @@ import (
 
 func setBuildVersion(t *testing.T, v string) {
 	t.Helper()
+	t.Setenv("CI", "")
+	t.Setenv(envEnable, "true")
 	old := build.Version
 	build.Version = v
 	t.Cleanup(func() { build.Version = old })
@@ -151,14 +154,12 @@ func TestStartRefreshesOnChannelSwitch(t *testing.T) {
 
 func TestFinishDisabledDoesNotBlock(t *testing.T) {
 	t.Setenv("MAKE_CLI_CONFIG_DIR", t.TempDir())
-	t.Setenv("MAKE_CLI_UPDATE_NOTIFIER", "false")
 	setBuildVersion(t, "1.0.0")
+	t.Setenv("MAKE_CLI_UPDATE_NOTIFIER", "false")
 	setTTY(t, true)
 	_ = writeCache(cacheData{CheckedAt: time.Now(), LatestVersion: "v2.0.0"})
 
-	n := &Notifier{done: make(chan struct{})}
-	close(n.done)
-
+	n := Start("app")
 	done := make(chan struct{})
 	go func() { n.Finish(); close(done) }()
 	select {
@@ -192,7 +193,6 @@ func captureStderr(t *testing.T, fn func()) string {
 // 新鲜且更新的缓存：Start 零网络即写入 pending，不起 goroutine
 func TestStartPublishesPendingFromCache(t *testing.T) {
 	t.Setenv("MAKE_CLI_CONFIG_DIR", t.TempDir())
-	t.Setenv("CI", "") // GitHub Actions 自带 CI=true，会让判定链短路
 	setBuildVersion(t, "1.0.0")
 	if err := writeCache(cacheData{CheckedAt: time.Now(), LatestVersion: "v2.0.0", HTMLURL: "https://example.com/r", Channel: config.ChannelStable}); err != nil {
 		t.Fatal(err)
@@ -211,7 +211,6 @@ func TestStartPublishesPendingFromCache(t *testing.T) {
 // 过期缓存：后台刷新落盘后重写 pending
 func TestStartPublishesPendingAfterRefresh(t *testing.T) {
 	t.Setenv("MAKE_CLI_CONFIG_DIR", t.TempDir())
-	t.Setenv("CI", "")
 	setBuildVersion(t, "1.0.0")
 	mockLatest(t, "v2.0.0")
 
@@ -228,7 +227,6 @@ func TestStartLeavesPendingNilWhenSuppressed(t *testing.T) {
 	seed := func(t *testing.T) {
 		t.Helper()
 		t.Setenv("MAKE_CLI_CONFIG_DIR", t.TempDir())
-		t.Setenv("CI", "") // 让子测试只受 disabled / skipCommands 影响，不被 CI 门槛遮蔽
 		setBuildVersion(t, "1.0.0")
 		if err := writeCache(cacheData{CheckedAt: time.Now(), LatestVersion: "v2.0.0", Channel: config.ChannelStable}); err != nil {
 			t.Fatal(err)
@@ -243,6 +241,15 @@ func TestStartLeavesPendingNilWhenSuppressed(t *testing.T) {
 			t.Fatal("disabled notifier must leave pending nil")
 		}
 	})
+	t.Run("ci", func(t *testing.T) {
+		seed(t)
+		t.Setenv("CI", "true")
+		n := Start("app")
+		<-n.done
+		if Pending() != nil {
+			t.Fatal("CI must leave pending nil")
+		}
+	})
 	t.Run("skip command", func(t *testing.T) {
 		seed(t)
 		n := Start("update")
@@ -255,16 +262,28 @@ func TestStartLeavesPendingNilWhenSuppressed(t *testing.T) {
 
 // TTY 是 stderr 渲染唯一的门槛：同一份 pending，非 TTY 静默、TTY 打印
 func TestFinishRendersOnlyOnTTY(t *testing.T) {
-	old := SetPendingForTest(newUpdate("1.0.0", "v2.0.0", ""))
-	t.Cleanup(func() { SetPendingForTest(old) })
-
 	for _, tty := range []bool{false, true} {
 		setTTY(t, tty)
 		n := &Notifier{done: make(chan struct{})}
+		n.pending.Store(newUpdate("1.0.0", "v2.0.0", ""))
 		close(n.done)
 		out := captureStderr(t, n.Finish)
 		if got := strings.Contains(out, "1.0.0 → 2.0.0"); got != tty {
 			t.Errorf("tty=%v: rendered=%v; stderr:\n%s", tty, got, out)
 		}
 	}
+}
+
+func TestResultAndFinishShareDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := &Notifier{done: make(chan struct{})}
+		start := time.Now()
+		if u := n.result(); u != nil {
+			t.Fatalf("unexpected notice: %+v", u)
+		}
+		n.Finish()
+		if elapsed := time.Since(start); elapsed != finishDeadline {
+			t.Fatalf("total wait = %v, want %v", elapsed, finishDeadline)
+		}
+	})
 }

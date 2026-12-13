@@ -1,6 +1,6 @@
 /**
- * [INPUT]: 依赖 fmt、io、regexp、strconv、strings；依赖 github.com/Masterminds/semver/v3、internal/config 的通道常量、internal/update 的 CompareVersions
- * [OUTPUT]: 对外提供（包内）notifierEnabled / versionInChannel / pendingUpdate / renderNotice 与 skipCommands 表
+ * [INPUT]: 依赖 fmt、io、regexp、strconv、strings；依赖 github.com/Masterminds/semver/v3、internal/config 的通道常量、internal/update 的 BaseVersion、CompareVersions
+ * [OUTPUT]: 对外提供（包内）notifierEnabled / shouldCheck / versionInChannel / pendingUpdate / renderNotice 与 skipCommands 表
  * [POS]: internal/notifier 的判定与渲染层，被 notifier.go 的 Start（判定）与 Finish（渲染）编排
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -43,9 +43,7 @@ func notifierEnabled(envVal string, cfgVal *bool) bool {
 	return true
 }
 
-// betaSegRe 匹配合法 beta 预发布段（beta.N 白名单）。git-describe 伪版本
-// （如 16-ga4765c1）与 go install 模块伪版本天然被拒——开发态构建即使切了
-// beta 通道也保持静默。
+// betaSegRe 只接受正式发布的 beta.N 预发布段。
 var betaSegRe = regexp.MustCompile(`^beta\.[0-9]+$`)
 
 // versionInChannel 判定 current 是否为 channel 内的正式发布版本。
@@ -64,25 +62,15 @@ func versionInChannel(current, channel string) bool {
 	return channel == config.ChannelBeta && betaSegRe.MatchString(pre)
 }
 
-// pendingUpdate 在「已启用」前提下判定是否有待提示的更新，任一条件不满足即 nil。
-// 不含 TTY 判定：TTY 只是 stderr 渲染的门槛（Finish），JSON 出口的 _notice 不受其约束。
-func pendingUpdate(current, cmdName, ci string, cache cacheData, channel string) *Update {
-	if !versionInChannel(current, channel) {
-		return nil
-	}
-	if ci != "" {
-		return nil
-	}
-	if cmdName == "" || skipCommands[cmdName] {
-		return nil
-	}
-	if cache.Channel != channel {
-		return nil
-	}
-	if cache.LatestVersion == "" {
-		return nil
-	}
-	if update.CompareVersions(cache.LatestVersion, current) <= 0 {
+// shouldCheck 在读取缓存或发起请求之前排除静默场景。
+func shouldCheck(current, cmdName, ci, channel string) bool {
+	return ci == "" && cmdName != "" && !skipCommands[cmdName] &&
+		versionInChannel(update.BaseVersion(current), channel)
+}
+
+// pendingUpdate 只接收当前通道的缓存。按标签比较，保留完整构建号供展示。
+func pendingUpdate(current string, cache cacheData) *Update {
+	if update.CompareVersions(cache.LatestVersion, update.BaseVersion(current)) <= 0 {
 		return nil
 	}
 	return newUpdate(current, cache.LatestVersion, cache.HTMLURL)

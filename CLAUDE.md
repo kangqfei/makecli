@@ -17,7 +17,7 @@ Go 1.25.8 + github.com/spf13/cobra + github.com/go-git/go-git/v5（app init/crea
 - `npm/` - npm 分发层（`@qfeius/makecli`）：bin/makecli.js 是主包唯一 JS——用 require.resolve 定位 `@qfeius/makecli-<platform>-<arch>` 子包内的 Go 二进制并 spawnSync 透传；build.js 读 GoReleaser 的 dist/artifacts.json 生成 6 个平台子包（携带二进制、声明 os/cpu）+ 1 个主包（optionalDependencies 精确钉住同版本子包），stdout 按发布顺序输出目录供 release.yml 逐个 `npm publish`；安装时零下载、零 postinstall，镜像与代理全由 npm 自身处理
 - `skills/` - git submodule → qfeius/make-platform-skills（超项目钉住 commit、跟踪 main，`make sync` 拉齐，发版前 /ship Step 0 自动 bump 并提交，build/test/vet/lint 均以 sync 为前置；CI/release checkout 开 submodules）；内容单一真相源，本仓库不改其文件；由根包 embed.go 嵌入，geb lint 显式 --exclude
 - `internal/skillcontent/` - 内嵌 skill 内容的读取层（`makecli skills read <skill>[/<path>]`，对齐 lark-cli skills read）：reader.go Read 作用于任意 fs.FS，解析目标 path 缺省 SKILL.md、目录则列一层、错误自带导航（未知 skill 附嵌入清单 / 未找到附顶层条目）；生产 FS 来自根包 embed.go 经 main.go 注入 cmd.SkillContentFS
-- `internal/notifier/` - 自动更新提示（读本地缓存零延迟判定写进程级 pending，过期或跨通道后台 goroutine 刷新后重写；两个消费者读同一份 pending：stderr 文本提示仅 TTY 且仅命令成功后置于末尾（对齐 gh）、`--output json` 顶层对象末尾追加 `_notice.update{current,latest,url,command,message}` 不问 TTY，对齐 lark-cli 让 agent 收到升级提示；三态开关 env MAKE_CLI_UPDATE_NOTIFIER > config [settings] > 默认开；按 [settings] channel 检查与提示，缓存带 channel 字段跨通道失效，beta.N 白名单拒 git-describe 伪版本）
+- `internal/notifier/` - 自动更新提示。检查开关按 MAKE_CLI_UPDATE_NOTIFIER > [settings] check-for-updates > 默认开解析。按通道缓存 24h，过期或切换通道时后台刷新，手动检查同步缓存。本地构建按 git describe 基准标签比较，展示完整构建号。首次输出最多等待 1s，成功命令在 TTY 的 stderr 末尾提示，JSON 顶层对象追加 `_notice.update{current,latest,url,command,message}` 供 agent 读取。
 
 - `docs/` - 按需求维护中文 AI 变更记录；运行契约和模块职责继续以现有分层文档为准
 
@@ -38,7 +38,7 @@ Go 1.25.8 + github.com/spf13/cobra + github.com/go-git/go-git/v5（app init/crea
 - `CHANGELOG.md` - 版本变更记录（Keep a Changelog 格式）；`update --check` 链接指向此文件；发版时由 /ship Step 5 从 git log 重生成并提交回 main
 - `.goreleaser.yml` - 发布流水线：多平台构建 + 自动推送 Homebrew Tap
 - `.github/workflows/release.yml` - 打 v* tag 时触发 GoReleaser 发布，随后同 job 内 `node npm/build.js` 生成包并逐个 `npm publish`，认证走 npm Trusted Publishing（OIDC，`id-token: write`，无长期 token；7 个包在 npmjs.com 各配 qfeius/makecli + release.yml 的 publisher）；beta tag → dist-tag beta，正式 → latest
-- `.github/workflows/ci.yml` - push main / PR 时运行 golangci-lint + vet + test + `node --test "npm/*.test.js"`（PR 另跑 Claude 安全扫描）
+- `.github/workflows/ci.yml` - push main / PR 时运行 golangci-lint + vet + test + `node --test "npm/*.test.js"`
 
 </config>
 

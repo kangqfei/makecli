@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 fmt、strings、sync/atomic
- * [OUTPUT]: 对外提供 Update 类型（_notice.update 的 wire 形状）、Pending 读取器、SetPendingForTest 测试钩子；包内 newUpdate 构造器与 pending 单一真相源
- * [POS]: internal/notifier 的对外契约层——进程级「待提示更新」快照，被 notifier.go 的 Start 写入（启动读缓存 + 后台刷新后各一次），被 Finish（stderr，仅 TTY）与 cmd/output writeJSON（_notice，不问 TTY）两个消费者读取
+ * [OUTPUT]: 对外提供 Update 类型（_notice.update 的 wire 形状）、Pending 读取器、SetPendingForTest 测试钩子；包内 newUpdate 构造器与当前命令的 active 指针
+ * [POS]: 更新提示契约层。JSON 输出与终端收尾共用当前命令的限时检查结果
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 
@@ -39,11 +39,23 @@ func newUpdate(current, latest, url string) *Update {
 	}
 }
 
-// pending 是进程级待提示更新的单一真相源：nil = 无更新，或已被判定链抑制。
-var pending atomic.Pointer[Update]
+// active 仅指向当前命令。超时的旧检查仍只会更新自己的 Notifier。
+var active atomic.Pointer[Notifier]
 
-// Pending 返回当前待提示的更新快照；nil 表示无。任何 JSON 出口可随时读取，零阻塞。
-func Pending() *Update { return pending.Load() }
+// Pending 供 JSON 输出在编码前获取本次命令的更新提示。
+func Pending() *Update {
+	if n := active.Load(); n != nil {
+		return n.result()
+	}
+	return nil
+}
 
-// SetPendingForTest 直接写入 pending，供跨包测试构造「有更新」场景；返回旧值便于还原。
-func SetPendingForTest(u *Update) *Update { return pending.Swap(u) }
+// SetPendingForTest 注入已完成的检查，返回旧提示便于还原。
+func SetPendingForTest(u *Update) *Update {
+	old := Pending()
+	n := &Notifier{done: make(chan struct{})}
+	n.pending.Store(u)
+	close(n.done)
+	active.Store(n)
+	return old
+}

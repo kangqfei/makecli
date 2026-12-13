@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 net/http、net/http/httptest、os、path/filepath、testing、time；复用 notifier_test.go 的 setBuildVersion/mockLatest 与 update.SetAPIBaseURLForTest
- * [OUTPUT]: 验证刷新失败退避落盘 + 孤儿临时文件清理的测试套件
+ * [OUTPUT]: 验证刷新失败按通道保留版本并退避落盘 + 孤儿临时文件清理的测试套件
  * [POS]: internal/notifier 的健壮性测试，配套 notifier.go 的 Start 退避与 cache.go 的 cleanStaleTemps
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -118,5 +118,28 @@ func TestStartCleansStaleTempsWhenExpired(t *testing.T) {
 
 	if _, err := os.Stat(stale); !os.IsNotExist(err) {
 		t.Errorf("Start should clean stale temp on expired refresh, stat err = %v", err)
+	}
+}
+
+func TestRefreshFailureKeepsOnlySameChannel(t *testing.T) {
+	setBuildVersion(t, "1.0.0")
+	mockFailingLatest(t)
+	for _, channel := range []string{"stable", "beta"} {
+		t.Run(channel, func(t *testing.T) {
+			t.Setenv("MAKE_CLI_CONFIG_DIR", t.TempDir())
+			if err := writeCache(cacheData{Channel: channel, LatestVersion: "v2.0.0"}); err != nil {
+				t.Fatal(err)
+			}
+			n := Start("app")
+			<-n.done
+			cache, err := readCache()
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := channel == "stable"
+			if cache.Channel != "stable" || (cache.LatestVersion != "") != want || (Pending() != nil) != want {
+				t.Fatalf("cache = %+v, notice = %+v", cache, Pending())
+			}
+		})
 	}
 }

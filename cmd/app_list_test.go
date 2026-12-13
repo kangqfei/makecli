@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 cmd 包内的 newAppCmd/runAppList/parseFilter，encoding/json、net/http、net/http/httptest
- * [OUTPUT]: 覆盖 app list 与 +favo 的列表请求、分页输出、过滤与错误；验证快捷命令与显式筛选等价
+ * [OUTPUT]: 覆盖 app list 首次查询时的更新提示、与 +favo 的列表请求、分页输出、过滤与错误；验证快捷命令与显式筛选等价
  * [POS]: cmd 模块 app_list.go 的配套测试，用 httptest 隔离网络、t.Setenv 隔离凭证
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -13,6 +13,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/qfeius/makecli/internal/notifier"
+	"github.com/qfeius/makecli/internal/update"
 )
 
 func TestRunAppList(t *testing.T) {
@@ -329,5 +333,53 @@ func TestAppFavoRejectsOverrides(t *testing.T) {
 		if err := cmd.Execute(); err == nil {
 			t.Fatalf("expected invalid arguments to fail: %v", args)
 		}
+	}
+}
+
+// 列表先返回、版本检查稍后完成，首次非 TTY 输出也要带上更新提示。
+func TestAppListNoticeOnFirstCall(t *testing.T) {
+	t.Setenv("MAKE_CLI_CONFIG_DIR", t.TempDir())
+	t.Setenv("CI", "")
+	t.Setenv("MAKE_CLI_UPDATE_NOTIFIER", "true")
+	saveDefaultToken(t)
+	setBuildVersion(t, "v0.5.23-2-g1f8d604")
+	stubStdoutTerminal(t, false)
+	setPendingUpdate(t, nil)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			time.Sleep(50 * time.Millisecond)
+			_, _ = w.Write([]byte(`{"tag_name":"v0.5.24"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"code":200,"data":[],"pagination":{"total":0}}`))
+	}))
+	defer srv.Close()
+	oldAPI, oldMeta := update.SetAPIBaseURLForTest(srv.URL), MetaServerURL
+	MetaServerURL = srv.URL
+	defer func() {
+		update.SetAPIBaseURLForTest(oldAPI)
+		MetaServerURL = oldMeta
+	}()
+
+	n := notifier.Start("app")
+	out := captureStdout(t, func() {
+		if err := runAppList(1, 20, outputAuto, ""); err != nil {
+			t.Error(err)
+		}
+	})
+	n.Finish()
+	var got struct {
+		Pagination struct{ Page int } `json:"pagination"`
+		Notice     struct {
+			Update notifier.Update `json:"update"`
+		} `json:"_notice"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatal(err)
+	}
+	u := got.Notice.Update
+	if got.Pagination.Page != 1 || u.Current != "0.5.23-2-g1f8d604" || u.Latest != "0.5.24" || u.Command != "makecli update" {
+		t.Fatalf("missing pagination or update notice: %s", out)
 	}
 }
