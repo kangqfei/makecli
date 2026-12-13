@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.5.25] - 2026-12-13
+
+### Bug Fixes
+
+- **notifier**: Fix missing update notices in the first `makecli app list` JSON response (#59).
+
+### Maintenance
+
+- **skills**: Bump embedded Make platform skills to `f39b4bd` with guidance on Workflow approval queries and CLI update notices.
+
 ## [v0.5.24] - 2026-12-10
 
 ### Features
@@ -433,7 +443,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases before v0.3.0 (v0.1.x–v0.2.x) predate this changelog. See the
 [GitHub releases](https://github.com/qfeius/makecli/releases) for their notes.
 
-[Unreleased]: https://github.com/qfeius/makecli/compare/v0.5.24...HEAD
+[Unreleased]: https://github.com/qfeius/makecli/compare/v0.5.25...HEAD
+[v0.5.25]: https://github.com/qfeius/makecli/releases/tag/v0.5.25
 [v0.5.24]: https://github.com/qfeius/makecli/releases/tag/v0.5.24
 [v0.5.23]: https://github.com/qfeius/makecli/releases/tag/v0.5.23
 [v0.5.22]: https://github.com/qfeius/makecli/releases/tag/v0.5.22
