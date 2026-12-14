@@ -1,0 +1,58 @@
+package cmd
+
+import (
+	"bytes"
+	"strings"
+	"testing"
+
+	"github.com/spf13/cobra"
+)
+
+// Exercise the rendered help and parse its examples without running any actions.
+func TestAutomationHelpExamples(t *testing.T) {
+	newRoot := func() *cobra.Command {
+		root := &cobra.Command{Use: "makecli"}
+		root.AddCommand(newAutomationCmd())
+		installUsageTemplate(root)
+		return root
+	}
+	for _, path := range []string{"automation", "automation create", "automation validate", "automation get", "automation list", "automation update", "automation enable", "automation disable", "automation run", "automation run list", "automation run get"} {
+		t.Run(path, func(t *testing.T) {
+			root := newRoot()
+			c, _, err := root.Find(strings.Fields(path))
+			if err != nil || c.CommandPath() != "makecli "+path {
+				t.Fatalf("missing %s: %v", path, err)
+			}
+			var buf bytes.Buffer
+			root.SetOut(&buf)
+			if err := c.Help(); err != nil {
+				t.Fatal(err)
+			}
+			if c.Example == "" || !strings.Contains(buf.String(), "EXAMPLES") {
+				t.Fatal("missing user-facing example")
+			}
+			for _, line := range strings.Split(c.Example, "\n") {
+				args := strings.Fields(line)
+				if len(args) < 3 || args[0] != "makecli" {
+					t.Fatalf("invalid example: %s", line)
+				}
+				leaf, rest, err := newRoot().Find(args[1:])
+				if err != nil || leaf.HasSubCommands() || (!c.HasSubCommands() && leaf.CommandPath() != c.CommandPath()) {
+					t.Fatalf("incorrect example target: %s", line)
+				}
+				if err := leaf.ParseFlags(rest); err != nil {
+					t.Fatal(err)
+				}
+				if err := leaf.ValidateArgs(leaf.Flags().Args()); err != nil {
+					t.Fatal(err)
+				}
+				if err := leaf.ValidateRequiredFlags(); err != nil {
+					t.Fatal(err)
+				}
+				if role := leaf.Flag("appRole"); role.DefValue != "beta" {
+					t.Fatalf("unexpected default app environment: %s", line)
+				}
+			}
+		})
+	}
+}

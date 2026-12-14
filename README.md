@@ -268,6 +268,7 @@ makecli agent delete invoice_agent --app invoice_app --yes --output json
 `--app` 必填，使用实际环境 App 的 key。软删除 Agent，保留历史记录。与 app delete 一致，默认要求输入 Agent key 确认，--yes/-y 跳过；非交互环境必须加 --yes。输出默认 auto，终端显示删除结果，管道输出 `key`、`appKey` 和 `deleted: true`。
 
 ### 列出 App
+
 ```bash
 # 终端里默认表格输出；被管道 / 脚本 / AI Agent 调用时自动切为 JSON
 makecli app list
@@ -376,6 +377,70 @@ printf '%s' "$OPENAI_API_KEY" | makecli app secret add OPENAI_API_KEY --from-std
 `secret put <KEY>` 只更新已存在的密钥，保留说明；输入方式与 `secret add` 一致，支持掩码输入和 `--from-stdin`，不接受值参数。`secret list` 仅列出密钥元数据，支持 `--page`、`--size` 和 `--output`，表格值显示 `(encrypted)`、JSON 省略 value。`secret delete` 只删除密钥，输入 key 确认或使用 `--yes/-y`；非交互环境必须显式使用 `--yes`。更新与删除均在下次部署生效，不改写 app.yaml 的 requiredSecrets 声明。
 
 `variable list` 固定查询 runtime，列出普通变量及密钥元数据，密钥值显示 `(encrypted)`；`--page` 默认 1，`--size` 默认 20（1–100），JSON 包含 `data` 与 `pagination`。`variable delete` 仅删除普通变量，默认输入 key 确认，`--yes/-y` 跳过；非交互环境必须显式使用 `--yes`。删除不会触发部署或改写 app.yaml；若变量仍在 `properties.vars` 中，后续 apply 会重新创建它。
+
+---
+
+### 自动化
+
+自动化规则让应用在指定时间或数据发生变更时，按设定的条件执行动作，例如发送 HTTP 请求或飞书消息。
+
+#### 创建自动化规则
+
+以“大额采购订单提醒”为例：每当新建采购订单，如果金额超过 10 万元，Make 就把订单号发送到采购系统的提醒接口。按[规则示例](docs/automation.md)准备好 `purchase-alert.yaml` 后，先校验，再创建：
+
+```bash
+# 只校验，不保存
+makecli automation validate -f purchase-alert.yaml --app purchasing
+
+# 创建规则，暂不启用
+makecli automation create -f purchase-alert.yaml --app purchasing
+```
+
+`validate`、`create`、`update` 都接受两种输入，必须二选一：`-f` 读取 JSON 或 YAML 文件；脚本已生成完整规则 JSON 时，可直接使用 `--data-json "$RULE_JSON"`，不必写临时文件。例如：
+
+```bash
+makecli automation validate --data-json "$RULE_JSON" --app purchasing
+```
+
+内联输入只接受一个完整规则对象，不接受数组或局部修改。不要把明文凭据放进命令参数；敏感认证头使用 Secret 引用。在应用项目内可省略 `--app`。默认操作 Beta 环境；要操作生产环境，请在同一组命令中都加 `--appRole prod`。校验不通过时返回具体字段和原因，退出码非零。
+Beta 环境不是模拟执行，启用后仍可能发送真实的 HTTP 请求或飞书消息。
+用 `makecli automation --help` 查看命令目录，或用 `makecli automation update --help` 查看单个命令的参数和示例。
+
+#### 查看和修改自动化规则
+
+```bash
+# 按名称查找采购规则
+makecli automation list --keyword 采购 --app purchasing
+
+# 导出完整定义，编辑 purchase-alert.json 中要修改的部分
+makecli automation get purchase_alert --app purchasing > purchase-alert.json
+makecli automation update purchase_alert -f purchase-alert.json --app purchasing
+```
+
+`list` 返回规则摘要；修改要用 `get` 返回的完整定义。`update` 替换定义但不改变启停状态。如果规则已启用，先查看命令列出的变更字段路径，确认后在同一条更新命令末尾加 `--confirm`。
+
+#### 启用或停用自动化规则
+
+```bash
+# 开始监听新的采购订单
+makecli automation enable purchase_alert --app purchasing
+
+# 不再触发新执行，保留已有执行记录
+makecli automation disable purchase_alert --app purchasing
+```
+
+#### 查询自动化执行记录
+
+```bash
+makecli automation run list --key purchase_alert --app purchasing
+
+# 查看一次执行的动作结果（将 10001 换成上一步返回的 runId）
+makecli automation run get 10001 --app purchasing
+```
+
+默认输出 JSON。`recordReady=false` 表示执行记录尚未就绪，可稍后用同一 `runId` 再查；就绪后从 `run.actionResults` 查看各动作的状态和失败原因。
+
+---
 
 ### 按 Trace ID 查询运行日志
 
