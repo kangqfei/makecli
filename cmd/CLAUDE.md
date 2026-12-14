@@ -30,6 +30,10 @@
 - 单测需要切换 profile 时用 `setProfile(t, "name")`（stdout_test.go），t.Cleanup 自动还原
 
 ## 成员清单
+- `event.go`、`event_notification.go` 和 `event_subscription_write.go` 提供 `event catalog list`、事件组管理、通知查询和单条人工重试。`--app` 必填，所有操作默认选择 Beta 环境，生产环境显式传 `--appRole prod`。通知正文按需请求。
+- `event_test.go` 通过本地 HTTP 服务验证路由、请求字段、分页、重试冲突以及正文输出范围。
+- `event_subscription_write.go` 提供事件组创建、修改和删除，创建及修改支持 JSON 文件或内联且与凭据分开输入，修改和删除使用查询得到的配置版本。
+- `event_subscription_write_test.go` 验证文件与内联请求等价、参数互斥、幂等 ID、错误码、回调凭据脱敏及删除确认。
 - `app_config_target_test.go`: variable/secret 全部子命令的 --app 优先级测试，覆盖无清单、不同清单、损坏清单、角色解析实际 AppKey 后仍用入口 key 更新、无效 key 与 production 角色拒绝。
 - `apply_app_test.go`: App 创建与更新、vars 分流及重复执行、Get 必填类型、requiredSecrets 契约、非法声明零写入、变量失败及远端遗漏项保留测试。
 - `app_variable.go`: app variable add/put/list/delete；--app 优先、缺省从清单定位，固定 runtime、--appRole beta|prod 默认 beta；校验、目标解析、列表/删除命令骨架与回执供 secret 共用，按类型 upsert/更新供 secret/apply 消费；put 仅更新普通变量，delete 按 key 确认，列表包含普通变量与密钥元数据。

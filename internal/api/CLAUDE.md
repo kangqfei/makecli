@@ -1,6 +1,9 @@
 # internal/api/
 > L2 | 父级: /CLAUDE.md
 
+- `event.go` 通过 Meta App 配对信息定位所选环境，再以该环境的实际 App key 调用 Change 管理接口。复用应用请求头、追踪及敏感请求脱敏，事件请求拒绝重定向。
+- `event_subscription_write.go` 封装 Change 事件组写接口，保留配置版本、幂等 ID、移除确认及凭据错误脱敏。
+
 ## 资源标识符语义
 - `automation.go` 按 App 调用自动化配置、校验和运行查询接口，保留分页与运行状态。
 所有资源（App / Entity / Field / Relation）采用 Key + Name 双轨制：

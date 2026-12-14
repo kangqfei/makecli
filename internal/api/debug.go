@@ -1,6 +1,6 @@
 /**
- * [INPUT]: 依赖 bytes、encoding/json、fmt、io、net/http、os、strings、time，github.com/mattn/go-isatty
- * [OUTPUT]: 对外提供 DebugFormat 枚举（DebugText / DebugJSON）；包内提供 debugSink 类型（密钥写入隐藏正文，列表仅清理密钥值）、
+ * [INPUT]: 依赖 bytes、encoding/json、fmt、io、net/http、os、slices、strings、time，github.com/mattn/go-isatty
+ * [OUTPUT]: 对外提供 DebugFormat 枚举（DebugText / DebugJSON）；包内提供 debugSink 类型（敏感调用隐藏正文和凭据头，变量列表清理密钥值）、
  *           debugRequest 数据结构、newDebugSink 构造（stderr + TTY/NO_COLOR 判色）、humanBytes
  * [POS]: internal/api 的 --debug 渲染层。一份结构化数据、两种渲染：
  *        DebugText 是 curl -v 风格（→ 出站 / ← 入站摘要头按 HTTP 状态着色 + 两格缩进正文，curl 命令可直接复制）；
@@ -18,6 +18,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -105,6 +106,12 @@ func (d *debugSink) paint(color, s string) string {
 func (d *debugSink) request(r debugRequest) {
 	if d.hideBody {
 		r.Body = []byte(redactedBody)
+		r.Headers = slices.Clone(r.Headers)
+		for i := range r.Headers {
+			if debugCredentialHeader(r.Headers[i][0]) {
+				r.Headers[i][1] = "[REDACTED]"
+			}
+		}
 	}
 	d.start = time.Now()
 	if d.format == DebugJSON {
@@ -213,7 +220,12 @@ func (d *debugSink) writeJSON(resp *http.Response, raw []byte, dur time.Duration
 	e.Response.Status, e.Response.Body = resp.StatusCode, jsonOrString(raw)
 	e.Response.Headers = make(map[string]string, len(resp.Header))
 	for k, v := range resp.Header {
-		e.Response.Headers[strings.ToLower(k)] = strings.Join(v, ", ")
+		name := strings.ToLower(k)
+		if d.hideBody && debugCredentialHeader(name) {
+			e.Response.Headers[name] = "[REDACTED]"
+		} else {
+			e.Response.Headers[name] = strings.Join(v, ", ")
+		}
 	}
 	e.Timing.TotalMS = dur.Milliseconds()
 	out, err := json.MarshalIndent(e, "", "  ")
@@ -224,6 +236,15 @@ func (d *debugSink) writeJSON(resp *http.Response, raw []byte, dur time.Duration
 }
 
 // ---------------------------------- 工具 ----------------------------------
+
+func debugCredentialHeader(name string) bool {
+	switch strings.ToLower(name) {
+	case "authorization", "proxy-authorization", "cookie", "set-cookie":
+		return true
+	default:
+		return false
+	}
+}
 
 // curlOf 把请求素材拼成可复制的 curl 命令（各段先收集再 join，免行尾悬空反斜杠）
 func curlOf(r debugRequest) string {

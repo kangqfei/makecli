@@ -80,6 +80,8 @@ brew install makecli
 
 ## 文档入口与变更
 
+- `event` 提供事件目录、事件组管理、通知查询与人工重试。`--app` 指定主应用，所有事件命令默认操作 Beta 环境，生产环境显式传 `--appRole prod`。沿用全局凭证、后端和标准输出。
+
 - 2026-11-05：涉及应用的请求携带 `X-Make-App-Key: <appKey>`；资源方法从显式参数取值，构建/日志与 Agent 列表由编排层传递作用域，无应用身份时省略。
 
 - 2026-11-05：所有面向 Make 服务的 HTTP 请求（API、OCR、Agent、daemon、OAuth）统一携带 `X-Make-Source: cli`，供服务端区分来源。
