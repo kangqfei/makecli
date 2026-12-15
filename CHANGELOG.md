@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.5.26] - 2026-12-15
+
+### Features
+
+- **event**: Add commands to manage event subscriptions, inspect deliveries, and retry notifications (#55).
+- **automation**: Configure automations and inspect their runs (#57).
+
+### Bug Fixes
+
+- **record**: Preserve validation details for DateTime aggregates (#53).
+
+### Maintenance
+
+- **skills**: Bump embedded Make platform skills to `7e3bb0f` to align app code sync and deployment guidance.
+
 ## [v0.5.25] - 2026-12-13
 
 ### Bug Fixes
@@ -443,7 +458,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases before v0.3.0 (v0.1.x–v0.2.x) predate this changelog. See the
 [GitHub releases](https://github.com/qfeius/makecli/releases) for their notes.
 
-[Unreleased]: https://github.com/qfeius/makecli/compare/v0.5.25...HEAD
+[Unreleased]: https://github.com/qfeius/makecli/compare/v0.5.26...HEAD
+[v0.5.26]: https://github.com/qfeius/makecli/releases/tag/v0.5.26
 [v0.5.25]: https://github.com/qfeius/makecli/releases/tag/v0.5.25
 [v0.5.24]: https://github.com/qfeius/makecli/releases/tag/v0.5.24
 [v0.5.23]: https://github.com/qfeius/makecli/releases/tag/v0.5.23
