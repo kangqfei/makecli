@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 agent_status.go、agentCmd、agentCreateTestRoot、captureStdout、internal/api，encoding/json、net/http、net/http/httptest、strings、testing
- * [OUTPUT]: 覆盖 enable/disable 的状态更新、参数顺序、应用范围、凭证、输出、无效输入和失败回执
+ * [OUTPUT]: 覆盖 enable/disable 的状态更新请求、参数顺序、应用范围、凭证、输出、无效输入和失败回执
  * [POS]: cmd/agent 启停命令集成测试，httptest 隔离远端副作用
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -39,8 +39,8 @@ func TestAgentStatusRemote(t *testing.T) {
 					}
 					_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "data": map[string]any{
 						"key": "poc_agent", "appKey": "agent_poc_beta_", "status": status,
-						"name": "POC Agent", "prompt": "unchanged", "modelKey": "deepseek",
-						"plugins": []map[string]any{{"id": "binding_01", "pluginKey": "mcp_make", "enabled": true, "config": map[string]any{}}},
+						"name": "POC Agent", "prompt": "unchanged",
+						"plugins": []map[string]any{{"id": "binding_01", "pluginKey": "make_model", "enabled": true, "config": map[string]any{"modelKey": "deepseek"}}},
 					}})
 				}))
 				defer srv.Close()
@@ -70,7 +70,7 @@ func TestAgentStatusRemote(t *testing.T) {
 				if err := json.Unmarshal([]byte(out), &saved); err != nil {
 					t.Fatal(err)
 				}
-				if saved.Status != status || saved.Prompt != "unchanged" || saved.ModelKey != "deepseek" || len(saved.Plugins) != 1 {
+				if saved.Status != status || saved.Prompt != "unchanged" || saved.Model() != "deepseek" || len(saved.Plugins) != 1 {
 					t.Errorf("incomplete saved Agent: %+v", saved)
 				}
 			})
@@ -83,9 +83,10 @@ func TestAgentStatusRemote(t *testing.T) {
 }
 
 func TestAgentStatusWithoutCredentials(t *testing.T) {
+	status := "enabled"
 	agentCreateTestRoot(t, "http://unused")
 	t.Setenv(EnvAccessToken, "")
-	if err := runAgentStatus("poc_agent", "agent_poc", "enabled", outputJSON); err == nil {
+	if err := runAgentStatus(api.UpdateAgentRequest{Key: "poc_agent", AppKey: "agent_poc", Status: &status}, outputJSON); err == nil {
 		t.Fatal("expected missing credentials error")
 	}
 }
@@ -117,6 +118,7 @@ func TestAgentStatusInvalidInput(t *testing.T) {
 }
 
 func TestAgentStatusFailure(t *testing.T) {
+	status := "enabled"
 	for _, tc := range []struct{ body, want string }{
 		{`{"code":404,"msg":"agent not found","data":{"reason":"NOT_FOUND"}}`, "agent not found"},
 		{`{"code":403,"msg":"forbidden","data":{"reason":"FORBIDDEN"}}`, "forbidden"},
@@ -128,7 +130,7 @@ func TestAgentStatusFailure(t *testing.T) {
 			defer srv.Close()
 			agentCreateTestRoot(t, srv.URL)
 			out := captureStdout(t, func() {
-				if err := runAgentStatus("poc_agent", "agent_poc", "enabled", outputJSON); err == nil || !strings.Contains(err.Error(), tc.want) {
+				if err := runAgentStatus(api.UpdateAgentRequest{Key: "poc_agent", AppKey: "agent_poc", Status: &status}, outputJSON); err == nil || !strings.Contains(err.Error(), tc.want) {
 					t.Errorf("error = %v, want %q", err, tc.want)
 				}
 			})

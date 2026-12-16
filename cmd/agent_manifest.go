@@ -1,0 +1,272 @@
+// diff 和 apply 共享清单校验、Beta 目标解析和变更计划。只处理声明的 Agent/Skill，不枚举远端资源。
+package cmd
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/qfeius/makecli/internal/api"
+)
+
+// manifestOptions 由命令实例持有。整个批次通过本地检查后才启动任何网络操作（包括版本检查）。
+type manifestOptions struct {
+	lockFile        string
+	dryRun          bool
+	afterValidation func(string)
+}
+
+type manifestMode uint8
+
+const (
+	manifestDiff manifestMode = iota
+	manifestPreview
+	manifestApply
+)
+
+type AgentDiff struct {
+	Key    string `json:"key"`
+	AppKey string `json:"appKey,omitempty"`
+	Status string `json:"status"`
+	Detail string `json:"detail,omitempty"`
+}
+
+type AgentSkillDiff = AgentDiff
+
+type agentBatch struct {
+	skills []skillManifest
+	agents []agentManifest
+	lock   *skillLock
+}
+
+func manifestBase(path string) (base, project string, err error) {
+	base, err = filepath.Abs(path)
+	if err != nil {
+		return "", "", err
+	}
+	info, err := os.Stat(base)
+	if err != nil {
+		return "", "", err
+	}
+	if !info.IsDir() {
+		base = filepath.Dir(base)
+	}
+	for dir := base; ; dir = filepath.Dir(dir) {
+		if fileExists(filepath.Join(dir, appDSLPath)) {
+			return dir, filepath.Join(dir, appDSLPath), nil
+		}
+		if dir == filepath.Dir(dir) {
+			break
+		}
+	}
+	return base, appDSLPath, nil
+}
+
+func prepareAgentBatch(resources []ResourceManifest, path, lockFile string, dryRun bool) ([]ResourceManifest, *agentBatch, error) {
+	if dryRun && slices.ContainsFunc(resources, func(m ResourceManifest) bool { return !isAgentManifest(m.Type) }) {
+		return nil, nil, fmt.Errorf("--dry-run currently supports only Make.Agent and Make.AgentSkill")
+	}
+	if !slices.ContainsFunc(resources, func(m ResourceManifest) bool { return isAgentManifest(m.Type) }) {
+		return resources, nil, nil
+	}
+	base, project, err := manifestBase(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if lockFile == "" {
+		lockFile = filepath.Join(base, ".make", "agent-skills.lock.json")
+	}
+	var legacy []ResourceManifest
+	var apps []string
+	for _, m := range resources {
+		if !isAgentManifest(m.Type) {
+			legacy = append(legacy, m)
+		}
+		if m.Type == "Make.App" {
+			apps = append(apps, m.Key)
+		}
+	}
+	var batch agentBatch
+	seen := map[[3]string]bool{}
+	usesLock := false
+	for _, m := range resources {
+		if !isAgentManifest(m.Type) {
+			continue
+		}
+		if m.AppKey == "" {
+			switch len(apps) {
+			case 0:
+				m.AppKey, err = appKeyFromManifest(project)
+				if err != nil {
+					return nil, nil, fmt.Errorf("%s %q: specify appKey or supply Make.App: %w", m.Type, m.Key, err)
+				}
+			case 1:
+				m.AppKey = apps[0]
+			default:
+				return nil, nil, fmt.Errorf("multiple Make.App manifests: specify appKey for %s %q", m.Type, m.Key)
+			}
+		}
+		if err := validAgentAppKey(m.AppKey); err != nil {
+			return nil, nil, err
+		}
+		id := [3]string{m.Type, m.AppKey, m.Key}
+		if seen[id] || !validPluginKey(m.Key) {
+			return nil, nil, fmt.Errorf("invalid or duplicate %s key %q in %q", m.Type, m.Key, m.AppKey)
+		}
+		seen[id] = true
+		if m.Type == agentSkillType {
+			s, err := parseSkillManifest(m, lockFile)
+			if err != nil {
+				return nil, nil, fmt.Errorf("Make.AgentSkill %q: %w", m.Key, err)
+			}
+			batch.skills = append(batch.skills, s)
+			usesLock = true
+		} else {
+			a, err := parseAgentManifest(m)
+			if err != nil {
+				return nil, nil, fmt.Errorf("Make.Agent %q: %w", m.Key, err)
+			}
+			batch.agents = append(batch.agents, a)
+			usesLock = usesLock || slices.ContainsFunc(a.plugins, func(p manifestBinding) bool { return p.SkillKey != "" })
+		}
+	}
+	if usesLock {
+		batch.lock, err = loadSkillLock(lockFile)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	return legacy, &batch, nil
+}
+
+type manifestTarget struct {
+	beta, scope string
+	// 空值表示同批新 Skill 尚无远端 key。只允许在 diff 或预检计划中使用。
+	skills map[string]string
+}
+
+func resolveManifestTarget(c *api.Client, endpoint clientEndpoint, app string, lock *skillLock) (*manifestTarget, error) {
+	meta, err := c.GetApp(app)
+	if err != nil {
+		return nil, err
+	}
+	role, hasRole := meta.Meta["appRole"]
+	if meta.Key != app || hasRole && role != api.RoleBeta && role != api.RoleProd {
+		return nil, fmt.Errorf("unexpected Meta app or role for %q", app)
+	}
+	beta, err := meta.KeyForEnv(api.EnvBeta)
+	if err != nil {
+		return nil, err
+	}
+	if meta.Role() != api.RoleBeta && beta == app || strings.TrimSpace(beta) != beta || validAgentAppKey(beta) != nil {
+		return nil, fmt.Errorf("invalid beta pairing for %q", app)
+	}
+	target := &manifestTarget{beta: beta, skills: make(map[string]string)}
+	if lock != nil {
+		target.scope, err = skillScope(c, endpoint, meta, beta)
+		if err != nil {
+			return nil, err
+		}
+		for k, entry := range lock.Scopes[target.scope] {
+			target.skills[k] = entry.PluginKey
+		}
+	}
+	return target, nil
+}
+
+// 比较只累加结果，预检仅执行契约支持的 dryRun。真实应用依次发布 Skill 再解析绑定。
+func (b *agentBatch) reconcile(c *api.Client, endpoint clientEndpoint, result *DiffResult, dryRun bool) error {
+	mode := manifestApply
+	if result != nil {
+		mode = manifestDiff
+	} else if dryRun {
+		mode = manifestPreview
+	}
+	targets := make(map[string]*manifestTarget)
+	resolve := func(app string) (*manifestTarget, error) {
+		if t := targets[app]; t != nil {
+			return t, nil
+		}
+		t, err := resolveManifestTarget(c, endpoint, app, b.lock)
+		if err != nil {
+			return nil, err
+		}
+		targets[app] = t
+		return t, nil
+	}
+	for i := range b.skills {
+		s := &b.skills[i]
+		target, err := resolve(s.app)
+		if err != nil {
+			return err
+		}
+		d, err := reconcileSkill(c, b.lock, target, s, mode)
+		if err != nil {
+			return fmt.Errorf("Make.AgentSkill %q: %w", s.key, err)
+		}
+		reportManifest(result, agentSkillType, s.app, d, dryRun)
+	}
+	for i := range b.agents {
+		a := &b.agents[i]
+		target, err := resolve(a.app)
+		if err != nil {
+			return err
+		}
+		d, err := reconcileAgent(c, target, a, mode)
+		if err != nil {
+			return fmt.Errorf("Make.Agent %q: %w", a.key, err)
+		}
+		reportManifest(result, agentType, a.app, d, dryRun)
+	}
+	return nil
+}
+
+func reportManifest(result *DiffResult, kind, app string, d AgentDiff, dryRun bool) {
+	if result == nil {
+		prefix := ""
+		if dryRun {
+			prefix = "Dry run: "
+		}
+		fmt.Printf("%s%s '%s' %s\n", prefix, kind, d.Key, strings.TrimSpace(d.Status+" "+d.Detail))
+		return
+	}
+	if result.AppKey == "" {
+		result.AppKey = app
+	} else if app != result.AppKey {
+		d.AppKey = app
+	}
+	if kind == agentSkillType {
+		result.AgentSkills = append(result.AgentSkills, d)
+	} else {
+		result.Agents = append(result.Agents, d)
+	}
+	switch d.Status {
+	case diffAdded:
+		result.Summary.Added++
+	case diffChanged:
+		result.Summary.Changed++
+	case diffRemoved:
+		result.Summary.Removed++
+	case diffUnchanged:
+		result.Summary.Unchanged++
+	}
+}
+
+func renderAgentDiffs(title string, items []AgentDiff) bool {
+	if len(items) == 0 {
+		return false
+	}
+	fmt.Printf("\n%s:\n", title)
+	changed := false
+	for _, d := range items {
+		key := d.Key
+		if d.AppKey != "" {
+			key = d.AppKey + "/" + key
+		}
+		fmt.Printf("  %s %s\n", key, strings.TrimSpace(d.Status+" "+d.Detail))
+		changed = changed || d.Status != diffUnchanged
+	}
+	return changed
+}

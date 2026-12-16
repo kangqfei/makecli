@@ -1,0 +1,611 @@
+// 使用进程内 RoundTripper 驱动真实 Cobra、应用解析和 API 序列化。
+package cmd
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/qfeius/makecli/internal/api"
+)
+
+type waveRequest struct {
+	path, action string
+	body         map[string]any
+}
+
+type waveTransport func(*http.Request) (*http.Response, error)
+
+func (f waveTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+func runWave(t *testing.T, reply func(waveRequest) any, args ...string) (string, error) {
+	t.Helper()
+	agentCreateTestRoot(t, "https://example.invalid")
+	prev := http.DefaultTransport
+	defer func() { http.DefaultTransport = prev }()
+	http.DefaultTransport = waveTransport(func(r *http.Request) (*http.Response, error) {
+		w := waveRequest{path: strings.TrimPrefix(r.URL.Path, "/api/make/"), action: strings.TrimPrefix(r.Header.Get("X-Make-Target"), "MakeService.")}
+		if err := json.NewDecoder(r.Body).Decode(&w.body); err != nil {
+			t.Fatal(err)
+		}
+		if r.Header.Get("X-Dry-Run") != "" || r.Method != "POST" {
+			t.Fatal("wrong protocol")
+		}
+		data := reply(w)
+		if resp, ok := data.(*http.Response); ok {
+			return resp, nil
+		}
+		return waveResponse(200, data, true), nil
+	})
+	cmd := newAgentCmd()
+	cmd.SilenceErrors = true
+	cmd.SetArgs(args)
+	var err error
+	out := captureStdout(t, func() { err = cmd.Execute() })
+	return out, err
+}
+
+func waveResponse(code int, data any, ack bool) *http.Response {
+	b, _ := json.Marshal(map[string]any{"data": data, "code": code, "msg": "result"})
+	r := &http.Response{StatusCode: code, Header: http.Header{}, Body: io.NopCloser(bytes.NewReader(b))}
+	if ack {
+		r.Header.Set("X-Make-Agent-Capabilities", api.PluginPackageV1)
+	}
+	return r
+}
+
+const waveAgent = `{"key":"demo","appKey":"shop","name":"Demo","prompt":"instructions","runtimeKey":"run","configVersion":{"id":"rev","version":3},"plugins":[{"id":"b","pluginKey":"make_model","enabled":true,"config":{"modelKey":"small","extra":1}},{"id":"channel","pluginKey":"channel_webchat","enabled":true,"config":{"private":"canary","nested":[{"secret":"canary"}]},"bindingStatus":{"state":"active","deploymentReady":true},"secretFields":{"/private":{"configured":true,"maskedValue":"canary"}}},{"id":"f","pluginKey":"channel_feishu","enabled":true,"config":{},"bindingStatus":{"state":"pending","missing":["scope"],"feishuPublishState":"pending_config"}},{"id":"s","pluginKey":"my_skill","enabled":true,"config":{},"versionPolicy":"pinned","pluginVersion":2}]}`
+
+func waveData() json.RawMessage { return json.RawMessage(waveAgent) }
+
+func TestWaveTarget(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.MkdirAll(filepath.Dir(appDSLPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(appDSLPath, []byte("key: shop\ntype: Make.App\nname: Shop\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		args       []string
+		pair, want string
+		meta       bool
+	}{
+		{nil, "beta_shop", "beta_shop", true},
+		{[]string{"--appRole", "prod"}, "", "shop", true},
+		{nil, "", "", true},
+		{[]string{"--app", "shop"}, "beta_shop", "shop", false},
+		{[]string{"--app", "shop", "--appRole", "beta"}, "beta_shop", "", true},
+		{[]string{"--app", "shop", "--appRole", "prod"}, "beta_shop", "shop", true},
+	} {
+		var meta, actual bool
+		_, err := runWave(t, func(w waveRequest) any {
+			if w.path == "meta/v1/app" {
+				meta = true
+				return map[string]any{"key": "shop", "meta": map[string]any{"appRole": "prod", "pairAppKey": tc.pair}}
+			}
+			actual = true
+			if tc.want == "" || w.body["appKey"] != tc.want {
+				t.Fatalf("unsafe target %+v", w)
+			}
+			return map[string]any{"key": "demo", "appKey": tc.want}
+		}, append([]string{"info", "demo"}, tc.args...)...)
+		if (err == nil) != (tc.want != "") || meta != tc.meta || actual != (tc.want != "") {
+			t.Fatalf("%+v: %v meta=%v actual=%v", tc, err, meta, actual)
+		}
+	}
+}
+
+func TestWavePatch(t *testing.T) {
+	for _, tc := range []struct {
+		args   string
+		action string
+		want   string
+	}{
+		{"update demo --clear-description --dry-run --expected-version-id rev --request-id r", "UpdateResource", `{"key":"demo","appKey":"shop","description":"","expectedConfigVersionId":"rev","requestId":"r","dryRun":true}`},
+		{"update demo --clear-prompt --plugins-json []", "UpdateResource", `{"key":"demo","appKey":"shop","prompt":"","plugins":[]}`},
+		{"update demo --model new --request-id r", "UpdateResource", `{"appKey":"shop","agentKey":"demo","bindingId":"b","requestId":"r","expectedConfigVersionId":"rev","config":{"modelKey":"new","extra":1}}`},
+		{"binding update demo --binding b --enabled=false --request-id r", "UpdateResource", `{"appKey":"shop","agentKey":"demo","bindingId":"b","enabled":false,"requestId":"r"}`},
+		{"binding disable demo --plugin make_model --request-id r", "UpdateResource", `{"appKey":"shop","agentKey":"demo","bindingId":"b","enabled":false,"requestId":"r","expectedConfigVersionId":"rev"}`},
+		{"binding enable demo --plugin make_model --request-id r", "UpdateResource", `{"appKey":"shop","agentKey":"demo","bindingId":"b","enabled":true,"requestId":"r","expectedConfigVersionId":"rev"}`},
+		{"binding update demo --plugin make_model --enabled=false --request-id r", "UpdateResource", `{"appKey":"shop","agentKey":"demo","bindingId":"b","enabled":false,"requestId":"r","expectedConfigVersionId":"rev"}`},
+		{"binding update demo --plugin my_skill --enabled=true --expected-version-id explicit --request-id r", "UpdateResource", `{"appKey":"shop","agentKey":"demo","bindingId":"s","enabled":true,"requestId":"r","expectedConfigVersionId":"explicit"}`},
+		{"channel disable demo --channel webchat --request-id r", "UpdateResource", `{"appKey":"shop","agentKey":"demo","bindingId":"channel","enabled":false,"requestId":"r","expectedConfigVersionId":"rev"}`},
+		{"channel disable demo --channel webchat --request-id r --expected-version-id explicit --dry-run", "UpdateResource", `{"appKey":"shop","agentKey":"demo","bindingId":"channel","enabled":false,"requestId":"r","expectedConfigVersionId":"explicit","dryRun":true}`},
+		{"channel enable demo --channel webchat --request-id r --expected-version-id explicit --dry-run", "UpdateResource", `{"appKey":"shop","agentKey":"demo","pluginKey":"channel_webchat","enabled":true,"requestId":"r","expectedConfigVersionId":"explicit","dryRun":true}`},
+		{"binding add demo --plugin new --request-id r --config-json {} --version 1 --version-policy pinned", "UpdateResource", `{"appKey":"shop","agentKey":"demo","pluginKey":"new","requestId":"r","config":{},"expectedConfigVersionId":"rev","versionPolicy":"pinned","pluginVersion":1}`},
+		{"binding remove demo --plugin my_skill --dry-run --request-id r", "DeleteResource", `{"appKey":"shop","agentKey":"demo","pluginKey":"my_skill","requestId":"r","dryRun":true}`},
+		{"delete demo --yes --expected-version-id rev", "DeleteResource", `{"key":"demo","appKey":"shop","expectedConfigVersionId":"rev"}`},
+	} {
+		writes := 0
+		_, err := runWave(t, func(w waveRequest) any {
+			if w.action == "GetResource" {
+				return waveData()
+			}
+			writes++
+			var want map[string]any
+			if err := json.Unmarshal([]byte(tc.want), &want); err != nil {
+				t.Fatal(err)
+			}
+			path := "agent/v1/agent"
+			if want["agentKey"] != nil {
+				path += "/plugin-binding"
+			}
+			if w.path != path || w.action != tc.action || !reflect.DeepEqual(want, w.body) {
+				t.Errorf("%s: %+v", tc.args, w)
+			}
+			return waveData()
+		}, append(strings.Fields(tc.args), "--app", "shop", "--output", "json")...)
+		if err != nil || writes != 1 {
+			t.Errorf("%s: %v writes=%d", tc.args, err, writes)
+		}
+	}
+}
+
+func TestWaveNoAccidentalWrites(t *testing.T) {
+	for _, args := range []string{
+		"update demo", "update demo --model a --name new", "update demo --description foo --clear-description",
+		"binding add demo --plugin make_model", "binding update demo --plugin missing --enabled=false", "binding enable demo --plugin a --binding id",
+		"channel enable demo --channel feishu", "skill push demo --key existing", "binding add demo --plugin test --config-json {\"apiKey\":\"hidden\"}",
+		"create demo --model small --plugins-json [{\"pluginKey\":\"make_model\",\"config\":{\"modelKey\":\"large\"}}]",
+	} {
+		_, err := runWave(t, func(w waveRequest) any {
+			if w.action != "GetResource" {
+				t.Fatalf("unexpected write %s", args)
+			}
+			return waveData()
+		}, append(strings.Fields(args), "--app", "shop")...)
+		if err == nil {
+			t.Errorf("accepted %s", args)
+		}
+	}
+	calls := 0
+	_, err := runWave(t, func(w waveRequest) any {
+		calls++
+		return waveResponse(409, map[string]any{"reason": "config_version_conflict", "currentRevision": "rev2"}, true)
+	}, "update", "demo", "--name", "x", "--app", "shop")
+	if err == nil || !strings.Contains(err.Error(), "rev2") || calls != 1 {
+		t.Fatalf("CAS %v calls=%d", err, calls)
+	}
+	prev := resolvedOutput
+	resolvedOutput = outputJSON
+	defer func() { resolvedOutput = prev }()
+	var buf bytes.Buffer
+	reportExecuteError(&buf, err)
+	if !json.Valid(buf.Bytes()) || !strings.Contains(buf.String(), "currentRevision") {
+		t.Fatal(buf.String())
+	}
+}
+
+func TestWaveReadOnly(t *testing.T) {
+	for _, args := range []string{"export demo --output json", "export demo --output yaml", "doctor demo --output json", "channel status demo --output json", "channel list demo --output table"} {
+		out, err := runWave(t, func(w waveRequest) any {
+			if w.action != "GetResource" && w.action != "ListResources" {
+				t.Fatal("read triggered action", w.action)
+			}
+			switch w.path {
+			case "agent/v1/runtime":
+				return json.RawMessage(`[{"key":"run","meta":{"online":true}}]`)
+			case "agent/v1/plugin":
+				return json.RawMessage(`{"key":"my_skill","type":"skill","status":"available","version":2}`)
+			default:
+				return waveData()
+			}
+		}, append(strings.Fields(args), "--app", "shop")...)
+		if err != nil || strings.Contains(out, "canary") {
+			t.Fatalf("%s %s %v", args, out, err)
+		}
+		if strings.HasPrefix(args, "export") {
+			for _, name := range []string{"bindingStatus", "configVersion", "secretFields", "appKey", "resolvedPluginVersion", "inputCapabilities"} {
+				if strings.Contains(out, name) {
+					t.Error(name)
+				}
+			}
+			if !strings.Contains(out, "modelKey") {
+				t.Error(out)
+			}
+		} else if !strings.Contains(out, "pending_config") || !strings.Contains(out, "scope") {
+			t.Error(out)
+		}
+		if strings.HasPrefix(args, "doctor") && (!strings.Contains(out, "online") || !strings.Contains(out, "my_skill")) {
+			t.Error(out)
+		}
+	}
+}
+
+func testSkillDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, skillEntry), []byte("---\nname: demo\ndescription: A test skill\n---\n# Test\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestWavePackage(t *testing.T) {
+	dir := testSkillDir(t)
+	for _, name := range []string{".env.dev", "private.pem", ".makeignore", "ignored.txt", "x.txt"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("ignored.txt\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, names, err := skillSource(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _, err := skillSource(dir)
+	if err != nil || a.Archive == "" || a.Archive != b.Archive || strings.Join(names, ",") != "SKILL.md,x.txt" {
+		t.Fatalf("%v %v", names, err)
+	}
+	if err := os.Symlink(filepath.Join(dir, skillEntry), filepath.Join(dir, "link")); err == nil {
+		if _, _, err := skillSource(dir); err == nil {
+			t.Fatal("symlink accepted")
+		}
+	}
+	for _, path := range []string{"../x", "a/../x", "/etc/passwd", "C:/bad", "a\\x", "a//b", ".git/config", "."} {
+		if safePackagePath(path) == nil {
+			t.Error(path)
+		}
+	}
+	var limits packageLimits
+	if limits.add("A", 1) != nil || limits.add("a", 1) == nil || limits.add("big", maxPackageFile+1) == nil || limits.add(skillEntry, maxSkillEntry+1) == nil {
+		t.Fatal("limits")
+	}
+	limits = packageLimits{}
+	for i := range 256 {
+		if err := limits.add(fmt.Sprint(i), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if limits.add("extra", 0) == nil {
+		t.Fatal("count limit")
+	}
+	limits = packageLimits{total: maxPackageTotal}
+	if limits.add("extra", 1) == nil {
+		t.Fatal("total limit")
+	}
+	for _, raw := range []string{"no frontmatter", "---\nname: Bad\ndescription: desc\n---\nbody", "---\nname: demo\ndescription: desc\n---\n", "---\nname: demo\ndescription: &a desc\n---\nbody"} {
+		if validateMarkdown([]byte(raw)) == nil {
+			t.Error(raw)
+		}
+	}
+}
+
+func TestWavePull(t *testing.T) {
+	dir := t.TempDir()
+	raw := []byte("abc")
+	entry := api.FileEntry{Path: skillEntry, Size: 3, Digest: fmt.Sprintf("%x", sha256.Sum256(raw))}
+	fetch := func(path string) (*api.PluginFile, error) {
+		return &api.PluginFile{FileEntry: entry, Encoding: "base64", Content: base64.StdEncoding.EncodeToString(raw)}, nil
+	}
+	if err := installSkill(dir, false, []api.FileEntry{entry}, fetch); err != nil {
+		t.Fatal(err)
+	}
+	if installSkill(dir, false, []api.FileEntry{entry}, fetch) == nil {
+		t.Fatal("overwrote nonempty directory")
+	}
+	bad := func(path string) (*api.PluginFile, error) { f, _ := fetch(path); f.Content = "YmFk"; return f, nil }
+	if installSkill(dir, true, []api.FileEntry{entry}, bad) == nil {
+		t.Fatal("SHA mismatch accepted")
+	}
+	data, err := os.ReadFile(filepath.Join(dir, skillEntry))
+	if err != nil || !bytes.Equal(data, raw) {
+		t.Fatal("previous target lost")
+	}
+	if err := installSkill(dir, true, []api.FileEntry{entry}, fetch); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(filepath.Join(dir, skillEntry))
+	if err != nil || st.Mode().Perm()&0111 != 0 {
+		t.Fatal("executable output")
+	}
+}
+
+func TestWavePush(t *testing.T) {
+	dir := testSkillDir(t)
+	digest := strings.Repeat("a", 64)
+	for _, mode := range []string{"dry", "noecho", "conflict", "create", "update", "unchanged", "md", "wrong-digest", "zero-version", "stale-version"} {
+		t.Run(mode, func(t *testing.T) {
+			args := []string{"skill", "push", dir, "--app", "shop", "--yes", "--request-id", "id"}
+			if mode == "dry" {
+				args = append(args, "--dry-run")
+			}
+			update := mode == "update" || mode == "unchanged" || mode == "stale-version"
+			if update {
+				args = append(args, "--key", "demo", "--expected-version", "2")
+			}
+			if mode == "md" {
+				args[2] = filepath.Join(dir, skillEntry)
+			}
+			var first string
+			var publish, status int
+			out, err := runWave(t, func(w waveRequest) any {
+				if w.path != "agent/v1/plugin" {
+					t.Fatal(w.path)
+				}
+				if w.action == "GetResource" {
+					return json.RawMessage(`{"key":"demo","type":"skill","version":2,"package":{"files":[{"path":"old"}]}}`)
+				}
+				id := w.body["requestId"].(string)
+				pkg := map[string]any{"manifestDigest": digest}
+				if w.action == "StatusResource" {
+					status++
+				} else {
+					source := w.body["source"].(map[string]any)
+					if mode == "md" && source["kind"] != "markdown_upload" || mode != "md" && source["kind"] != "zip_upload" {
+						t.Fatal("source")
+					}
+					if (w.action == "UpdateResource") != update || update && w.body["expectedVersion"] != float64(2) {
+						t.Fatal(w.action)
+					}
+					if w.body["dryRun"] == true {
+						first = id
+						state := "ready"
+						if mode == "conflict" {
+							state = "conflict"
+						}
+						return waveResponse(200, map[string]any{"requestId": id, "dryRun": true, "sourceKind": source["kind"], "status": state, "candidate": map[string]any{"package": pkg}, "warnings": []any{map[string]string{"code": "security_caution", "message": "review"}}}, mode != "noecho")
+					}
+					publish++
+					if id != "id" || first == "" || id == first || source["expectedManifestDigest"] != digest {
+						t.Fatal("invalid publication")
+					}
+				}
+				if mode == "wrong-digest" {
+					pkg["manifestDigest"] = "bad"
+				}
+				version := 1
+				switch mode {
+				case "update":
+					version = 3
+				case "unchanged":
+					version = 2
+				case "zero-version":
+					version = 0
+				}
+				return map[string]any{"requestId": id, "status": "published", "plugin": map[string]any{"key": "demo", "version": version, "type": "skill", "package": pkg}}
+			}, args...)
+			invalidReceipt := mode == "wrong-digest" || mode == "zero-version" || mode == "stale-version"
+			if (err != nil) != (mode == "conflict" || mode == "noecho" || invalidReceipt) {
+				t.Fatalf("%s %v", out, err)
+			}
+			switch {
+			case mode == "dry" || mode == "noecho" || mode == "conflict":
+				if publish != 0 || status != 0 {
+					t.Fatal("write despite stop condition")
+				}
+			case invalidReceipt:
+				if publish != 1 || status != 0 || !strings.Contains(err.Error(), "unexpected publication receipt") {
+					t.Fatalf("invalid receipt: publish=%d status=%d err=%v", publish, status, err)
+				}
+			case publish != 1 || status != 1:
+				t.Fatal("missing readback")
+			}
+		})
+	}
+}
+
+func TestWavePluginFilesAndDelete(t *testing.T) {
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte("abc")))
+	for _, tc := range []struct {
+		args  string
+		calls int
+	}{
+		{"plugin file sk SKILL.md", 2}, {"plugin file sk SKILL.md --version 3", 1},
+		{"plugin info sk --expand files,usage", 1}, {"plugin usage sk", 1}, {"skill info sk --version 3", 1},
+		{"skill delete sk --expected-version 3 --yes", 2}, {"skill list --owner-scope app --expand usage", 1},
+	} {
+		calls := 0
+		out, err := runWave(t, func(w waveRequest) any {
+			calls++
+			if w.body["appKey"] != "shop" {
+				t.Fatal("missing scope")
+			}
+			if w.path == "agent/v1/plugin/file" {
+				if w.body["version"] != float64(3) || w.body["path"] != skillEntry {
+					t.Fatal(w.body)
+				}
+				return map[string]any{"key": "sk", "version": 3, "path": skillEntry, "size": 3, "digestSha256": digest, "encoding": "utf8", "content": "abc"}
+			}
+			if w.path != "agent/v1/plugin" {
+				t.Fatal(w.path)
+			}
+			switch w.action {
+			case "ListResources":
+				if w.body["filter"].(map[string]any)["expression"] != "type == 'skill' && ownerScope == 'app'" {
+					t.Fatal(w.body)
+				}
+				return []any{}
+			case "GetResource":
+				if strings.HasPrefix(tc.args, "skill delete") && fmt.Sprint(w.body["expand"]) != "[usage]" {
+					t.Fatal(w.body)
+				}
+				return map[string]any{"key": "sk", "type": "skill", "version": 3, "usage": map[string]any{"count": 1, "agents": []any{map[string]any{"key": "demo"}}, "impactDigest": digest}}
+			case "DeleteResource":
+				if calls != 2 || w.body["expectedImpactDigest"] != digest || w.body["expectedVersion"] != float64(3) || w.body["requestId"] == nil {
+					t.Fatal(w.body)
+				}
+				return map[string]any{"key": "sk", "deletedVersion": 3}
+			default:
+				t.Fatal(w.action)
+				return nil
+			}
+		}, append(strings.Fields(tc.args), "--app", "shop")...)
+		if err != nil || calls != tc.calls || strings.HasPrefix(tc.args, "plugin file") && out != "abc" {
+			t.Fatalf("%s: %s %v calls=%d", tc.args, out, err, calls)
+		}
+	}
+}
+
+func TestWaveExplicitBindingActions(t *testing.T) {
+	for _, tc := range []struct{ args, action string }{
+		{"binding info demo --binding channel", "GetResource"},
+		{"binding verify demo --binding channel", "StatusResource"},
+		{"channel verify demo --channel webchat", "StatusResource"},
+		{"channel verify demo --binding channel", "StatusResource"},
+		{"channel enable demo --channel webchat", "UpdateResource"},
+		{"channel disable demo --channel webchat", "UpdateResource"},
+	} {
+		calls := 0
+		out, err := runWave(t, func(w waveRequest) any {
+			if w.path == "agent/v1/agent" && w.action == "GetResource" {
+				return waveData()
+			}
+			calls++
+			if w.path != "agent/v1/agent/plugin-binding" || w.action != tc.action || w.body["config"] != nil {
+				t.Fatal(w)
+			}
+			if tc.action == "UpdateResource" {
+				if w.body["enabled"] != strings.Contains(tc.args, "enable") || w.body["pluginKey"] != "channel_webchat" && w.body["bindingId"] != "channel" {
+					t.Fatal(w)
+				}
+				return waveData()
+			}
+			if w.body["bindingId"] != "channel" {
+				t.Fatal(w)
+			}
+			return json.RawMessage(`{"id":"channel","pluginKey":"channel_webchat","config":{"secret":"canary"},"enabled":true,"bindingStatus":{"state":"active","deploymentReady":true}}`)
+		}, append(strings.Fields(tc.args), "--app", "shop", "--output", "json")...)
+		if err != nil || calls != 1 || strings.HasPrefix(tc.args, "channel") && strings.Contains(out, "canary") {
+			t.Fatalf("%s: %v %s", tc.args, err, out)
+		}
+	}
+}
+
+func TestWaveInfoExamples(t *testing.T) {
+	for _, line := range strings.Split(newAgentInfoCmd().Example, "\n") {
+		args := strings.Fields(line)
+		if len(args) < 6 || strings.Join(args[:6], " ") != "makecli agent info poc_agent --app agent_poc" {
+			t.Fatalf("unexpected info example %q", line)
+		}
+		calls := 0
+		_, err := runWave(t, func(w waveRequest) any {
+			calls++
+			if w.action != "GetResource" || w.body["key"] != "poc_agent" || w.body["appKey"] != "agent_poc" {
+				t.Fatal(w)
+			}
+			return w.body
+		}, args[2:]...)
+		if err != nil || calls != 1 {
+			t.Fatalf("%s: calls=%d err=%v", line, calls, err)
+		}
+	}
+}
+
+func TestWaveAgentStatusOptions(t *testing.T) {
+	for _, action := range []string{"enable", "disable"} {
+		for _, dry := range []bool{true, false} {
+			args := []string{action, "demo", "--app", "shop", "--output", "table"}
+			want := map[string]any{"key": "demo", "appKey": "shop", "status": action + "d"}
+			if dry {
+				args = append(args, "--expected-version-id", "rev", "--request-id", "id", "--dry-run")
+				want["expectedConfigVersionId"], want["requestId"], want["dryRun"] = "rev", "id", true
+			}
+			calls := 0
+			out, err := runWave(t, func(w waveRequest) any {
+				calls++
+				if w.path != "agent/v1/agent" || w.action != "UpdateResource" || !reflect.DeepEqual(w.body, want) {
+					t.Fatal(w)
+				}
+				return want
+			}, args...)
+			if err != nil || calls != 1 || strings.Contains(out, "Dry run") != dry || strings.Contains(out, "successfully") == dry {
+				t.Fatalf("%v: %s calls=%d err=%v", args, out, calls, err)
+			}
+		}
+	}
+}
+
+func TestWaveBindingRevisionRequired(t *testing.T) {
+	for _, args := range []string{"binding update demo --plugin make_model --enabled=false", "binding disable demo --plugin make_model", "channel disable demo --channel webchat"} {
+		_, err := runWave(t, func(w waveRequest) any {
+			if w.action != "GetResource" {
+				t.Fatalf("%s: unexpected write without revision", args)
+			}
+			return json.RawMessage(strings.Replace(waveAgent, `"id":"rev"`, `"id":""`, 1))
+		}, append(strings.Fields(args), "--app", "shop")...)
+		if err == nil || !strings.Contains(err.Error(), "configVersion.id") {
+			t.Fatalf("%s: %v", args, err)
+		}
+	}
+}
+
+func TestWavePackageIgnoredSymlinks(t *testing.T) {
+	dir := testSkillDir(t)
+	outside := testSkillDir(t)
+	if err := os.WriteFile(filepath.Join(dir, ".makeignore"), []byte("local_notes\nignored/\n!ignored/keep.txt\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "ignored"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ignored", "keep.txt"), []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"local_notes", "node_modules", "ignored/link"} {
+		if err := os.Symlink(outside, filepath.Join(dir, name)); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+	}
+	_, names, err := skillSource(dir)
+	if err != nil || strings.Join(names, ",") != "SKILL.md,ignored/keep.txt" {
+		t.Fatalf("unexpected archive %v: %v", names, err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "included")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := skillSource(dir); err == nil || !strings.Contains(err.Error(), "symlink rejected") {
+		t.Fatalf("included symlink: %v", err)
+	}
+}
+
+func TestWaveSwapSkillDirRollback(t *testing.T) {
+	parent := t.TempDir()
+	dest := filepath.Join(parent, "installed")
+	if err := os.Mkdir(dest, 0700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dest, skillEntry)
+	if err := os.WriteFile(file, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// A missing stage makes the second rename fail after moving the original.
+	if err := swapSkillDirFallback(filepath.Join(parent, "missing"), dest); err == nil {
+		t.Fatal("missing stage accepted")
+	}
+	got, err := os.ReadFile(file)
+	if err != nil || string(got) != "original" {
+		t.Fatalf("rollback lost original: %q %v", got, err)
+	}
+	if entries, err := os.ReadDir(parent); err != nil || len(entries) != 1 {
+		t.Fatalf("leftover backup: %v %v", entries, err)
+	}
+}
+
+func TestWaveBindingRevisionConflict(t *testing.T) {
+	for _, args := range []string{"binding disable demo --plugin my_skill", "channel disable demo --channel webchat"} {
+		reads, writes := 0, 0
+		out, err := runWave(t, func(w waveRequest) any {
+			if w.action == "GetResource" {
+				reads++
+				return waveData()
+			}
+			writes++
+			if w.action != "UpdateResource" || w.body["expectedConfigVersionId"] != "rev" || w.body["bindingId"] == nil {
+				t.Fatal(w)
+			}
+			return waveResponse(409, map[string]any{"reason": "config_version_conflict", "currentRevision": "rev2"}, true)
+		}, append(strings.Fields(args), "--app", "shop")...)
+		if err == nil || !strings.Contains(err.Error(), "rev2") || reads != 1 || writes != 1 || out != "" {
+			t.Fatalf("%s: reads=%d writes=%d output=%q error=%v", args, reads, writes, out, err)
+		}
+	}
+}

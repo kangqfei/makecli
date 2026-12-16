@@ -2,7 +2,7 @@
  * [INPUT]: 依赖 internal/config（Load/LoadConfig/LoadSettings/LookupContext）、internal/api（New/Option/WithDebug/DebugFormat/WithHeaders）、fmt、os、slices、strings；从 root.go 读取全局 Profile / AccessToken / MetaServerURL / Context / DebugMode，从 output.go 读取 resolvedOutput
  * [OUTPUT]: 对外提供 newClientFromProfile（变参 ...api.Option）/ newRepoClientFromProfile / debugOption（--debug × --output 合成 api.WithDebug）/ resolveAccessToken / accessTokenSource / metaServerURL / repoServerURL / resolveContext / contextName / resolveChannel / resolveRole 函数、withGateway helper、apiGatewayPath / EnvAccessToken / EnvMetaServerURL / EnvRepoServerURL / EnvContext 常量与 tokenSource 常量
  * [POS]: cmd 模块的公共 helper，统一「全局命令行入参 → API 客户端」的构建逻辑——profile / token / server / context / debug 全部由 root PersistentFlag 注入，子命令零参数调用；
- *        newClientFromProfile 收 ...api.Option 变参，把每命令横切选项（如 WithDryRun）追加到基础选项之后，写命令按需注入；
+ *        profileClient 同时返回 context、地址和租户提示，供声明式 Skill 定位锁文件作用域。newClientFromProfile 收 ...api.Option 变参，把每命令横切选项（如 WithDryRun）追加到基础选项之后，写命令按需注入；
  *        resolveAccessToken 是 token 取值链的唯一入口：--access-token flag > $MAKE_ACCESS_TOKEN > credentials[profile].access_token（resolveProfile / configure verify / whoami 共用，不允许第二条链）；
  *        resolveContext 是后端 context 解析链的唯一入口：--context > $MAKE_CLI_CONTEXT > credentials[profile].context > config[profile].context > [settings] context > production（profileContext 收口 profile 两级），回退 settings 时旧键 environment 未迁移即报错指引 doctor（login / trace / daemon / configure resolve|verify / context show 共用，不允许第二条链）；
  *        resolveProfile 收口凭证与配置解析；主机地址取值链 metaServerURL：flag > $MAKE_META_SERVER_URL > profile config > context 内置地址；repoServerURL 同构但无 flag 级（configure resolve / verify 同用，不允许手写第二条链），主机基址再经 withGateway 补网关前缀 /api/make
@@ -251,17 +251,25 @@ func resolveRole() (string, error) {
 // profile / server / env / debug 四个全局态都来自 rootCmd 的 PersistentFlag，子命令无需也不应再传 profile。
 // extra 是可选的每命令横切选项（如 WithDryRun）：基础选项之后追加，由具体写命令按需注入。
 func newClientFromProfile(extra ...api.Option) (*api.Client, error) {
+	client, _, err := profileClient(extra...)
+	return client, err
+}
+
+// 与请求共享一次配置解析，避免锁文件和实际请求选择不同的环境。
+type clientEndpoint struct{ context, server, tenant string }
+
+func profileClient(extra ...api.Option) (*api.Client, clientEndpoint, error) {
 	token, cp, headers, err := resolveProfile()
 	if err != nil {
-		return nil, err
+		return nil, clientEndpoint{}, err
 	}
-	_, c, err := resolveContext()
+	name, c, err := resolveContext()
 	if err != nil {
-		return nil, err
+		return nil, clientEndpoint{}, err
 	}
 	server := withGateway(metaServerURL(cp, c))
 	opts := append([]api.Option{debugOption(), api.WithHeaders(headers)}, extra...)
-	return api.New(server, token, opts...), nil
+	return api.New(server, token, opts...), clientEndpoint{name, server, cp.XTenantID}, nil
 }
 
 // debugOption 把全局 --debug 与被调命令的 --output 合成 api 的调试选项：

@@ -18,7 +18,7 @@ import (
 	"github.com/qfeius/makecli/internal/api"
 )
 
-const agentInfoTestBody = `{"code":200,"data":{"key":"poc_agent","name":"POC Agent","appKey":"agent_poc","description":"demo agent","modelKey":"deepseek","runtimeKey":"make-runtime-service","status":"disabled","prompt":"first line\nsecond line","meta":{"createdAt":"2026-10-13T00:00:00Z","updatedAt":"2026-10-14T00:00:00Z"},"plugins":[{"id":"binding_01","pluginKey":"mcp_make","enabled":false,"config":{"mode":"read"},"channelEndpoint":{"serverURL":"https://example.com/callback"}}]}}`
+const agentInfoTestBody = `{"code":200,"data":{"key":"poc_agent","name":"POC Agent","appKey":"agent_poc","description":"demo agent","configVersion":{"id":"rev1","version":2},"runtimeKey":"make-runtime-service","status":"disabled","prompt":"first line\nsecond line","meta":{"createdAt":"2026-10-13T00:00:00Z","updatedAt":"2026-10-14T00:00:00Z"},"plugins":[{"id":"binding_01","pluginKey":"mcp_make","enabled":false,"config":{"mode":"read"},"bindingStatus":{"state":"active","endpoint":{"serverURL":"https://example.com/callback"}}},{"id":"model","pluginKey":"make_model","enabled":true,"config":{"modelKey":"deepseek"}}]}}`
 
 func TestAgentInfoRemote(t *testing.T) {
 	for _, tc := range []struct {
@@ -73,7 +73,7 @@ func TestAgentInfoRemote(t *testing.T) {
 			if err := json.Unmarshal([]byte(out), &result); err != nil {
 				t.Fatal(err)
 			}
-			if result.Key != "poc_agent" || result.Prompt != "first line\nsecond line" || len(result.Plugins) != 1 || result.Plugins[0].Config["mode"] != "read" || result.Plugins[0].Enabled || result.Plugins[0].ChannelEndpoint == nil {
+			if result.Key != "poc_agent" || result.Prompt != "first line\nsecond line" || len(result.Plugins) != 2 || result.Plugins[0].Config["mode"] != "read" || result.Plugins[0].Enabled || result.Plugins[0].BindingStatus == nil {
 				t.Errorf("incomplete JSON: %s", out)
 			}
 		})

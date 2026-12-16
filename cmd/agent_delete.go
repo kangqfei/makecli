@@ -18,7 +18,7 @@ var confirmAgentDeleteFunc = func(key, appKey string) error {
 }
 
 func newAgentDeleteCmd() *cobra.Command {
-	var appKey, output string
+	var appKey, output, expected string
 	var yes bool
 	cmd := &cobra.Command{
 		Use:          "delete <agentKey>",
@@ -28,17 +28,17 @@ func newAgentDeleteCmd() *cobra.Command {
 		SilenceUsage: true,
 		Example:      "  makecli agent delete invoice_agent --app invoice_app\n  makecli agent delete invoice_agent --app invoice_app --yes",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runAgentDelete(args[0], appKey, output, yes)
+			return runAgentDelete(args[0], appKey, output, yes, expected)
 		},
 	}
-	cmd.Flags().StringVar(&appKey, "app", "", "actual environment app key (required)")
-	_ = cmd.MarkFlagRequired("app")
+	addAgentTarget(cmd, &appKey)
+	cmd.Flags().StringVar(&expected, "expected-version-id", "", "require this configVersion.id")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "skip the deletion confirmation prompt")
 	addOutputFlag(cmd, &output)
 	return cmd
 }
 
-func runAgentDelete(key, appKey, output string, skipConfirm bool) error {
+func runAgentDelete(key, appKey, output string, skipConfirm bool, expected string) error {
 	output, err := resolveOutputFormat(output)
 	if err != nil {
 		return err
@@ -58,7 +58,7 @@ func runAgentDelete(key, appKey, output string, skipConfirm bool) error {
 	if err != nil {
 		return err
 	}
-	if err := client.DeleteAgent(key, appKey); err != nil {
+	if err := client.DeleteAgent(key, appKey, expected); err != nil {
 		return err
 	}
 	if output == outputJSON {

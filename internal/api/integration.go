@@ -135,7 +135,8 @@ func (c *Client) OCR(filename string, content io.Reader, opts OCROptions) (map[s
 	for _, h := range headers {
 		req.Header.Set(h[0], h[1])
 	}
-	if c.debug != nil {
+	debug := c.debug.forRequest(false)
+	if debug != nil {
 		form := [][2]string{{"file", "@" + filename}}
 		if opts.BusinessID > 0 {
 			form = append(form, [2]string{"business_id", strconv.FormatInt(opts.BusinessID, 10)})
@@ -143,7 +144,7 @@ func (c *Client) OCR(filename string, content io.Reader, opts OCROptions) (map[s
 		if opts.VerifyVAT != nil {
 			form = append(form, [2]string{"verify_vat", strconv.FormatBool(*opts.VerifyVAT)})
 		}
-		c.debug.request(debugRequest{Method: http.MethodPost, URL: endpoint, Headers: headers, Form: form})
+		debug.request(debugRequest{Method: http.MethodPost, URL: endpoint, Headers: headers, Form: form})
 	}
 
 	resp, err := c.httpClient.Do(req)
@@ -152,12 +153,12 @@ func (c *Client) OCR(filename string, content io.Reader, opts OCROptions) (map[s
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	raw, err := io.ReadAll(resp.Body)
+	raw, err := readResponse(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("读取响应失败: %w", err)
 	}
-	if c.debug != nil {
-		c.debug.response(resp, raw)
+	if debug != nil {
+		debug.response(resp, raw)
 	}
 
 	var result struct {

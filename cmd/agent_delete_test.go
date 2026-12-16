@@ -113,7 +113,7 @@ func TestAgentDeleteFailure(t *testing.T) {
 			defer srv.Close()
 			agentCreateTestRoot(t, srv.URL)
 			out := captureStdout(t, func() {
-				if err := runAgentDelete("invoice_agent", "invoice_app", outputJSON, true); err == nil || !strings.Contains(err.Error(), tc.want) {
+				if err := runAgentDelete("invoice_agent", "invoice_app", outputJSON, true, ""); err == nil || !strings.Contains(err.Error(), tc.want) {
 					t.Errorf("error = %v, want %q", err, tc.want)
 				}
 			})
@@ -127,7 +127,7 @@ func TestAgentDeleteFailure(t *testing.T) {
 func TestAgentDeleteWithoutCredentials(t *testing.T) {
 	agentCreateTestRoot(t, "http://unused")
 	t.Setenv(EnvAccessToken, "")
-	if err := runAgentDelete("invoice_agent", "invoice_app", outputJSON, true); err == nil {
+	if err := runAgentDelete("invoice_agent", "invoice_app", outputJSON, true, ""); err == nil {
 		t.Fatal("expected missing credentials error")
 	}
 }
@@ -198,7 +198,7 @@ func TestAgentDeleteNonInteractive(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls++ }))
 	defer srv.Close()
 	agentCreateTestRoot(t, srv.URL)
-	err := runAgentDelete("invoice_agent", "invoice_app", outputJSON, false)
+	err := runAgentDelete("invoice_agent", "invoice_app", outputJSON, false, "")
 	if err == nil || !strings.Contains(err.Error(), "--yes") || !strings.Contains(err.Error(), `agent "invoice_agent" from app "invoice_app"`) {
 		t.Fatalf("expected non-interactive confirmation refusal, got %v", err)
 	}

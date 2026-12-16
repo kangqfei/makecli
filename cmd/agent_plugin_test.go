@@ -27,20 +27,23 @@ func TestAgentPluginList(t *testing.T) {
 				if r.Method != http.MethodPost || r.URL.Path != "/api/make/agent/v1/plugin" || r.Header.Get("X-Make-Target") != "MakeService.ListResources" || r.Header.Get("Authorization") != "Bearer override-token" {
 					t.Errorf("unexpected routing or credentials: %s %s", r.Method, r.URL)
 				}
-				var body map[string]map[string]int
+				var body struct {
+					AppKey     string
+					Pagination struct{ Page, Size int }
+				}
 				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 					t.Error(err)
 				}
-				if len(body) != 1 || body["pagination"]["page"] != 2 || body["pagination"]["size"] != 10 {
-					t.Errorf("request must only contain pagination: %+v", body)
+				if body.AppKey != "demo" || body.Pagination.Page != 2 || body.Pagination.Size != 10 {
+					t.Errorf("incorrect app or pagination: %+v", body)
 				}
-				_, _ = w.Write([]byte(`{"code":200,"data":[{"key":"mcp_make","name":"Make 工具","description":"查询应用数据","status":"available","capabilities":["tools","skills"],"configSchema":{"type":"object","properties":{"token":{"type":"string","writeOnly":true}},"required":["token"],"additionalProperties":false}},{"key":"channel_feishu","name":"飞书渠道","description":"接入消息","status":"available","capabilities":["channel"],"configSchema":{"type":"object","properties":{}}}],"pagination":{"page":2,"size":10,"total":12}}`))
+				_, _ = w.Write([]byte(`{"code":200,"data":[{"key":"mcp_make","name":"Make 工具","description":"查询应用数据","status":"available","type":"toolset","version":1,"ownerScope":"platform","configSchema":{"type":"object","properties":{"token":{"type":"string","writeOnly":true}},"required":["token"],"additionalProperties":false}},{"key":"channel_feishu","name":"飞书渠道","description":"接入消息","status":"available","type":"channel","version":1,"configSchema":{"type":"object","properties":{}}}],"pagination":{"page":2,"size":10,"total":12}}`))
 			}))
 			defer srv.Close()
 			root := agentCreateTestRoot(t, srv.URL)
 			parent, _, _ := root.Find([]string{"agent"})
 			parent.AddCommand(newAgentPluginCmd())
-			root.SetArgs([]string{"agent", "plugin", "list", "--page", "2", "--size", "10", "--output", output, "--access-token", "override-token"})
+			root.SetArgs([]string{"agent", "plugin", "list", "--app", "demo", "--page", "2", "--size", "10", "--output", output, "--access-token", "override-token"})
 			out := captureStdout(t, func() {
 				if err := root.Execute(); err != nil {
 					t.Fatal(err)
@@ -50,7 +53,7 @@ func TestAgentPluginList(t *testing.T) {
 				t.Fatalf("calls = %d, want 1", calls)
 			}
 			if output == outputTable {
-				for _, want := range []string{"KEY", "NAME", "DESCRIPTION", "STATUS", "CAPABILITIES", "mcp_make", "查询应用数据", "available", "tools, skills", "channel_feishu", "channel", "Showing 2 of 12 plugins"} {
+				for _, want := range []string{"KEY", "NAME", "DESCRIPTION", "STATUS", "TYPE", "VERSION", "OWNER", "mcp_make", "查询应用数据", "available", "toolset", "channel_feishu", "channel", "Showing 2 of 12 plugins"} {
 					if !strings.Contains(out, want) {
 						t.Errorf("missing %q in %s", want, out)
 					}
@@ -71,7 +74,7 @@ func TestAgentPluginList(t *testing.T) {
 			if len(result.Data) > 0 && !reflect.DeepEqual(result.Data[0].ConfigSchema, wantSchema) {
 				t.Errorf("configSchema must be preserved completely: %+v", result.Data[0].ConfigSchema)
 			}
-			if len(result.Data) != 2 || len(result.Data[0].Capabilities) != 2 || !strings.Contains(out, `"writeOnly": true`) || !strings.Contains(out, `"additionalProperties": false`) || result.Pagination.Count != 2 || result.Pagination.Page != 2 || result.Pagination.Size != 10 || result.Pagination.Total != 12 {
+			if len(result.Data) != 2 || result.Data[0].Type != "toolset" || !strings.Contains(out, `"writeOnly": true`) || !strings.Contains(out, `"additionalProperties": false`) || result.Pagination.Count != 2 || result.Pagination.Page != 2 || result.Pagination.Size != 10 || result.Pagination.Total != 12 {
 				t.Errorf("unexpected JSON: %s", out)
 			}
 		})
@@ -98,7 +101,7 @@ func TestAgentPluginListEmpty(t *testing.T) {
 			defer srv.Close()
 			agentCreateTestRoot(t, srv.URL)
 			out := captureStdout(t, func() {
-				if err := runAgentPluginList(1, 20, output); err != nil {
+				if err := runAgentPluginList("demo", 1, 20, output, "", nil); err != nil {
 					t.Fatal(err)
 				}
 			})
@@ -114,7 +117,7 @@ func TestAgentPluginListEmpty(t *testing.T) {
 
 func TestAgentPluginListInvalidInput(t *testing.T) {
 	for _, args := range [][]string{
-		{"--page", "0"}, {"--size", "0"}, {"--size", "101"}, {"--output", "yaml"}, {"extra"}, {"--app", "demo"},
+		{"--page", "0"}, {"--size", "0"}, {"--size", "101"}, {"--output", "yaml"}, {"extra"}, {"--app", ""}, {},
 	} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			calls := 0
@@ -141,7 +144,7 @@ func TestAgentPluginListFailure(t *testing.T) {
 	defer srv.Close()
 	agentCreateTestRoot(t, srv.URL)
 	out := captureStdout(t, func() {
-		if err := runAgentPluginList(1, 20, outputJSON); err == nil || !strings.Contains(err.Error(), "forbidden") {
+		if err := runAgentPluginList("demo", 1, 20, outputJSON, "", nil); err == nil || !strings.Contains(err.Error(), "forbidden") {
 			t.Errorf("expected forbidden, got %v", err)
 		}
 	})

@@ -1,0 +1,171 @@
+// 可移植配置导出和无副作用的运行检查。
+package cmd
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+
+	"github.com/qfeius/makecli/internal/api"
+	"github.com/spf13/cobra"
+	"gopkg.in/yaml.v3"
+)
+
+func newAgentExportCmd() *cobra.Command {
+	var s agentScope
+	cmd := &cobra.Command{Use: "export <agentKey>", Short: "Export portable configuration without binding IDs or secrets", Args: cobra.ExactArgs(1)}
+	addAgentTarget(cmd, &s.app)
+	format := cmd.Flags().String("output", "yaml", "yaml|json")
+	cmd.RunE = func(cmd *cobra.Command, args []string) error {
+		if *format != "yaml" && *format != "json" {
+			return fmt.Errorf("choose --output yaml or json")
+		}
+		_, a, err := s.agent(args[0])
+		if err != nil {
+			return err
+		}
+		config := portableAgent(a)
+		if *format == "json" {
+			return json.NewEncoder(os.Stdout).Encode(config)
+		}
+		return yaml.NewEncoder(os.Stdout).Encode(config)
+	}
+	return cmd
+}
+
+func portableAgent(a *api.Agent) map[string]any {
+	plugins := make([]map[string]any, 0, len(a.Plugins))
+	for i := range a.Plugins {
+		p := &a.Plugins[i]
+		cfg := cleanConfig(p.Config, "", p)
+		b := map[string]any{"pluginKey": p.PluginKey, "enabled": p.Enabled, "config": cfg}
+		if p.VersionPolicy != "" {
+			b["versionPolicy"] = p.VersionPolicy
+		}
+		if p.PluginVersion != nil && p.VersionPolicy != "latest" {
+			b["pluginVersion"] = *p.PluginVersion
+		}
+		plugins = append(plugins, b)
+	}
+	return map[string]any{"key": a.Key, "name": a.Name, "description": a.Description, "prompt": a.Prompt, "runtimeKey": a.RuntimeKey, "status": a.Status, "plugins": plugins}
+}
+
+// secretFields uses RFC 6901 pointers, including through arrays.
+func cleanConfig(v any, path string, p *api.AgentPlugin) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := map[string]any{}
+		for k, value := range x {
+			child := path + "/" + strings.ReplaceAll(strings.ReplaceAll(k, "~", "~0"), "/", "~1")
+			_, secret := p.SecretFields[child]
+			_, scoped := p.SecretFields["/config"+child]
+			if !secret && !scoped && !secretName.MatchString(k) {
+				out[k] = cleanConfig(value, child, p)
+			}
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			child := path + "/" + strconv.Itoa(i)
+			_, secret := p.SecretFields[child]
+			_, scoped := p.SecretFields["/config"+child]
+			if !secret && !scoped {
+				out[i] = cleanConfig(item, child, p)
+			}
+		}
+		return out
+	}
+	return v
+}
+
+type agentCheck struct {
+	Item   string `json:"item"`
+	Status string `json:"status"`
+	Detail string `json:"detail"`
+}
+
+func newAgentDoctorCmd() *cobra.Command {
+	var s agentScope
+	cmd := &cobra.Command{Use: "doctor <agentKey>", Short: "Check model, runtime, skills and channels without verification or writes", Args: cobra.ExactArgs(1)}
+	s.flags(cmd)
+	cmd.RunE = func(cmd *cobra.Command, args []string) error {
+		c, a, err := s.agent(args[0])
+		if err != nil {
+			return err
+		}
+		checks, err := inspectAgent(c, a)
+		if err != nil {
+			return err
+		}
+		channels := projectChannels(a.Plugins, "")
+		if s.json() {
+			return writeJSON(map[string]any{"checks": checks, "channels": channels})
+		}
+		fmt.Printf("%-22s %-16s %s\n", "CHECK", "STATUS", "DETAIL")
+		for _, r := range checks {
+			fmt.Printf("%-22s %-16s %s\n", r.Item, r.Status, r.Detail)
+		}
+		return renderChannels(channels)
+	}
+	return cmd
+}
+
+func inspectAgent(c *api.Client, a *api.Agent) ([]agentCheck, error) {
+	model := agentCheck{"model", "missing", a.Model()}
+	if _, err := uniqueBinding(a, "make_model"); err != nil {
+		model.Detail = err.Error()
+	} else if a.Model() != "" {
+		model.Status = "bound"
+	}
+	runtime := agentCheck{"runtime", "not listed", a.RuntimeKey}
+	for page := 1; ; page++ {
+		list, total, err := c.ListAgentRuntimes(page, 100)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range list {
+			if r.Key == a.RuntimeKey {
+				runtime.Status = "offline"
+				if r.Meta.Online {
+					runtime.Status = "online"
+				}
+				runtime.Detail += " (listed, compatibility not exposed)"
+				break
+			}
+		}
+		if runtime.Status != "not listed" || len(list) == 0 || page*100 >= total {
+			break
+		}
+	}
+	checks := []agentCheck{model, runtime}
+	for i := range a.Plugins {
+		p := &a.Plugins[i]
+		if p.PluginKey == "make_model" || strings.HasPrefix(p.PluginKey, "channel_") {
+			continue
+		}
+		v := 0
+		if p.PluginVersion != nil && p.VersionPolicy != "latest" {
+			v = *p.PluginVersion
+		}
+		plugin, err := c.GetPlugin(a.AppKey, p.PluginKey, v)
+		if err != nil {
+			checks = append(checks, agentCheck{p.PluginKey, "unverified", err.Error()})
+			continue
+		}
+		if plugin.Type != "skill" {
+			continue
+		}
+		status := plugin.Status
+		if p.VersionPolicy == "latest" && p.ResolvedPluginVersion > 0 && p.ResolvedPluginVersion != plugin.Version {
+			status = "version changed"
+		}
+		if p.VersionPolicy == "pinned" && v == 0 {
+			status = "missing version"
+		}
+		checks = append(checks, agentCheck{p.PluginKey, status, fmt.Sprintf("%s version=%d resolved=%d enabled=%t", p.VersionPolicy, plugin.Version, p.ResolvedPluginVersion, p.Enabled)})
+	}
+	return checks, nil
+}

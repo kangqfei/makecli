@@ -1,0 +1,266 @@
+// 应用级 Skill 生命周期，独立于顶层 skills 安装命令。
+package cmd
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+
+	"charm.land/huh/v2"
+	"github.com/mattn/go-isatty"
+	"github.com/qfeius/makecli/internal/api"
+	"github.com/spf13/cobra"
+)
+
+func newAgentSkillCmd() *cobra.Command {
+	group := &cobra.Command{Use: "skill", Short: "Manage Skill packages in a Make app"}
+	group.AddCommand(pluginListCommand(true), pluginInfoCommand(true, false), skillPushCommand(), skillPullCommand(), skillDeleteCommand())
+	group.AddCommand(&cobra.Command{Use: "init <dir>", Short: "Create a SKILL.md template", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		dir, err := filepath.Abs(args[0])
+		if err != nil {
+			return err
+		}
+		name := strings.ToLower(filepath.Base(dir))
+		if !packageNamePattern.MatchString(name) || len(name) > 64 {
+			name = "my-skill"
+		}
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return err
+		}
+		if st, err := os.Lstat(dir); err != nil || !st.IsDir() {
+			return fmt.Errorf("expected a directory, not a symlink")
+		}
+		return writeNewFile(filepath.Join(dir, skillEntry), []byte(fmt.Sprintf("---\nname: %s\ndescription: Describe when to use this skill.\n---\n\n# %s\n\nDescribe the steps and expected result.\n", name, name)))
+	}})
+	group.AddCommand(&cobra.Command{Use: "validate <dir>", Short: "Check local package format, paths and upload limits", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		source, files, err := skillSource(args[0])
+		if err != nil {
+			return err
+		}
+		return writeJSON(map[string]any{"files": files, "count": len(files), "sourceKind": source.Kind, "base64Length": len(source.Archive)})
+	}})
+	var s agentScope
+	status := &cobra.Command{Use: "status <requestId>", Short: "Read a published Skill receipt", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		if !requestIDPattern.MatchString(args[0]) {
+			return fmt.Errorf("invalid requestId")
+		}
+		c, err := newClientFromProfile()
+		if err != nil {
+			return err
+		}
+		r, err := c.SkillStatus(s.app, args[0])
+		if err != nil {
+			return err
+		}
+		return writeJSON(r)
+	}}
+	s.flags(status)
+	group.AddCommand(status)
+	return group
+}
+
+type skillPush struct {
+	agentScope
+	key, id  string
+	version  int
+	dry, yes bool
+}
+
+func skillPushCommand() *cobra.Command {
+	var o skillPush
+	cmd := &cobra.Command{Use: "push <path>", Short: "Preview then publish a directory or replace SKILL.md", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error { return o.run(args[0]) }}
+	o.flags(cmd)
+	f := cmd.Flags()
+	f.StringVar(&o.key, "key", "", "update this Skill instead of creating one")
+	f.IntVar(&o.version, "expected-version", 0, "required current version for updates")
+	cmd.MarkFlagsRequiredTogether("key", "expected-version")
+	f.BoolVar(&o.dry, "dry-run", false, "preview only")
+	f.StringVar(&o.id, "request-id", "", "publication idempotency key (preview ID with --dry-run)")
+	f.BoolVarP(&o.yes, "yes", "y", false, "confirm publication after preview")
+	return cmd
+}
+
+var digestPattern = regexp.MustCompile("^[0-9a-f]{64}$")
+
+func (o *skillPush) run(path string) error {
+	source, files, err := skillSource(path)
+	if err != nil {
+		return err
+	}
+	if source.Kind == "markdown_upload" {
+		fmt.Fprintln(os.Stderr, "Markdown upload replaces only SKILL.md. Other package files are preserved.")
+	}
+	c, err := newClientFromProfile()
+	if err != nil {
+		return err
+	}
+	req := api.PluginWrite{AppKey: o.app, Key: o.key, ExpectedVersion: o.version, RequestID: agentRequestID(""), Source: source, DryRun: true}
+	if o.dry && o.id != "" {
+		req.RequestID = o.id
+	}
+	preview, err := previewSkill(c, req)
+	if err != nil {
+		return err
+	}
+	if !o.dry {
+		if err := json.NewEncoder(os.Stderr).Encode(preview); err != nil {
+			return err
+		}
+	}
+	if skillConflict(preview) {
+		if o.dry {
+			if err := writeJSON(preview); err != nil {
+				return err
+			}
+		}
+		return fmt.Errorf("skill conflict: inspect existingKey and existingVersion, use --key and --expected-version for an intentional update")
+	}
+	if preview.Status != "ready" || preview.Candidate == nil || !digestPattern.MatchString(preview.Candidate.Package.ManifestDigest) {
+		return fmt.Errorf("missing ready candidate or invalid manifest digest")
+	}
+	if o.key != "" && source.Kind == "zip_upload" {
+		old, err := c.GetPlugin(o.app, o.key, o.version, "files")
+		if err != nil {
+			return err
+		}
+		if old.Type != "skill" || old.Package == nil || old.Package.Files == nil {
+			return fmt.Errorf("missing current Skill file manifest")
+		}
+		if err := json.NewEncoder(os.Stderr).Encode(packageChanges(old.Package.Files, files)); err != nil {
+			return err
+		}
+	}
+	if o.dry {
+		return writeJSON(preview)
+	}
+	if !o.yes {
+		if !isatty.IsTerminal(os.Stdin.Fd()) {
+			return fmt.Errorf("review preview and re-run with --yes to publish")
+		}
+		var yes bool
+		if err := huh.NewConfirm().Title(fmt.Sprintf("Publish Skill to app %q?", o.app)).Value(&yes).Run(); err != nil {
+			return err
+		}
+		if !yes {
+			return fmt.Errorf("publication cancelled")
+		}
+	}
+	req.Source.ExpectedManifestDigest = preview.Candidate.Package.ManifestDigest
+	req.RequestID = agentRequestID(o.id)
+	req.DryRun = false
+	fmt.Fprintf(os.Stderr, "Publishing requestId=%s\n", req.RequestID)
+	receipt, err := publishSkill(c, req)
+	if err != nil {
+		return err
+	}
+	return writeJSON(receipt)
+}
+
+func skillConflict(preview *api.PluginWriteResult) bool {
+	return preview.Status == "conflict" || len(preview.Conflict) > 0 && string(preview.Conflict) != "null"
+}
+
+func previewSkill(c *api.Client, req api.PluginWrite) (*api.PluginWriteResult, error) {
+	preview, err := c.WriteSkill(req)
+	if err != nil {
+		return nil, err
+	}
+	if !preview.Accepts(api.PluginPackageV1) {
+		return nil, fmt.Errorf("server did not acknowledge plugin-package-v1, publication stopped")
+	}
+	if !preview.DryRun || preview.RequestID != req.RequestID || preview.SourceKind != req.Source.Kind {
+		return nil, fmt.Errorf("invalid Skill preview receipt")
+	}
+	return preview, nil
+}
+
+func publishSkill(c *api.Client, req api.PluginWrite) (*api.PluginWriteResult, error) {
+	saved, err := c.WriteSkill(req)
+	if err != nil {
+		return nil, fmt.Errorf("publication requestId=%s: %w", req.RequestID, err)
+	}
+	if !saved.Accepts(api.PluginPackageV1) || !publishedSkill(saved, &req) {
+		return nil, fmt.Errorf("unexpected publication receipt, check skill status %s", req.RequestID)
+	}
+	receipt, err := c.SkillStatus(req.AppKey, req.RequestID)
+	if err != nil {
+		return nil, fmt.Errorf("publication submitted, check skill status %s: %w", req.RequestID, err)
+	}
+	if !receipt.Accepts(api.PluginPackageV1) || !publishedSkill(receipt, &req) || receipt.Plugin.Key != saved.Plugin.Key || receipt.Plugin.Version != saved.Plugin.Version {
+		return nil, fmt.Errorf("skill readback mismatch, check skill status %s", req.RequestID)
+	}
+	return receipt, nil
+}
+
+func publishedSkill(r *api.PluginWriteResult, req *api.PluginWrite) bool {
+	p := r.Plugin
+	// 内容和元数据均未变化时，服务端沿用原版本。
+	return !r.DryRun && r.RequestID == req.RequestID && r.Status == "published" &&
+		p != nil && p.Key != "" && p.Type == "skill" && (req.Key == "" || p.Key == req.Key) &&
+		req.ExpectedVersion >= 0 && p.Version >= max(1, req.ExpectedVersion) &&
+		p.Package != nil && p.Package.ManifestDigest == req.Source.ExpectedManifestDigest
+}
+
+func packageChanges(old []api.FileEntry, files []string) map[string][]string {
+	existing := map[string]bool{}
+	for _, f := range old {
+		existing[f.Path] = true
+	}
+	added, removed := []string{}, []string{}
+	for _, name := range files {
+		if !existing[name] {
+			added = append(added, name)
+		}
+		delete(existing, name)
+	}
+	for name := range existing {
+		removed = append(removed, name)
+	}
+	slices.Sort(added)
+	slices.Sort(removed)
+	return map[string][]string{"addedFiles": added, "removedFiles": removed}
+}
+
+func skillDeleteCommand() *cobra.Command {
+	var s agentScope
+	cmd := &cobra.Command{Use: "delete <pluginKey>", Short: "Review usage before deleting an app Skill", Args: cobra.ExactArgs(1)}
+	s.flags(cmd)
+	version := cmd.Flags().Int("expected-version", 0, "current version")
+	_ = cmd.MarkFlagRequired("expected-version")
+	yes := cmd.Flags().BoolP("yes", "y", false, "confirm after usage check")
+	id := cmd.Flags().String("request-id", "", "idempotency key")
+	cmd.RunE = func(cmd *cobra.Command, args []string) error {
+		c, err := newClientFromProfile()
+		if err != nil {
+			return err
+		}
+		p, err := c.GetPlugin(s.app, args[0], 0, "usage")
+		if err != nil {
+			return err
+		}
+		if p.Type != "skill" || p.Version != *version || p.Usage == nil || !digestPattern.MatchString(p.Usage.ImpactDigest) {
+			return fmt.Errorf("expected Skill version or impact digest unavailable")
+		}
+		if err := json.NewEncoder(os.Stderr).Encode(p.Usage); err != nil {
+			return err
+		}
+		if !*yes {
+			if err := confirmDeletionByTypingKey(p.Key, fmt.Sprintf("skill %q in app %q", p.Key, s.app)); err != nil {
+				return err
+			}
+		}
+		result, err := c.DeleteSkill(s.app, p.Key, agentRequestID(*id), *version, p.Usage.ImpactDigest)
+		if err != nil {
+			return err
+		}
+		if result.Key != p.Key || result.DeletedVersion != *version {
+			return fmt.Errorf("skill deletion receipt mismatch")
+		}
+		return writeJSON(result)
+	}
+	return cmd
+}

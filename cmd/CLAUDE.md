@@ -124,9 +124,12 @@
 - `promote_test.go`: 覆盖 runPromote（promoteMeta 按路径 + X-Make-Target 路由的 Meta mock：CreateResource 以 beta key 发起并打印 Promote ID + --status --id 指引、abort 短路不触达发布接口、--yes 跳过确认、beta 从未部署 fail-fast、总览 500 降级 unknown 仍发布、无 beta 配对报错、--wait json stdout 纯 JSON 含 app/betaApp/url）+ runPromoteStatus（--status/--id 缺半边经 newPromoteCmd().Execute 在 RunE 入口拒绝、请求携带 beta key + 给定 promoteId 且运行中不渲染 URL、--wait 轮询至 SUCCEEDED 跃迁去重并渲染 URL、FAILED → errPromoteFailed 带 Message 无 URL 且 ExitCode=2、not-found 窗口期容忍后 errWaitTimeout）；stubConfirmPromote 打桩确认并计数，setupPromote 复用 enterAppDir/saveDefaultToken/stubPollInterval/stubMetaServer 并隔离 HOME
 - `preflight.go`: preflight 顶级子命令，以 make-build-service build_spec.md 第 5 节检查清单为实现依据（可选位置参数 [dir]，默认 cwd；--app-type 已移除）：构建模式 A/B 自动判定（apps/ui|service/package.json 任一存在→A，否则 B）、包管理器按 lockfile 优先级判定（pnpm>yarn>npm，检测目录 A=apps/ B=根；无 lockfile 回退 npm）；buildPreflightContext 一次收集事实（各 package.json/pnpm-workspace.yaml 三态投影 pkgFile、app.yaml 单次解析得出 appKey/appYAMLReadable 事实，resolveRepoName 复用该事实取 key 回退目录名而非重新解析），preflightChecks 表驱动求值（条目与 spec 1:1：G1/G2/P1、A1-A9/A11/A15(TEMP)、B1-B3 + makecli 自有 D1=apps/dsl/ 存在且 app.yaml key 可读（目录在但 key 读不出同样报错）、D2=组件模式下验证 .dockerignore 规则，并检查 UI/Service 固定入口文件、Service 依赖清单及存在时的 UI nginx.conf 是否被排除（不要求 dist 已生成；不检查完整产物依赖）；BUILD-TIME 启发式 A10/A12/A13/A14/B4 本版不做），A8 刻意不限模式（spec §7 要求孤儿组件目录回退 B 时同报 A8+B1）；ERROR/WARN/INFO 三级输出（✓/✗/!/i + 检查 ID），失败条目附 How to fix 块（每条 fix 指引：为什么+改哪+改成什么，面向 AI agent 一步收敛；A15 按 ctx.lockfiles 是否为空分支，无 lockfile 可 import 时不建议 `pnpm import`）；存在 ERROR 返回 errPreflightFailed（退出码 1），仅 WARN/INFO 放行，作 CI/deploy 前置门禁
 - `preflight_test.go`: 覆盖 preflight 的单元测试（文件投影 workspacesField 双形态/pkgFile 三态/pnpm-workspace 解析、lockfile 优先级与 npm 回退、workspaceCovers glob 各形态、上下文构建含孤儿组件目录不触发模式 A、repoName 两来源、检查表全条目含 spec §7 常见失败结构 8 行与 A8+B1 同报、渲染与退出码含 How to fix 块/仅警告放行/--app-type 已移除），evalChecks 白盒跑表收集分级 id + pfModeAPnpm/pfModeAYarn/pfModeB 全绿夹具做减法 + t.TempDir 隔离文件系统；TestPreflightChecksTableInvariants 守护表不变式（ERROR/WARN 必有 fix、ERROR 必有 label）；D1 补测 app.yaml 缺失/不可读 YAML/key 为空三种「目录在但 key 读不出」场景；TestA15FixHint 锁定 fix 按 ctx.lockfiles 分支（有 lockfile 建议 pnpm import，无则只建议 pnpm install）；D2 验证 UI/Service 的 dist 或自定义 nginx.conf 被忽略时提前报错、通配符与后续反向规则生效、无效规则（含未命中的反向规则）被拒绝，以及未启用组件不误报
-- `apply.go`: apply 子命令，从 YAML 文件/目录批量应用资源（create-or-update 语义：按 Key 检测存在性，App/Entity/Relation 不存在则创建/已存在则更新；App vars 单独同步 Beta runtime，requiredSecrets 随 App 保存）；存在性判定经 api.ErrNotFound 哨兵——仅"确实不存在"才创建，Get 的瞬时/传输/非 not-found 错误一律上抛不创建（杜绝误建重复资源或把 update 降级为 create）；依赖顺序 App→Entity→Relation；ResourceManifest 提供 Key（标识符）/Name（展示名）/Type/AppKey/Meta/Properties 字段；applyEntity 经 extractUniqueConstraints 从 properties.uniqueConstraints 结构性透传唯一性约束（合法性交服务端）→构建 api.EntityProperties 写入；支持多文档 YAML；目录扫描经 loadManifestsFromDir（filepath.WalkDir）递归，--max-depth 控深度（1=当前目录/2=含子目录默认/0=不限，负值拒绝），隐藏文件与隐藏子目录（.git 等）跳过，subdirLevel 算相对根层级做剪枝；loadManifestsFromDir/subdirLevel 被 diff 复用
+- `apply.go`: apply 子命令，从 YAML 文件/目录批量应用资源（create-or-update 语义：按 Key 检测存在性，App/Entity/Relation 不存在则创建/已存在则更新；App vars 单独同步 Beta runtime，requiredSecrets 随 App 保存）；存在性判定经 api.ErrNotFound 哨兵——仅"确实不存在"才创建，Get 的瞬时/传输/非 not-found 错误一律上抛不创建（杜绝误建重复资源或把 update 降级为 create）；依赖顺序 App→Entity→Relation→AgentSkill→Agent；ResourceManifest 增加仅本地使用的 SourcePath，YAML 参照文件相对清单目录定位；applyEntity 经 extractUniqueConstraints 从 properties.uniqueConstraints 结构性透传唯一性约束（合法性交服务端）→构建 api.EntityProperties 写入；支持多文档 YAML；目录扫描经 loadManifestsFromDir（filepath.WalkDir）递归，--max-depth 控深度（1=当前目录/2=含子目录默认/0=不限，负值拒绝），隐藏文件与隐藏子目录（.git 等）跳过，subdirLevel 算相对根层级做剪枝；loadManifestsFromDir/subdirLevel 被 diff 复用
+- `agent_manifest.go`、`agent_manifest_input.go` 负责两类清单的本地校验、Beta 配对、依赖顺序与差异统计。root 在批次通过校验后才启动更新检查。无新清单时沿用原比较范围和 JSON。
+- `agent_manifest_plan.go` 仅计划显式字段更新和单绑定操作，按回执传递版本。服务端不支持预检的创建和待发布引用标明本地计划。
+- `agent_manifest_skill.go`、`agent_manifest_lock.go` 复用 Skill 预检、发布及回读，按后端、租户和实际应用原子保存非密钥映射。`agent_manifest*_test.go` 通过公开 Schema 校验进程内请求和生命周期。
 - `apply_test.go`: apply 子命令的单元测试，覆盖单文件、多文档、目录扫描、Relation 创建/更新/缺 appKey 字段错误、App+Entity+Relation 混合目录场景、uniqueConstraints 到达线缆 + extractUniqueConstraints 解析/错误
-- `diff.go`: diff 子命令，对比远端 Meta Server 上 App **beta 环境**的 DSL（Entity + Relation + 唯一性约束）与本地 YAML 文件的差异——本地代码经 deploy 只推 beta、production 由 promote 发布，故基线固定 beta：client 经 api.WithAppRole(api.RoleBeta) 让每个远端请求带 ?appRole=beta，无 --env 旋钮；App key 从 YAML 自动推断（Make.App key 或 Entity/Relation appKey 字段）；分页获取全部远端资源，按 Key 匹配后逐字段（key）/端点（entityKey）/唯一性约束（compareConstraints 按 name 匹配、fields 顺序敏感 slices.Equal）比对，约束差异并入 EntityDiff.Constraints 且影响 entity changed 判定；支持 -f（必选）/ --output / --max-depth（与 apply 同款，默认 2，0=不限，复用 loadManifestsFromDir，保证 diff/apply 目录展开一致）；退出码 0=无差异 1=有差异（table 与 json 模式一致，经 errDiffFound 哨兵上抛到 main 转译，不再用 os.Exit，可单测）；真实错误与 errDiffFound 哨兵均交由 reportExecuteError（errors.go 单一出口）处理——哨兵静默、真实错误打印
+- `diff.go`: diff 子命令，对比远端 Meta Server 上 App **beta 环境**的 DSL（Entity + Relation + 唯一性约束）与本地 YAML 文件的差异——本地代码经 deploy 只推 beta、production 由 promote 发布，故基线固定 beta：client 经 api.WithAppRole(api.RoleBeta) 让旧 DSL 的 Meta 请求带 ?appRole=beta，Agent 通过无角色参数的客户端查询实际 Beta 键，无 --env 旋钮；App key 从 YAML 自动推断（Make.App key 或 Entity/Relation appKey 字段）；分页获取全部远端资源，按 Key 匹配后逐字段（key）/端点（entityKey）/唯一性约束（compareConstraints 按 name 匹配、fields 顺序敏感 slices.Equal）比对，约束差异并入 EntityDiff.Constraints 且影响 entity changed 判定；支持 -f（必选）/ --output / --max-depth（与 apply 同款，默认 2，0=不限，复用 loadManifestsFromDir，保证 diff/apply 目录展开一致）；退出码 0=无差异 1=有差异（table 与 json 模式一致，经 errDiffFound 哨兵上抛到 main 转译，不再用 os.Exit，可单测）；真实错误与 errDiffFound 哨兵均交由 reportExecuteError（errors.go 单一出口）处理——哨兵静默、真实错误打印
 - `diff_test.go`: 覆盖 diff 子命令核心逻辑的单元测试（computeDiff/computeRelationDiff/computeDiffUniqueConstraints/fetchAllEntities/fetchAllRelations/jsonDeepEqual/runDiff 错误路径），用 httptest 隔离网络
 - `schema.go`: schema 顶级子命令，按 appKey 调用 MakeService.GetResource 获取聚合 Schema（App + Entities + Relations），JSON 输出
 - `schema_test.go`: 覆盖 runSchema 的单元测试（成功/无凭证/API错误/未知profile），用 httptest 隔离网络
@@ -154,8 +157,12 @@
 - `daemon_test.go`: 覆盖 resolveAgentGatewayURL 取值链（三 context preset / env var 覆盖 / flag 最高优先），setContextFlag + MAKE_CLI_CONFIG_DIR 隔离全局态
 - `trace.go`: trace 顶级子命令（**Hidden**，内部排障工具）——按 `--id/-i` 与回溯窗口（`--days/-d`、`--hours/-H`（-h 归 help）、`--minutes/-m` 三者相加，全零默认 10 分钟，负值拒绝）拼 OpenObserve `/web/traces/trace-details` 直达 URL（org_identifier/stream 固定 default，from/to 为微秒级 Unix 时间戳，to=now、from=to−窗口），先回显 stdout 再经 openBrowserFunc 打开本地浏览器；基址随全局 --context 取 config.Context.TraceServerURL（dev/test → openobserve.qtech.cn，production → openobserve.qfei.cn）；traceURL/traceWindow 纯函数，nowFunc 包级可打桩
 - `trace_test.go`: 覆盖 Hidden 标记、短 flag（-i/-d/-H/-m）、URL 微秒时间戳与 from<to 生成规则、窗口合成（默认/相加/负值）、缺 --id 报错、三 context→OpenObserve 基址映射与 stdout 回显（openBrowserFunc/nowFunc 打桩）
-- `agent.go`: agent 命令组，默认显示帮助；管理命令归 AGENT MANAGEMENT COMMANDS，runtime/model/plugin 归 CATALOG COMMANDS；组织 create/list/info/delete/enable/disable 远端管理、runtime/model/plugin 目录与 run 本地运行，validAgentAppKey 统一应用归属校验。
-- `agent_plugin.go`: plugin 命令组默认帮助，list 不要求 App；分页 1/20，size 上限 100；表格摘要含 key/name/description/status/capabilities，JSON 保留完整 configSchema。
+- `agent.go`、`agent_target.go` 负责命令分组、实际应用解析和远端输入约束。显式应用键不隐式切环境，工程默认 Beta。
+- `agent_update.go`、`agent_inspect.go` 按显式参数更新、脱敏导出和只读体检。
+- `agent_binding.go`、`agent_channel.go` 负责单绑定和渠道状态。按插件读后写和停用 WebChat 时校验配置版本。只有 verify 触发实时核验。
+- `agent_skill.go`、`agent_skill_package.go`、`agent_skill_pull.go`、`agent_swap*.go` 负责应用 Skill 包预检、发布、回读、校验下载及替换。
+- `agent_wave_test.go` 以进程内 HTTP 传输验证命令、应用范围、安全门禁和文件处理。`agent_swap_unix_test.go` 检查目录交换降级条件。
+- `agent_plugin.go` 查询应用插件目录、详情、使用方、校验并下载文件，复用到 agent skill。
 - `agent_plugin_test.go`: httptest 验证插件目录请求、分页、权限凭证、完整 Schema、空列表和参数无请求。
 - `agent_model.go`: model 命令组默认帮助，list 不要求 App；分页 1/20，size 上限 100，表格展示模型标识/服务商/多模态能力，JSON 完整目录字段（含可选推理参数）。
 - `agent_model_test.go`: httptest 验证模型目录路由、分页、身份、输出、可选推理参数与 false 保留、空数组和失败无成功回执。
@@ -163,16 +170,16 @@
 - `agent_runtime_test.go`: httptest 验证目录请求仅分页、身份、输出、在线/离线、空列表、参数无请求和服务端错误。
 - `agent_run.go`: run 隐藏本地聊天/编程入口，命令实例持有 token/gateway/model/prompt/system/approve/chat-only；-p 一次性，无 -p 交互，复用 internal/agent。
 - `agent_run_test.go`: 验证参数迁移与无参约束、token 优先级、编程/纯聊天一次性与 REPL 的 HTTP/SSE 接线。
-- `agent_status.go`: enable/disable 共用命令构造，--app 必填，仅提交 key/appKey/status，输出保存后的完整 JSON 或启停回执。
+- `agent_status.go`: enable/disable 共用命令构造，使用统一应用解析，默认仅提交 key/appKey/status，可指定配置版本、幂等键和预检。
 - `agent_status_test.go`: httptest 验证启停状态、参数顺序、仅状态更新、凭证、完整响应和失败无输出。
 - `agent_info.go`: agent info <agentKey> --app <appKey>，单次只读 GetResource，基本信息/提示词/插件表格与完整 JSON 输出；支持 --app 放在 info 前。
 - `agent_info_test.go`: httptest 验证详情路由、参数顺序、完整配置、插件与空列表显示、鉴权/不存在错误和输入无请求。
-- `agent_delete.go`: agent delete <agentKey> --app <appKey>，必填实际环境应用，校验后输入 Agent key 确认（显示所属 App），--yes/-y 跳过、非 TTY 拒绝；确认通过后单次删除；auto/table/json 输出，JSON 返回 key/appKey/deleted，历史保留。
+- `agent_delete.go`: agent delete <agentKey> --app <appKey>，可指定配置版本，校验后输入 Agent key 确认（显示所属 App），--yes/-y 跳过、非 TTY 拒绝；确认通过后单次删除；auto/table/json 输出，JSON 返回 key/appKey/deleted，历史保留。
 - `agent_delete_test.go`: httptest 验证删除路由、应用范围、全局凭证、输出、参数校验无请求、输入 key 确认、--yes/-y 跳过、取消与非 TTY 零请求及失败无成功回执。
 - `agent_list.go`: agent list --app <appKey> 分页列出实际应用内的 Agent；appKey 经 celString 转成 filter.expression 等值条件，--page 默认 1、--size 默认 20 且上限 100；输出沿用 app list 的 auto/table/json 与 count/page/size/total，概要不展开 prompt/plugins。
 - `agent_list_test.go`: httptest 覆盖应用筛选转义、分页、凭证、概要 JSON/表格、空列表、非法输入无请求和服务端错误。
-- `agent_create.go`: agent create <agentKey> 只创建远端配置，不写本地工程；--app 指定实际环境 appKey，固定 runtimeKey=make-runtime-service，--app/--model 必填，--name 默认 key，--status 默认 disabled；--prompt/--prompt-file 互斥，--plugins-json 复用 inline/@file/stdin 严格解析；凭证与后端走 newClientFromProfile，输出走 auto/table/json，应用归属校验与 list 共用 validAgentAppKey。
-- `agent_create_test.go`: 覆盖子命令分发、全局凭证与端点、appKey 归属与旧字段移除、固定运行服务、默认值、提示词/插件文件和 stdin、错误无副作用及 JSON/文本输出。
+- `agent_create.go`: agent create <agentKey> 只创建远端配置，不写本地工程；--app 指定实际环境 appKey，未指定 --runtime 时省略，--model 编译为 make_model 绑定，--name 默认 key，--status 默认 disabled；--prompt/--prompt-file 互斥，--plugins-json 复用 inline/@file/stdin 严格解析；凭证与后端走 newClientFromProfile，输出走 auto/table/json，应用归属校验与 list 共用 validAgentAppKey。
+- `agent_create_test.go`: 覆盖子命令分发、全局凭证与端点、appKey 归属与旧字段移除、可选运行服务、默认值、提示词/插件文件和 stdin、错误无副作用及 JSON/文本输出。
 - `agent_test.go`: 验证 agent 公开帮助、默认帮助无 token/网络要求、run 隐藏但可显式调用、运行参数不在父命令出现。
 - `integration.go`: integration 命令组，挂载 ocr 子命令；预留扩展点供未来其它 integration（translate / asr / embed 等）
 - `integration_ocr.go`: integration ocr 子命令，校验文件后缀（.pdf/.ofd/.png/.jpg/.jpeg）后通过 newClientFromProfile 上传，调用 api.OCR；renderOCRTable 风格对齐 entity list <name>：顶部 File/Bills/Took 头部 + 每张票一个 tablewriter LABEL/VALUE 边框表格，按 spec sample 解析 result.pages[].bills[].items[]（过滤空值），断言失败回退 JSON；支持 -f|--file（必选）/ --profile / --output（table|json）/ --business-id / --verify-vat（默认 true，仅 Changed 时显式发送）/ --coord-restore-original / --pages / --crop-complete / --crop-value / --merge-elec / --return-ppi
@@ -187,7 +194,7 @@ app.go → clone.go / pull.go → runAppSync → deploy.go / git.go
          clone_test.go（复用 deploy_test.go 的本地仓库夹具）
        → app_list.go（list / +favo）→ runAppList → api.ListApps
          app_list_test.go（快捷查询与显式筛选等价）
-agent.go → agent_create.go / agent_list.go / agent_delete.go / agent_info.go / agent_status.go → internal/api/agent.go
+agent.go → agent_target.go / agent_update.go / agent_inspect.go / agent_create.go / agent_list.go / agent_delete.go / agent_info.go / agent_status.go → internal/api/agent.go
            agent_delete_test.go（删除范围、确认门禁、路由、回执与失败验证）
 agent.go → agent_plugin.go → internal/api/agent_plugin.go（插件目录）
 agent.go → agent_model.go → internal/api/agent_model.go（模型目录）

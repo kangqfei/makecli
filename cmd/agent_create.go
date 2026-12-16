@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 cmd/client、cmd/app 的 validResourceKey、cmd/agent 的 validAgentAppKey、cmd/apply 的 defaultName、cmd/jsonflag、cmd/output，internal/api、fmt、os、strings、github.com/spf13/cobra
  * [OUTPUT]: 对外提供 newAgentCreateCmd；包内 runAgentCreate / agentCreateRequest / agentCreateOptions
- * [POS]: cmd/agent 的远端配置创建子命令；--app 指定实际环境 appKey，固定 runtimeKey=make-runtime-service，不生成本地工程；--model 映射 API modelKey
+ * [POS]: cmd/agent 的远端配置创建子命令；--app 指定实际环境 appKey，可选 --runtime，不生成本地工程；--model 编译为 make_model 绑定
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 
@@ -16,9 +16,9 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// agentCreateOptions 只包含用户可配置的创建输入，运行服务由命令确定。
+// agentCreateOptions 只包含用户可配置的创建输入，缺省运行服务由平台确定。
 type agentCreateOptions struct {
-	appKey, name, modelKey, description, prompt, promptFile, status, pluginsJSON, output string
+	appKey, name, modelKey, runtime, description, prompt, promptFile, status, pluginsJSON, output string
 }
 
 func newAgentCreateCmd() *cobra.Command {
@@ -26,7 +26,7 @@ func newAgentCreateCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:          "create <agentKey>",
 		Short:        "Create an agent on Make app",
-		Long:         "Create a remote agent belonging to the actual environment appKey specified by --app, with runtimeKey=make-runtime-service. No local files are created.",
+		Long:         "Create an agent. The platform selects the default runtime. No local files are created.",
 		Args:         cobra.ExactArgs(1),
 		SilenceUsage: true,
 		Example: `  makecli agent create expense_agent --app expense_app --model deepseek --name "报销助手"
@@ -36,8 +36,8 @@ func newAgentCreateCmd() *cobra.Command {
 			return runAgentCreate(args[0], o)
 		},
 	}
-	cmd.Flags().StringVar(&o.appKey, "app", "", "actual environment app key (required)")
-	_ = cmd.MarkFlagRequired("app")
+	addAgentTarget(cmd, &o.appKey)
+	cmd.Flags().StringVar(&o.runtime, "runtime", "", "runtime key (default selected by server)")
 	cmd.Flags().StringVar(&o.name, "name", "", "agent display name (defaults to agentKey)")
 	cmd.Flags().StringVar(&o.modelKey, "model", "", "model catalog key (required)")
 	_ = cmd.MarkFlagRequired("model")
@@ -72,15 +72,15 @@ func runAgentCreate(key string, o agentCreateOptions) error {
 		return writeJSON(saved)
 	}
 	fmt.Printf("Agent '%s' created successfully\n", saved.Key)
-	fmt.Printf("%-10s %s\n%-10s %s\n%-10s %s\n", "App", saved.AppKey, "Model", saved.ModelKey, "Status", saved.Status)
+	fmt.Printf("%-10s %s\n%-10s %s\n%-10s %s\n", "App", saved.AppKey, "Model", saved.Model(), "Status", saved.Status)
 	return nil
 }
 
 // agentCreateRequest 在请求前读取文件并检查基本形态，插件 Schema 与目录权限交服务端校验。
 func agentCreateRequest(key string, o agentCreateOptions) (api.CreateAgentRequest, error) {
 	req := api.CreateAgentRequest{
-		Key: key, Name: defaultName(o.name, key), ModelKey: o.modelKey,
-		AppKey: o.appKey, RuntimeKey: "make-runtime-service",
+		Key: key, Name: defaultName(o.name, key),
+		AppKey: o.appKey, RuntimeKey: o.runtime,
 		Description: o.description, Prompt: o.prompt, Status: o.status,
 	}
 	if err := validResourceKey(key); err != nil {
@@ -89,7 +89,7 @@ func agentCreateRequest(key string, o agentCreateOptions) (api.CreateAgentReques
 	if err := validAgentAppKey(req.AppKey); err != nil {
 		return req, err
 	}
-	if strings.TrimSpace(req.Name) == "" || strings.TrimSpace(req.ModelKey) == "" {
+	if strings.TrimSpace(req.Name) == "" || strings.TrimSpace(o.modelKey) == "" {
 		return req, fmt.Errorf("--name and --model must not be blank")
 	}
 	if o.status != "enabled" && o.status != "disabled" {
@@ -109,6 +109,24 @@ func agentCreateRequest(key string, o agentCreateOptions) (api.CreateAgentReques
 		if req.Plugins == nil {
 			return req, fmt.Errorf("--plugins-json must be a JSON array")
 		}
+	}
+	found := false
+	for i := range req.Plugins {
+		p := &req.Plugins[i]
+		if err := validatePluginInput(*p); err != nil {
+			return req, err
+		}
+		if p.PluginKey != "make_model" {
+			continue
+		}
+		if found || p.Config["modelKey"] != o.modelKey || p.Enabled != nil && !*p.Enabled {
+			return req, fmt.Errorf("conflicting make_model binding and --model")
+		}
+		found = true
+		p.Enabled = boolPtr(true)
+	}
+	if !found {
+		req.Plugins = append(req.Plugins, api.CreateAgentPlugin{PluginKey: "make_model", Enabled: boolPtr(true), Config: map[string]any{"modelKey": o.modelKey}})
 	}
 	return req, nil
 }

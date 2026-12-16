@@ -1,0 +1,177 @@
+// 远端 Agent 命令共享的应用解析和输入约束。显式应用不隐式换环境。
+package cmd
+
+import (
+	"crypto/rand"
+	"fmt"
+	"regexp"
+	"strings"
+
+	"github.com/qfeius/makecli/internal/api"
+	"github.com/spf13/cobra"
+)
+
+func addAgentTarget(cmd *cobra.Command, app *string) {
+	f := cmd.Flags()
+	f.StringVar(app, "app", "", "actual environment app key (otherwise use apps/dsl/app.yaml)")
+	role := f.String("appRole", api.RoleBeta, "project environment beta|prod, or check the explicit --app role")
+	cmd.PreRunE = func(cmd *cobra.Command, _ []string) error {
+		if *role != api.RoleBeta && *role != api.RoleProd {
+			return fmt.Errorf("--appRole must be beta or prod")
+		}
+		for _, name := range []string{"app", "binding", "plugin", "runtime", "model", "name", "expected-version-id", "request-id", "prompt-file", "plugins-json", "channel", "out", "key", "version-policy"} {
+			if f.Changed(name) && strings.TrimSpace(f.Lookup(name).Value.String()) == "" {
+				return fmt.Errorf("--%s must not be blank", name)
+			}
+		}
+		if f.Changed("request-id") && !requestIDPattern.MatchString(f.Lookup("request-id").Value.String()) {
+			return fmt.Errorf("invalid --request-id")
+		}
+		for _, name := range []string{"version", "expected-version"} {
+			if f.Changed(name) {
+				v, _ := f.GetInt(name)
+				if v < 1 || v > 9007199254740991 {
+					return fmt.Errorf("invalid --%s", name)
+				}
+			}
+		}
+		if f.Changed("output") && cmd.Name() != "export" {
+			if _, err := resolveOutputFormat(f.Lookup("output").Value.String()); err != nil {
+				return err
+			}
+		}
+		explicit := f.Changed("app")
+		if explicit {
+			if err := validAgentAppKey(*app); err != nil {
+				return err
+			}
+			if !f.Changed("appRole") {
+				return nil
+			}
+		} else {
+			key, err := appKeyFromManifest(appDSLPath)
+			if err != nil {
+				return fmt.Errorf("specify --app or run from a Make app project: %w", err)
+			}
+			*app = key
+		}
+		client, err := newClientFromProfile()
+		if err != nil {
+			return err
+		}
+		meta, err := client.GetApp(*app)
+		if err != nil {
+			return err
+		}
+		if meta.Key != *app {
+			return fmt.Errorf("meta returned a different app")
+		}
+		if raw, ok := meta.Meta["appRole"]; ok && raw != api.RoleBeta && raw != api.RoleProd {
+			return fmt.Errorf("unknown application role")
+		}
+		if explicit && meta.Role() != *role {
+			return fmt.Errorf("--app %s has role %s, conflicts with --appRole %s", *app, meta.Role(), *role)
+		}
+		env := api.EnvBeta
+		if *role == api.RoleProd {
+			env = api.EnvProduction
+		}
+		key, err := meta.KeyForEnv(env)
+		if err != nil {
+			return err
+		}
+		if meta.Role() != *role && key == meta.Key {
+			return fmt.Errorf("invalid %s pairing", *role)
+		}
+		*app = key
+		return validAgentAppKey(key)
+	}
+}
+
+func addAgentMutationFlags(cmd *cobra.Command, expected, requestID *string, dryRun *bool) {
+	f := cmd.Flags()
+	f.StringVar(expected, "expected-version-id", "", "require this configVersion.id")
+	f.StringVar(requestID, "request-id", "", "idempotency key")
+	f.BoolVar(dryRun, "dry-run", false, "validate without saving")
+}
+
+var requestIDPattern = regexp.MustCompile("^[a-zA-Z0-9_-]{1,255}$")
+
+func agentRequestID(id string) string {
+	if id == "" {
+		return rand.Text()
+	}
+	return id
+}
+
+func boolPtr(b bool) *bool { return &b }
+
+type agentScope struct{ app, output string }
+
+func (s *agentScope) flags(cmd *cobra.Command) {
+	addAgentTarget(cmd, &s.app)
+	addOutputFlag(cmd, &s.output)
+}
+
+func (s *agentScope) json() bool {
+	format, _ := resolveOutputFormat(s.output)
+	return format == outputJSON
+}
+
+func (s *agentScope) agent(key string) (*api.Client, *api.Agent, error) {
+	if err := validResourceKey(key); err != nil {
+		return nil, nil, err
+	}
+	c, err := newClientFromProfile()
+	if err != nil {
+		return nil, nil, err
+	}
+	a, err := c.GetAgent(key, s.app)
+	return c, a, err
+}
+
+func (s *agentScope) show(a *api.Agent, err error) error {
+	if err != nil {
+		return err
+	}
+	if s.json() {
+		return writeJSON(a)
+	}
+	return renderAgentInfo(a)
+}
+
+func validatePluginInput(p api.CreateAgentPlugin) error {
+	if strings.TrimSpace(p.PluginKey) == "" || p.Config == nil {
+		return fmt.Errorf("each plugin requires pluginKey and config object")
+	}
+	if p.VersionPolicy != "" && p.VersionPolicy != "latest" && p.VersionPolicy != "pinned" {
+		return fmt.Errorf("invalid versionPolicy")
+	}
+	if p.PluginVersion != nil && (*p.PluginVersion < 1 || p.VersionPolicy == "latest") {
+		return fmt.Errorf("invalid pluginVersion")
+	}
+	return checkConfig(p.Config)
+}
+
+var secretName = regexp.MustCompile("(?i)^(password|passwd|token|access[_-]?token|refresh[_-]?token|api[_-]?key|secret|app[_-]?secret|client[_-]?secret|private[_-]?key|authorization|cookie|signing[_-]?secret|verification[_-]?token|encrypt[_-]?key)$")
+
+func checkConfig(v any) error {
+	switch obj := v.(type) {
+	case map[string]any:
+		for k, item := range obj {
+			if secretName.MatchString(k) && item != nil {
+				return fmt.Errorf("credentials are not allowed in CLI configuration")
+			}
+			if err := checkConfig(item); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, item := range obj {
+			if err := checkConfig(item); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}

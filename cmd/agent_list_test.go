@@ -55,7 +55,7 @@ func TestAgentListRemote(t *testing.T) {
 				}
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"code": 200, "msg": "success",
-					"data":       []map[string]any{{"key": "expense_agent", "name": "报销助手", "description": "报销查询", "appKey": tc.appKey, "modelKey": "deepseek", "runtimeKey": "make-runtime-service", "status": "disabled", "meta": map[string]string{"createdAt": "2026-10-13T00:00:00Z", "updatedAt": "2026-10-13T00:00:00Z"}}},
+					"data":       []map[string]any{{"key": "expense_agent", "name": "报销助手", "description": "报销查询", "appKey": tc.appKey, "configVersion": map[string]any{"id": "rev1", "version": 31}, "runtimeKey": "make-runtime-service", "status": "disabled", "meta": map[string]string{"createdAt": "2026-10-13T00:00:00Z", "updatedAt": "2026-10-13T00:00:00Z"}}},
 					"pagination": map[string]int{"page": 2, "size": 10, "total": 21},
 				})
 			}))
@@ -71,7 +71,7 @@ func TestAgentListRemote(t *testing.T) {
 				t.Fatalf("calls = %d, want 1", calls)
 			}
 			if tc.output == outputTable {
-				for _, text := range []string{"KEY", "NAME", "DESCRIPTION", "MODEL", "STATUS", "CREATED AT", "expense_agent", "报销助手", "报销查询", "deepseek", "disabled", "2026-10-13", "Showing 1 of 21 agents"} {
+				for _, text := range []string{"KEY", "NAME", "DESCRIPTION", "VERSION", "STATUS", "CREATED AT", "expense_agent", "报销助手", "报销查询", "31", "disabled", "2026-10-13", "Showing 1 of 21 agents"} {
 					if !strings.Contains(out, text) {
 						t.Errorf("missing %q in table: %s", text, out)
 					}

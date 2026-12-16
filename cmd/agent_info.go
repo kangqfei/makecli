@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 cmd/client、validResourceKey、validAgentAppKey、cmd/output、internal/api、encoding/json、fmt、os、github.com/olekukonko/tablewriter、github.com/spf13/cobra
  * [OUTPUT]: 对外提供 newAgentInfoCmd；包内 runAgentInfo/renderAgentInfo
- * [POS]: cmd/agent 的详情子命令，按 appKey + key 只读查询，文本展示基本信息、提示词与插件，JSON 返回完整配置
+ * [POS]: cmd/agent 的详情子命令，示例按 info <agentKey> --app <appKey> 只读查询，文本展示基本信息、提示词与插件，JSON 返回完整配置
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 
@@ -24,13 +24,12 @@ func newAgentInfoCmd() *cobra.Command {
 		Short:        "Show agent details on Make app",
 		Args:         cobra.ExactArgs(1),
 		SilenceUsage: true,
-		Example:      "  makecli agent --app agent_poc info poc_agent\n  makecli agent info poc_agent --app agent_poc --output json",
+		Example:      "  makecli agent info poc_agent --app agent_poc\n  makecli agent info poc_agent --app agent_poc --output json",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runAgentInfo(args[0], appKey, output)
 		},
 	}
-	cmd.Flags().StringVar(&appKey, "app", "", "actual environment app key (required)")
-	_ = cmd.MarkFlagRequired("app")
+	addAgentTarget(cmd, &appKey)
 	addOutputFlag(cmd, &output)
 	return cmd
 }
@@ -63,9 +62,9 @@ func runAgentInfo(key, appKey, output string) error {
 func renderAgentInfo(agent *api.Agent) error {
 	for _, field := range [][2]string{
 		{"Key:", agent.Key}, {"Name:", agent.Name}, {"Description:", agent.Description},
-		{"App:", agent.AppKey}, {"Model:", agent.ModelKey}, {"Runtime:", agent.RuntimeKey},
+		{"App:", agent.AppKey}, {"Model:", agent.Model()}, {"Runtime:", agent.RuntimeKey},
 		{"Status:", agent.Status}, {"Created At:", agent.Meta.CreatedAt}, {"Updated At:", agent.Meta.UpdatedAt},
-		{"Prompt:", agent.Prompt},
+		{"Config ID:", agent.ConfigVersion.ID}, {"Version:", fmt.Sprint(agent.ConfigVersion.Version)}, {"Prompt:", agent.Prompt},
 	} {
 		fmt.Printf("%-13s %s\n", field[0], field[1])
 	}
@@ -80,16 +79,29 @@ func renderAgentInfo(agent *api.Agent) error {
 			return err
 		}
 		endpoint := "-"
-		if plugin.ChannelEndpoint != nil {
-			endpoint = plugin.ChannelEndpoint.ServerURL
+		state := "-"
+		if b := plugin.BindingStatus; b != nil {
+			state = b.State
+			if b.Endpoint != nil {
+				endpoint = b.Endpoint.ServerURL
+			}
 		}
-		rows[i] = []string{plugin.ID, plugin.PluginKey, fmt.Sprint(plugin.Enabled), string(config), endpoint}
+		rows[i] = []string{plugin.ID, plugin.PluginKey, fmt.Sprint(plugin.Enabled), string(config), state, endpoint}
 	}
 	fmt.Println()
 	table := tablewriter.NewTable(os.Stdout)
-	table.Header("ID", "PLUGIN", "ENABLED", "CONFIG", "ENDPOINT")
+	table.Header("ID", "PLUGIN", "ENABLED", "CONFIG", "STATE", "ENDPOINT")
 	if err := table.Bulk(rows); err != nil {
 		return err
 	}
-	return table.Render()
+	if err := table.Render(); err != nil {
+		return err
+	}
+	for i := range agent.Plugins {
+		switch agent.Plugins[i].PluginKey {
+		case "channel_webchat", "channel_feishu":
+			return renderChannels(projectChannels(agent.Plugins, ""))
+		}
+	}
+	return nil
 }

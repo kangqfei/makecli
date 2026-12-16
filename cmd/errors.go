@@ -8,6 +8,7 @@
 package cmd
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -29,6 +30,7 @@ func (err *commandOutputError) Unwrap() error { return err.error }
 //   - 其余：复刻 cobra 默认的 `error: <msg>` 行
 func reportExecuteError(w io.Writer, err error) {
 	var owned *commandOutputError
+	var remote *api.AgentError
 	if errors.As(err, &owned) {
 		return
 	}
@@ -37,6 +39,8 @@ func reportExecuteError(w io.Writer, err error) {
 		return
 	case errors.Is(err, errDiffFound), errors.Is(err, errPreflightFailed), errors.Is(err, errDoctorFailed):
 		return
+	case resolvedOutput == outputJSON && errors.As(err, &remote):
+		_ = json.NewEncoder(w).Encode(remote)
 	case errors.Is(err, api.ErrAuthFailed):
 		_, _ = fmt.Fprintln(w, "error:", authFailedHint(err))
 	default:

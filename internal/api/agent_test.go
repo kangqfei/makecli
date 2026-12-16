@@ -20,7 +20,7 @@ func TestCreateAgent(t *testing.T) {
 	disabled := false
 	req := CreateAgentRequest{
 		Key: "expense_agent", Name: "报销助手", AppKey: "expense_app",
-		RuntimeKey: "make-runtime-service", ModelKey: "deepseek", Status: "disabled",
+		RuntimeKey: "make-runtime-service", Status: "disabled",
 		Prompt: "按实际结果回答", Description: "报销",
 		Plugins: []CreateAgentPlugin{{PluginKey: "mcp_make", Enabled: &disabled, Config: map[string]any{}}},
 	}
@@ -44,14 +44,14 @@ func TestCreateAgent(t *testing.T) {
 		} else if plugins[0].(map[string]any)["enabled"] != false {
 			t.Error("explicit false must be preserved")
 		}
-		_, _ = w.Write([]byte(`{"code":200,"msg":"success","data":{"key":"expense_agent","name":"报销助手","appKey":"expense_app","runtimeKey":"make-runtime-service","modelKey":"deepseek","status":"disabled","prompt":"按实际结果回答","plugins":[{"id":"binding_01","pluginKey":"mcp_make","enabled":false,"config":{},"channelEndpoint":{"serverURL":"https://example.com/callback"}}],"meta":{"createdAt":"2026-10-12T00:00:00Z","updatedAt":"2026-10-12T00:00:00Z"}}}`))
+		_, _ = w.Write([]byte(`{"code":200,"msg":"success","data":{"key":"expense_agent","name":"报销助手","appKey":"expense_app","runtimeKey":"make-runtime-service","status":"disabled","prompt":"按实际结果回答","plugins":[{"id":"binding_01","pluginKey":"mcp_make","enabled":false,"config":{},"bindingStatus":{"state":"active","endpoint":{"serverURL":"https://example.com/callback"}}}],"meta":{"createdAt":"2026-10-12T00:00:00Z","updatedAt":"2026-10-12T00:00:00Z"}}}`))
 	}))
 	defer srv.Close()
 	saved, err := New(srv.URL, "test-token").CreateAgent(req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if saved.Key != req.Key || saved.AppKey != req.AppKey || len(saved.Plugins) != 1 || saved.Plugins[0].ID != "binding_01" || saved.Plugins[0].ChannelEndpoint == nil || saved.Meta.CreatedAt == "" {
+	if saved.Key != req.Key || saved.AppKey != req.AppKey || len(saved.Plugins) != 1 || saved.Plugins[0].ID != "binding_01" || saved.Plugins[0].BindingStatus == nil || saved.Meta.CreatedAt == "" {
 		t.Errorf("unexpected response: %+v", saved)
 	}
 }
@@ -179,7 +179,7 @@ func TestDeleteAgent(t *testing.T) {
 				_, _ = w.Write([]byte(tc.body))
 			}))
 			defer srv.Close()
-			err := New(srv.URL, "test-token").DeleteAgent("invoice_agent", "invoice_app")
+			err := New(srv.URL, "test-token").DeleteAgent("invoice_agent", "invoice_app", "")
 			if tc.want == "" {
 				if err != nil {
 					t.Fatal(err)
@@ -202,15 +202,15 @@ func TestCreateAgentOptionalFields(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Error(err)
 		}
-		for _, key := range []string{"description", "prompt", "runtimeKey", "status", "plugins"} {
+		for _, key := range []string{"description", "prompt", "runtimeKey", "status", "modelKey"} {
 			if _, exists := body[key]; exists {
 				t.Errorf("optional %s should be omitted", key)
 			}
 		}
-		_, _ = w.Write([]byte(`{"code":200,"msg":"success","data":{"key":"demo"}}`))
+		_, _ = w.Write([]byte(`{"code":200,"msg":"success","data":{"key":"demo","appKey":"expense_app"}}`))
 	}))
 	defer srv.Close()
-	_, err := New(srv.URL, "test-token").CreateAgent(CreateAgentRequest{Key: "demo", Name: "demo", AppKey: "expense_app", ModelKey: "deepseek"})
+	_, err := New(srv.URL, "test-token").CreateAgent(CreateAgentRequest{Key: "demo", Name: "demo", AppKey: "expense_app"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -261,7 +261,7 @@ func TestListAgents(t *testing.T) {
 		if pagination["page"] != float64(2) || pagination["size"] != float64(20) {
 			t.Errorf("unexpected pagination: %v", pagination)
 		}
-		_, _ = w.Write([]byte(`{"code":200,"msg":"success","data":[{"key":"expense_agent","name":"报销助手","appKey":"expense_app","description":"报销查询","runtimeKey":"make-runtime-service","modelKey":"deepseek","status":"disabled","meta":{"createdAt":"2026-10-13T00:00:00Z","updatedAt":"2026-10-13T00:00:00Z"}}],"pagination":{"page":2,"size":20,"total":42}}`))
+		_, _ = w.Write([]byte(`{"code":200,"msg":"success","data":[{"key":"expense_agent","name":"报销助手","appKey":"expense_app","description":"报销查询","runtimeKey":"make-runtime-service","status":"disabled","meta":{"createdAt":"2026-10-13T00:00:00Z","updatedAt":"2026-10-13T00:00:00Z"}}],"pagination":{"page":2,"size":20,"total":42}}`))
 	}))
 	defer srv.Close()
 	agents, total, err := New(srv.URL, "test-token").ListAgents(2, 20, "appKey == 'expense_app'")

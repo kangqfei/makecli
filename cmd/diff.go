@@ -1,6 +1,6 @@
 /**
- * [INPUT]: 依赖 cmd/client（newClientFromProfile）、internal/api（Client/WithAppRole/RoleBeta/GetApp/ListEntities/ListRelations/Entity/Relation/UniqueConstraint/RelationProperties/RelationEnd）、cmd/apply（loadManifestsFromFile/Dir/ResourceManifest/getFieldMap/extractUniqueConstraints）、cmd/output（resolveOutputFormat/writeJSON）、encoding/json、errors、fmt、os、reflect、slices、sort、strings
- * [OUTPUT]: 对外提供 newDiffCmd 函数、errDiffFound 哨兵错误
+ * [INPUT]: 依赖 cmd/client（newClientFromProfile）、internal/api（Client/WithAppRole/RoleBeta/GetApp/ListEntities/ListRelations/Entity/Relation/UniqueConstraint/RelationProperties/RelationEnd）、cmd/apply（loadManifestsFromFile/Dir/ResourceManifest/getFieldMap/extractUniqueConstraints）、cmd/output（resolveOutputFormat/writeJSON）、encoding/json、errors、fmt、reflect、slices、sort、strings
+ * [OUTPUT]: newDiffCmd、errDiffFound。DiffResult 仅在有 Agent 清单时附加对应的比较结果
  * [POS]: cmd 模块的顶层 diff 命令，对比远端 Meta Server 上 App 的 beta 环境 DSL（Entity + Relation + 唯一性约束）与本地 YAML 文件的差异——本地代码经 deploy 只推 beta，故基线固定是 beta（client 带 WithAppRole(RoleBeta)，无 --env 旋钮）；Entity 按 Key 匹配，Field 按 Key、唯一性约束按 name（字段顺序敏感）匹配；有差异时返回 errDiffFound（由 Execute 转译为退出码 1），实现 CI 漂移门禁；目录扫描与 apply 同款 --max-depth（默认 2，0=不限），确保 diff/apply 对「哪些文件构成 app」判定一致
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"reflect"
 	"slices"
 	"sort"
@@ -30,7 +29,9 @@ var errDiffFound = errors.New("diff: differences found")
 
 // ---------------------------------- 命令定义 ----------------------------------
 
-func newDiffCmd() *cobra.Command {
+func newDiffCmd() *cobra.Command { return manifestOptions{}.diffCmd() }
+
+func (o manifestOptions) diffCmd() *cobra.Command {
 	var path string
 	var output string
 	var maxDepth int
@@ -40,17 +41,19 @@ func newDiffCmd() *cobra.Command {
 		Short: "Compare local DSL files with the app's beta environment",
 		Long: `Compare local YAML resource definitions with the app's beta environment on Meta Server.
 Local code is deployed to beta (production is only reached via app promote), so beta is the
-baseline. The app key is inferred from the Make.App manifest or entity's appKey field.`,
+baseline. Agents compare declared fields and bindings only. Skills use a read-only server
+preview and a scoped lock file. No remote resources or lock files are modified.`,
 		Example: `  makecli diff -f ./dsl/
   makecli diff --file app.yaml --output json`,
 		Args:         cobra.NoArgs,
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runDiff(path, output, maxDepth)
+			return o.runDiff(path, output, maxDepth)
 		},
 	}
 
 	cmd.Flags().StringVarP(&path, "file", "f", "", "path to YAML file or directory (required)")
+	cmd.Flags().StringVar(&o.lockFile, "lock-file", "", "override .make/agent-skills.lock.json")
 	addOutputFlag(cmd, &output)
 	cmd.Flags().IntVar(&maxDepth, "max-depth", 2, "directory recursion depth (1=top level, 2=+subdirs, 0=unlimited)")
 	_ = cmd.MarkFlagRequired("file")
@@ -61,10 +64,12 @@ baseline. The app key is inferred from the Make.App manifest or entity's appKey 
 
 // DiffResult 整体对比结果
 type DiffResult struct {
-	AppKey    string         `json:"appKey"`
-	Entities  []EntityDiff   `json:"entities"`
-	Relations []RelationDiff `json:"relations"`
-	Summary   DiffSummary    `json:"summary"`
+	AppKey      string           `json:"appKey"`
+	Entities    []EntityDiff     `json:"entities"`
+	Relations   []RelationDiff   `json:"relations"`
+	Agents      []AgentDiff      `json:"agents,omitempty"`
+	AgentSkills []AgentSkillDiff `json:"agentSkills,omitempty"`
+	Summary     DiffSummary      `json:"summary"`
 }
 
 // EntityDiff 单个 Entity 的对比结果（按 Key 标识）
@@ -116,6 +121,10 @@ const (
 // ---------------------------------- 执行函数 ----------------------------------
 
 func runDiff(path, output string, maxDepth int) error {
+	return manifestOptions{}.runDiff(path, output, maxDepth)
+}
+
+func (o manifestOptions) runDiff(path, output string, maxDepth int) error {
 	output, err := resolveOutputFormat(output)
 	if err != nil {
 		return err
@@ -131,57 +140,33 @@ func runDiff(path, output string, maxDepth int) error {
 		return err
 	}
 
-	// 加载本地资源
-	info, err := os.Stat(path)
-	if err != nil {
-		return fmt.Errorf("路径不存在: %w", err)
-	}
-	var resources []ResourceManifest
-	if info.IsDir() {
-		resources, err = loadManifestsFromDir(path, maxDepth)
-	} else {
-		resources, err = loadManifestsFromFile(path)
-	}
+	resources, err := loadResourceManifests(path, maxDepth)
 	if err != nil {
 		return err
 	}
-
-	// 从 YAML 推断 app key
-	appKey := resolveAppKey(resources)
-	if appKey == "" {
-		return fmt.Errorf("无法推断 App key：YAML 中未找到 Make.App 定义或 entity 的 appKey 字段")
-	}
-
-	// 提取本地 Entity / Relation 清单
-	localEntities := filterEntities(resources)
-	localRelations := filterRelations(resources)
-
-	// 获取远端数据
-	if _, err := client.GetApp(appKey); err != nil {
-		return fmt.Errorf("获取远端 App '%s' 失败: %w", appKey, err)
-	}
-	remoteEntities, err := fetchAllEntities(client, appKey)
+	legacy, batch, err := prepareAgentBatch(resources, path, o.lockFile, false)
 	if err != nil {
-		return fmt.Errorf("获取远端 Entity 失败: %w", err)
+		return err
 	}
-	remoteRelations, err := fetchAllRelations(client, appKey)
-	if err != nil {
-		return fmt.Errorf("获取远端 Relation 失败: %w", err)
+	if o.afterValidation != nil {
+		o.afterValidation("diff")
 	}
-
-	// 计算差异
-	entityResult := computeDiff(appKey, localEntities, remoteEntities)
-	relationDiffs, relationSummary := computeRelationDiff(localRelations, remoteRelations)
-	result := DiffResult{
-		AppKey:    appKey,
-		Entities:  entityResult.Entities,
-		Relations: relationDiffs,
-		Summary: DiffSummary{
-			Added:     entityResult.Summary.Added + relationSummary.Added,
-			Removed:   entityResult.Summary.Removed + relationSummary.Removed,
-			Changed:   entityResult.Summary.Changed + relationSummary.Changed,
-			Unchanged: entityResult.Summary.Unchanged + relationSummary.Unchanged,
-		},
+	var result DiffResult
+	// 保留纯旧清单的全量比较语义。仅声明 Agent（可带 App）时不推断其他资源被删除。
+	if batch == nil || slices.ContainsFunc(legacy, func(m ResourceManifest) bool { return m.Type == "Make.Entity" || m.Type == "Make.Relation" }) {
+		result, err = diffMeta(client, legacy)
+		if err != nil {
+			return err
+		}
+	}
+	if batch != nil {
+		agentClient, endpoint, err := profileClient()
+		if err != nil {
+			return err
+		}
+		if err := batch.reconcile(agentClient, endpoint, &result, false); err != nil {
+			return err
+		}
 	}
 
 	// 先算一次「是否有差异」，让两种输出模式共享同一退出决策
@@ -201,6 +186,46 @@ func runDiff(path, output string, maxDepth int) error {
 		return errDiffFound
 	}
 	return nil
+}
+
+func diffMeta(client *api.Client, resources []ResourceManifest) (DiffResult, error) {
+	// 从 YAML 推断 app key
+	appKey := resolveAppKey(resources)
+	if appKey == "" {
+		return DiffResult{}, fmt.Errorf("无法推断 App key：YAML 中未找到 Make.App 定义或 entity 的 appKey 字段")
+	}
+
+	// 提取本地 Entity / Relation 清单
+	localEntities := filterEntities(resources)
+	localRelations := filterRelations(resources)
+
+	// 获取远端数据
+	if _, err := client.GetApp(appKey); err != nil {
+		return DiffResult{}, fmt.Errorf("获取远端 App '%s' 失败: %w", appKey, err)
+	}
+	remoteEntities, err := fetchAllEntities(client, appKey)
+	if err != nil {
+		return DiffResult{}, fmt.Errorf("获取远端 Entity 失败: %w", err)
+	}
+	remoteRelations, err := fetchAllRelations(client, appKey)
+	if err != nil {
+		return DiffResult{}, fmt.Errorf("获取远端 Relation 失败: %w", err)
+	}
+
+	// 计算差异
+	entityResult := computeDiff(appKey, localEntities, remoteEntities)
+	relationDiffs, relationSummary := computeRelationDiff(localRelations, remoteRelations)
+	return DiffResult{
+		AppKey:    appKey,
+		Entities:  entityResult.Entities,
+		Relations: relationDiffs,
+		Summary: DiffSummary{
+			Added:     entityResult.Summary.Added + relationSummary.Added,
+			Removed:   entityResult.Summary.Removed + relationSummary.Removed,
+			Changed:   entityResult.Summary.Changed + relationSummary.Changed,
+			Unchanged: entityResult.Summary.Unchanged + relationSummary.Unchanged,
+		},
+	}, nil
 }
 
 // ---------------------------------- 远端数据获取 ----------------------------------
@@ -676,6 +701,12 @@ func renderDiffTable(result *DiffResult) {
 		}
 	}
 
+	if renderAgentDiffs("AgentSkills", result.AgentSkills) {
+		hasDiff = true
+	}
+	if renderAgentDiffs("Agents", result.Agents) {
+		hasDiff = true
+	}
 	if !hasDiff {
 		fmt.Println("  No changes detected.")
 	}
