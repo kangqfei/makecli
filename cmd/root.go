@@ -1,13 +1,15 @@
 /**
- * [INPUT]: 依赖 github.com/spf13/cobra、github.com/spf13/pflag、os、strings、internal/config（ContextNames/DefaultContext）、internal/notifier
+ * [INPUT]: 依赖 github.com/spf13/cobra、github.com/spf13/pflag、fmt、os、strings、internal/config（ContextNames/DefaultContext）、internal/notifier
  * [OUTPUT]: 对外提供 Execute 函数、rootCmd 根命令、全局变量 Profile / AccessToken / MetaServerURL / Context / DebugMode；包内 commandName 解析器（Execute 前解析顶级命令名喂给 notifier.Start）、installUsageTemplate（支持 Cobra 命令分组的 usageTemplate + 模板函数装配，根 help 尾附 skills 安装引导）
  * [POS]: cmd 模块的入口，挂载 version / configure / context / doctor / login / whoami / app / logs / entity / relation / record / event / apply / diff / update / skills / schema / integration / preflight 子命令；定义全局 --profile / --access-token / --meta-server-url / --context / --debug PersistentFlag；后端 URL 兜底交给 config.Context preset；错误呈现经 reportExecuteError 单一出口（SilenceErrors，见 errors.go）
+ *        installGroupValidation 统一拒绝未知子命令，保留无参帮助及已有默认动作
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 
 package cmd
 
 import (
+	"fmt"
 	"os"
 	"strings"
 
@@ -136,6 +138,8 @@ func Execute(version, buildDate string) error {
 	rootCmd.AddCommand(newPreflightCmd())
 	rootCmd.AddCommand(newSchemaCmd())
 	rootCmd.AddCommand(newIntegrationCmd())
+	rootCmd.InitDefaultCompletionCmd(os.Args[1:]...)
+	installGroupValidation(rootCmd)
 	n := notifier.Start(commandName(rootCmd, os.Args[1:]))
 	err := rootCmd.Execute()
 	reportExecuteError(os.Stderr, err)
@@ -144,6 +148,39 @@ func Execute(version, buildDate string) error {
 		n.Finish()
 	}
 	return err
+}
+
+// 只约束命令组。叶子命令和已有位置参数契约的默认动作自行校验。
+func installGroupValidation(parent *cobra.Command) {
+	for _, group := range parent.Commands() {
+		if !group.HasSubCommands() {
+			continue
+		}
+		installGroupValidation(group)
+		hasDefault := group.Runnable()
+		if hasDefault && group.Args != nil {
+			continue
+		}
+		// Cobra 直接对不可执行的命令展示帮助，跳过 Args 校验。
+		if !hasDefault {
+			group.Run = group.HelpFunc()
+		}
+		group.SilenceUsage = true
+		group.Args = groupArgs(hasDefault)
+	}
+}
+
+func groupArgs(hasDefault bool) cobra.PositionalArgs {
+	return func(cmd *cobra.Command, args []string) error {
+		if err := cobra.NoArgs(cmd, args); err != nil {
+			return fmt.Errorf("%w\n\nRun '%s --help' for usage", err, cmd.CommandPath())
+		}
+		// 裸命令组在前置钩子和必填参数检查前显示帮助（如 record 无需 --app）。
+		if !hasDefault {
+			return pflag.ErrHelp
+		}
+		return nil
+	}
 }
 
 // commandName 解析本次实际调用的顶级子命令名（version/update/app...）。
