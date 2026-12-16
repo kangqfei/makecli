@@ -1,27 +1,25 @@
 /**
- * [INPUT]: 依赖 cmd/client（newClientFromProfile/newRepoClientFromProfile）、cmd/app（loadAppManifestFromFile/validResourceKey）、cmd/app_create（appDSLPath）、cmd/git（openRepo/assertDeployable）、cmd/output（resolveOutputFormat/writeJSON/outputAuto/outputFlagUsage）、internal/api（ErrNotFound 哨兵、GetBuildTask/BuildTask 及 Finished/Succeeded 终态判定、GetDeploymentOverview/DeploymentOverview.Env 环境 URL）、errors、fmt、io、os、time、github.com/go-git/go-git/v5（及 config/plumbing/transport/http 子包）、github.com/spf13/cobra
- * [OUTPUT]: 对外提供 newDeployCmd 函数；包内 betaRepoURL（注册门控 → KeyForEnv(beta) → 幂等 CreateRepository → cloneUrl+token，deploy push 与 clone fetch 共用的仓库定位）、assertAppRegistered（Meta 注册门控，返回 App 供 KeyForEnv 定位承载环境的 app）、appKeyFromDSL/appKeyFromManifest（工程根 / 任意路径读 app.yaml key）、runDeployStatus/waitAndRenderBuild/waitForBuild/deploymentURLFor/envURLFor（与 promote 共用的环境 URL 取址）/renderBuildResult/renderBuildStatus/formatBuildError/shortSha（--status/--wait 构建进度查询、等待与渲染）、buildStatusView（JSON 视图：BuildTask 平铺 + url omitempty）、errBuildFailed/errWaitTimeout 退出码哨兵（errors.go ExitCode 翻译为 2/124）、defaultWaitTimeout 常量；包级 gitPushFunc 可打桩变量（测试替换推送，参照 update.go applyFunc 模式）、buildPollInterval 可打桩轮询间隔；envBeta 常量（别名 api.EnvBeta，deploy 唯一目标）、deployBranch / anonymousRemote 常量（clone 复用同一分支与匿名 remote 约定）
- * [POS]: 已知应用身份通过 Client.ForApp 传入请求头；cmd 模块 app 命令组的 deploy 子命令——「纯 push 已提交状态」，目标只有 beta（无 --env：production 没有本地 push 入口，只能经 app promote 从 beta 发布，「先 beta 后 production」是结构约束；用户面词汇 beta，服务端 key preview 的翻译收口在 api.ServerEnvKey/DisplayEnv）。--status 短路部署，改为按本地 HEAD sha 反查构建服务（api.GetBuildTask，commitSha + environment 即任务定位键；deploy 只推 beta，environment 固定传 api.EnvBeta）平铺渲染部署进度；--output table|json 双格式（json 仅限 --status 模式，deploy 推送输出会混入 stdout）。--wait 阻塞至构建终态（deploy --wait = push 后接上与 --status --wait 完全同一条等待路径）：轮询间隔 buildPollInterval=3s，ErrNotFound 视为「任务尚未创建」继续等（webhook 异步建任务窗口期），进度只在 status/phase 跃迁时打一行（json 模式走 stderr 保持 stdout 纯 JSON），--timeout 有界兜底（默认 5m，须与 --wait 搭配）；终态渲染完整详情后，未成功以 errBuildFailed（退出码 2）、超时以 errWaitTimeout（退出码 124）上抛，CI/agent 凭退出码判定。成功任务经 deploymentURLFor 带出对应环境访问 URL（与 app info 同源 GetDeploymentOverview，按 task.Environment 经 Env 选择器取址；URL 是结果装饰——仅 SUCCESS 查询、总览失败降级为空不影响主输出），table 尾行 URL:、json 平铺 url 字段。从 apps/dsl/app.yaml 读 app key，
- *        本地先行门控（openRepo 要求已 init、assertDeployable 要求有 commit 且工作树干净，脏/无仓库/无提交即报错，
- *        全在网络调用之前 fail-fast），再经 assertAppRegistered 用 Meta GetApp 把关 app 已注册（不存在即指引 app create -f，
- *        避免「有仓库、无 app」孤儿状态；在建仓库/推送之前短路），再按 app.KeyForEnv(beta) 定位承载 beta 环境的 app key（prod 的 beta 环境挂在 pairAppKey 上，beta app 的 beta 环境就是自己）幂等准备其仓库（MakeService.CreateResource）取 cloneUrl，
- *        用 go-git（纯 Go，不 shell-out）把当前 HEAD 推到固定分支（deployBranch，webhook 约定）；token 走 HTTP BasicAuth(make:<token>)。
- *        提交时机交还用户——deploy 不再自动 add/commit（建仓+ignore 由 `makecli app init` 负责）。
+ * [INPUT]: app.yaml、本地 Git 仓库、Meta 与仓库客户端、构建任务和部署总览 API、Cobra、context。
+ * [OUTPUT]: newDeployCmd、betaRepoURL、appKeyFromDSL、assertAppRegistered、envURLFor、shortSha 与等待退出码哨兵。
+ * [POS]: 固定提交 SHA 推到 Beta 仓库 main，成功回执 Pushed。--status 按 HEAD 只读查询。
+ *        --wait 在同一截止时间内等待构建成功和 Beta Ready，完整 SHA 与构建编号匹配后打印 Deployed。
+ *        JSON 仅供 --status 使用，进度和回执写入 stderr。单次查询返回构建状态及可选 URL，帮助引导用 app info 核对 Beta。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/config"
-	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/transport/http"
 	"github.com/qfeius/makecli/internal/api"
 	"github.com/spf13/cobra"
@@ -40,13 +38,13 @@ const deployBranch = "main"
 const anonymousRemote = "anonymous"
 
 // gitPushFunc 为包级可打桩变量，单测替换以隔离真实网络推送（本地仓库门控不打桩，跑真 go-git）
-var gitPushFunc = pushCurrentHead
+var gitPushFunc = pushHead
 
 // errBuildFailed / errWaitTimeout 是 --wait 的语义化退出码哨兵（main 经 ExitCode 翻译为 2 / 124），
 // 让 CI 与 agent 用退出码即可区分「构建失败」与「超时未完成」，无需解析文本。
 var (
-	errBuildFailed = errors.New("构建未成功")
-	errWaitTimeout = errors.New("等待构建超时")
+	errBuildFailed = errors.New("部署未成功")
+	errWaitTimeout = errors.New("等待超时")
 )
 
 // buildPollInterval 是 --wait 的轮询间隔，包级变量供单测调小。
@@ -67,11 +65,12 @@ func newDeployCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "deploy",
 		Short: "Deploy an app to Make beta environment",
-		Example: `  makecli app deploy                         # 默认部署到 beta
-  makecli app deploy --wait                  # 部署并阻塞至构建终态（退出码 0 成功 / 2 失败 / 124 超时）
-  makecli app deploy --status                # 查询当前 HEAD 提交的构建/部署进度
-  makecli app deploy --status --wait         # 只等待构建终态，不推送
-  makecli app deploy --status --output json  # 机器可读的进度快照`,
+		Example: `  makecli app deploy                         # 推送代码到 Beta，不等待构建
+  makecli app deploy --wait                  # 推送代码并等待 Beta 就绪（退出码 0 成功 / 2 失败 / 124 超时）
+  makecli app deploy --status                # 只查询当前 HEAD 提交的构建任务状态
+  makecli app deploy --status --output json  # 以 JSON 输出当前 HEAD 提交的构建任务状态
+  makecli app deploy --status --wait         # 等待当前 HEAD 提交在 Beta 就绪，不推送
+  makecli app info <appKey>                  # 核对 Beta 是否为 Ready，且在线提交与当前 HEAD 一致`,
 		Args:         cobra.NoArgs,
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -96,21 +95,17 @@ func newDeployCmd() *cobra.Command {
 			if status {
 				return runDeployStatus(wait, timeout, output)
 			}
-			if err := runDeploy(force); err != nil {
-				return err
+			if wait {
+				return runDeploy(force, timeout)
 			}
-			if !wait {
-				return nil
-			}
-			// --wait：推送已完成，接上与 `--status --wait` 完全同一条等待路径（同一门控、同一渲染）
-			return runDeployStatus(true, timeout, output)
+			return runDeploy(force, 0)
 		},
 	}
 
 	cmd.Flags().BoolVar(&force, "force", false, "force push")
-	cmd.Flags().BoolVar(&status, "status", false, "show build status of the current HEAD commit instead of deploying")
-	cmd.Flags().BoolVar(&wait, "wait", false, "block until the build reaches a terminal state (SUCCESS/FAILED/CANCELED)")
-	cmd.Flags().DurationVar(&timeout, "timeout", defaultWaitTimeout, "max time to wait for the build (requires --wait)")
+	cmd.Flags().BoolVar(&status, "status", false, "show build task status for the current HEAD without pushing.\nUse 'makecli app info <appKey>' to verify Beta is Ready for the same commit.")
+	cmd.Flags().BoolVar(&wait, "wait", false, "wait for a successful build and matching Ready deployment on beta")
+	cmd.Flags().DurationVar(&timeout, "timeout", defaultWaitTimeout, "total time to wait for build and beta readiness (requires --wait)")
 	cmd.Flags().StringVar(&output, "output", outputAuto, outputFlagUsage+"; json requires --status")
 	return cmd
 }
@@ -118,7 +113,7 @@ func newDeployCmd() *cobra.Command {
 // runDeploy 编排「纯 push 部署」到 beta：读 app key → 本地 git 门控（fail-fast）→ 注册门控 → 备仓库 → 推 HEAD。
 // 本地门控刻意在网络调用之前：脏工作树 / 无仓库 / 无提交都不该先白跑一趟仓库准备，
 // 提示用户先 commit 即可，零网络往返。
-func runDeploy(force bool) error {
+func runDeploy(force bool, waitTimeout time.Duration) error {
 	appKey, err := appKeyFromDSL()
 	if err != nil {
 		return err
@@ -133,6 +128,12 @@ func runDeploy(force bool) error {
 		return err
 	}
 
+	// 推送与等待绑定同一提交，避免另一个进程移动 HEAD 后查到不同构建。
+	head, err := repo.Head()
+	if err != nil {
+		return fmt.Errorf("仓库无可推送的提交: %w", err)
+	}
+	sha := head.Hash().String()
 	cloneURL, token, err := betaRepoURL(appKey)
 	if err != nil {
 		return err
@@ -141,11 +142,15 @@ func runDeploy(force bool) error {
 	fmt.Printf("%-12s %s\n", "App:", appKey)
 	fmt.Printf("%-12s %s\n", "Environment:", envBeta)
 
-	if err := gitPushFunc(repo, cloneURL, token, force); err != nil {
+	fmt.Printf("Pushing %s -> %s ...\n", shortSha(sha), deployBranch)
+	if err := gitPushFunc(repo, sha, cloneURL, token, force); err != nil {
 		return err
 	}
 
-	fmt.Printf("Deployed '%s' to %s\n", appKey, envBeta)
+	fmt.Printf("Pushed '%s' to %s\n", appKey, envBeta)
+	if waitTimeout > 0 {
+		return waitAndRenderBuild(appKey, sha, waitTimeout, outputTable)
+	}
 	return nil
 }
 
@@ -180,7 +185,7 @@ func betaRepoURL(appKey string) (cloneURL, token string, err error) {
 	return cloneURL, token, nil
 }
 
-// runDeployStatus 查询当前 HEAD 提交的构建/部署进度（wait=true 时阻塞至终态）。
+// runDeployStatus 查询当前 HEAD 提交的构建进度，wait=true 时继续确认 Beta 就绪。
 // deploy 推的是 HEAD、构建服务以 push 的 commit sha 建任务，故本地 HEAD sha
 // 即天然的任务定位键——无需让用户抄任务 ID，重跑即幂等地重新接上同一次构建。
 // 工程定位与 deploy 同源（app.yaml + git 仓库门控），保证「在哪能 deploy，就在哪能查进度」。
@@ -199,12 +204,12 @@ func runDeployStatus(wait bool, timeout time.Duration, output string) error {
 	}
 	sha := head.Hash().String()
 
+	if wait {
+		return waitAndRenderBuild(appKey, sha, timeout, output)
+	}
 	client, err := newClientFromProfile()
 	if err != nil {
 		return err
-	}
-	if wait {
-		return waitAndRenderBuild(client, appKey, sha, timeout, output)
 	}
 	task, err := client.ForApp(appKey).GetBuildTask(sha, api.EnvBeta)
 	if errors.Is(err, api.ErrNotFound) {
@@ -216,7 +221,7 @@ func runDeployStatus(wait bool, timeout time.Duration, output string) error {
 	return renderBuildResult(task, deploymentURLFor(client, appKey, task), output)
 }
 
-// deploymentURLFor 取构建成功后对应环境的访问地址（与 app info 同源：部署总览接口）。
+// deploymentURLFor 仅供单次快照取构建成功后对应环境的访问地址（与 app info 同源：部署总览接口）。
 // URL 是结果装饰而非部署结论——仅 SUCCESS 才查询（失败时线上仍是旧 release，展示会误导），
 // 总览查询任何失败（含从未同步的 ErrNotFound）都降级为空串，绝不影响 deploy/status 主输出。
 func deploymentURLFor(client *api.Client, appKey string, task *api.BuildTask) string {
@@ -239,43 +244,58 @@ func envURLFor(client *api.Client, appKey, env string) string {
 	return ""
 }
 
-// waitAndRenderBuild 阻塞轮询构建任务至终态，然后渲染完整详情（成功时带对应环境访问 URL）。
-// json 模式下进度行走 stderr、stdout 只留最终状态对象，保持机器可解析；
-// 未成功以 errBuildFailed 上抛（退出码 2）——渲染先于报错，失败详情不丢。
-func waitAndRenderBuild(client *api.Client, appKey, sha string, timeout time.Duration, output string) error {
+// waitAndRenderBuild 共享一个截止时间。构建失败保留任务详情，成功则继续确认 Beta。
+func waitAndRenderBuild(appKey, sha string, timeout time.Duration, output string) error {
+	client, err := newClientFromProfile()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
 	progress := io.Writer(os.Stdout)
 	if output == outputJSON {
 		progress = os.Stderr
 	}
 	_, _ = fmt.Fprintf(progress, "Waiting for build of %s (timeout %s) ...\n", shortSha(sha), timeout)
-
-	task, err := waitForBuild(client.ForApp(appKey), sha, timeout, progress)
+	task, err := waitForBuild(ctx, client.ForApp(appKey), sha, progress)
 	if err != nil {
 		return err
 	}
+	var url string
+	if task.Succeeded() {
+		_, _ = fmt.Fprintf(progress, "Waiting for beta to be ready (build #%d) ...\n", task.ID)
+		url, err = waitForBeta(ctx, client, appKey, task)
+		if err != nil {
+			return err
+		}
+	}
 	_, _ = fmt.Fprintln(progress)
-	if err := renderBuildResult(task, deploymentURLFor(client, appKey, task), output); err != nil {
+	if err := renderBuildResult(task, url, output); err != nil {
 		return err
 	}
 	if !task.Succeeded() {
-		return fmt.Errorf("%w（status: %s）", errBuildFailed, task.Status)
+		return fmt.Errorf("%w（构建状态: %s）", errBuildFailed, task.Status)
 	}
+	_, _ = fmt.Fprintf(progress, "Deployed '%s' to %s\n", appKey, envBeta)
 	return nil
 }
 
-// waitForBuild 轮询 GetBuildTask 直到终态或超时。ErrNotFound 视为「任务尚未创建」继续等——
-// push 后 webhook 异步建任务有窗口期，立即报错会制造假失败；由 timeout 统一兜底。
-// 进度只在 status/phase 跃迁时打一行，不逐次刷屏（每个字节都会进 CI 日志与 agent 上下文）。
-func waitForBuild(client *api.Client, sha string, timeout time.Duration, progress io.Writer) (*api.BuildTask, error) {
-	deadline := time.Now().Add(timeout)
-	lastLabel := ""
+// waitForBuild 容忍 webhook 异步建任务的窗口期，只在状态变化时显示进度。
+func waitForBuild(ctx context.Context, client *api.Client, sha string, progress io.Writer) (*api.BuildTask, error) {
+	lastLabel := "查询构建任务"
 	for {
-		task, err := client.GetBuildTask(sha, api.EnvBeta)
+		task, err := client.GetBuildTaskContext(ctx, sha, api.EnvBeta)
+		if ctx.Err() != nil {
+			return nil, deployTimeout(sha, lastLabel)
+		}
 		if err != nil && !errors.Is(err, api.ErrNotFound) {
 			return nil, fmt.Errorf("查询构建进度失败: %w", err)
 		}
 		label := "task not created yet"
 		if err == nil {
+			if task.CommitSha != sha || api.DisplayEnv(task.Environment) != envBeta {
+				return nil, fmt.Errorf("构建任务 #%d 与目标 beta 提交 %s 不匹配", task.ID, shortSha(sha))
+			}
 			label = task.Status
 			if task.Phase != "" {
 				label += " / " + task.Phase
@@ -288,11 +308,52 @@ func waitForBuild(client *api.Client, sha string, timeout time.Duration, progres
 		if err == nil && task.Finished() {
 			return task, nil
 		}
-		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("%w（%s）：最后状态 %s，构建可能仍在进行，可稍后 makecli app deploy --status 查询", errWaitTimeout, timeout, lastLabel)
+		if err := waitDeployPoll(ctx, sha, lastLabel); err != nil {
+			return nil, err
 		}
-		time.Sleep(buildPollInterval)
 	}
+}
+
+// waitForBeta 只接受本次构建。旧版本的 Ready 和 Failed 都不能决定本次结果。
+func waitForBeta(ctx context.Context, client *api.Client, appKey string, task *api.BuildTask) (string, error) {
+	id := strconv.FormatInt(task.ID, 10)
+	label := "等待 Beta 就绪 #" + id
+	for {
+		overview, err := client.GetDeploymentOverviewContext(ctx, appKey)
+		if ctx.Err() != nil {
+			return "", deployTimeout(task.CommitSha, label)
+		}
+		if err != nil && !errors.Is(err, api.ErrNotFound) {
+			return "", fmt.Errorf("查询 Beta 部署失败: %w", err)
+		}
+		if err == nil {
+			beta := overview.Env(envBeta)
+			if beta != nil && beta.CommitSha == task.CommitSha && beta.BuildTaskID == id {
+				switch beta.Status {
+				case "Ready":
+					return beta.URL, nil
+				case "Failed":
+					return "", fmt.Errorf("%w（Beta #%s，Failed）", errBuildFailed, id)
+				}
+			}
+		}
+		if err := waitDeployPoll(ctx, task.CommitSha, label); err != nil {
+			return "", err
+		}
+	}
+}
+
+func waitDeployPoll(ctx context.Context, sha, label string) error {
+	select {
+	case <-ctx.Done():
+		return deployTimeout(sha, label)
+	case <-time.After(buildPollInterval):
+		return nil
+	}
+}
+
+func deployTimeout(sha, label string) error {
+	return fmt.Errorf("%w（%s，%s），可稍后通过 makecli app deploy --status --wait 继续等待", errWaitTimeout, shortSha(sha), label)
 }
 
 // buildStatusView 是构建状态的呈现视图：BuildTask 全字段平铺 + 成功后补充的环境访问 URL。
@@ -401,21 +462,10 @@ func assertAppRegistered(appKey string) (*api.App, error) {
 	return app, nil
 }
 
-// pushCurrentHead 把仓库当前 HEAD 推送到部署分支。
-// 调用前 assertDeployable 已确认 HEAD 存在且工作树干净，故此处 Head() 失败属防御性错误。
-func pushCurrentHead(repo *git.Repository, cloneURL, token string, force bool) error {
-	head, err := repo.Head()
-	if err != nil {
-		return fmt.Errorf("仓库无可推送的提交: %w", err)
-	}
-	fmt.Printf("Pushing %s -> %s ...\n", shortSha(head.Hash().String()), deployBranch)
-	return pushHead(repo, head, cloneURL, token, force)
-}
-
-// pushHead 把 head 指向的提交推送到临时 remote 的固定部署分支。
+// pushHead 把已固定的提交推送到临时 remote 的固定部署分支。
 // 用匿名 remote 承载 cloneUrl（不落 .git/config）；token 走 HTTP BasicAuth(make:<token>)；
 // up-to-date（远端已是该提交）视为成功，不当错误。
-func pushHead(repo *git.Repository, head *plumbing.Reference, cloneURL, token string, force bool) error {
+func pushHead(repo *git.Repository, sha, cloneURL, token string, force bool) error {
 	remote, err := repo.CreateRemoteAnonymous(&config.RemoteConfig{
 		Name: anonymousRemote,
 		URLs: []string{cloneURL},
@@ -424,7 +474,7 @@ func pushHead(repo *git.Repository, head *plumbing.Reference, cloneURL, token st
 		return fmt.Errorf("准备推送目标失败: %w", err)
 	}
 
-	refspec := config.RefSpec(fmt.Sprintf("%s:refs/heads/%s", head.Name().String(), deployBranch))
+	refspec := config.RefSpec(fmt.Sprintf("%s:refs/heads/%s", sha, deployBranch))
 	err = remote.Push(&git.PushOptions{
 		RemoteName: anonymousRemote,
 		RefSpecs:   []config.RefSpec{refspec},
