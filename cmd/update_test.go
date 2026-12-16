@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 cmd 包内的 runUpdate / runUpdateCheck / applyFunc（白盒），internal/update 的 Release 类型 + SetAPIBaseURLForTest，internal/build 的 Version、internal/notifier 的 Start 与 Pending
  * [OUTPUT]: 覆盖 update 子命令决策逻辑（含 --check 同步检测缓存），已是最新测试隔离本机更新通道配置
- * [POS]: cmd 模块 update.go 的配套测试，applyFunc 钩子打桩避免真实替换二进制
+ * [POS]: cmd 模块 update.go 的配套测试，隔离用户更新锁，applyFunc 钩子打桩避免真实替换二进制
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 
@@ -43,6 +43,7 @@ func setApplyFunc(t *testing.T, f func(*update.Release) error) *bool {
 // setSyncSkillsSuccess 在测试期间打桩 skills 同步，避免真实执行 npx。
 func setSyncSkillsSuccess(t *testing.T) *[]skillsync.Options {
 	t.Helper()
+	isolateUpdateHome(t)
 	// 后置同步读 [settings] role / channel，隔离配置目录不让本机 ~/.make/config 漏进来
 	if os.Getenv(config.EnvConfigDir) == "" {
 		t.Setenv(config.EnvConfigDir, t.TempDir())

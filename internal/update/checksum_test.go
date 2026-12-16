@@ -172,9 +172,9 @@ func TestFetchChecksums(t *testing.T) {
 // -----------------------------------------------------------------------
 // Apply 端到端的 fail-closed 行为（httptest 提供归档 + checksums.txt）
 //
-// 这些用例只验证「不正确 → 不替换二进制」：失败路径在 replaceBinary 之前返回，
+// 这些用例只验证「不正确 → 不替换二进制」：失败路径在 installBinary 之前返回，
 // 运行中的测试二进制始终不被触碰。正确 hash 的完整替换不在此测试，
-// 因为 replaceBinary 会改写真实文件——校验逻辑已在 verifyChecksum 单测中覆盖。
+// 因为 installBinary 会改写真实文件——校验逻辑已在 verifyChecksum 单测中覆盖。
 // -----------------------------------------------------------------------
 
 func TestApplyFailsClosed(t *testing.T) {

@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 bytes、context、errors、strings、testing、internal/skillsync
  * [OUTPUT]: 覆盖 skills install 的互斥校验/无参报错/确认流/-y 跳过/警告出 stderr/错误透传/非 TTY 门控/子命令注册
- * [POS]: cmd/skills install 子命令测试；planInstallFunc / installSkillsFunc / confirmInstallFunc 打桩隔离网络、npx 与终端交互
+ * [POS]: cmd/skills install 子命令测试；隔离用户更新锁，planInstallFunc / installSkillsFunc / confirmInstallFunc 打桩隔离网络、npx 与终端交互
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 
@@ -160,6 +160,7 @@ func TestSkillsInstallFollowsConfiguredChannel(t *testing.T) {
 // stubSkillsInstall 打桩 planInstallFunc / confirmInstallFunc / installSkillsFunc。
 func stubSkillsInstall(t *testing.T, plan skillsync.InstallPlan, planErr, confirmErr, installErr error) *installStubs {
 	t.Helper()
+	isolateUpdateHome(t)
 	// --role 会写 [settings] role，每个测试隔离配置目录
 	t.Setenv(config.EnvConfigDir, t.TempDir())
 	rec := &installStubs{}

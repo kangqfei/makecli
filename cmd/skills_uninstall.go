@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 依赖 context、errors、fmt、os、strings、charm.land/huh/v2、github.com/mattn/go-isatty、github.com/spf13/cobra、internal/skillsync
+ * [INPUT]: 依赖 context、errors、fmt、os、strings、charm.land/huh/v2、github.com/mattn/go-isatty、github.com/spf13/cobra、internal/skillsync、internal/update.WithLock
  * [OUTPUT]: 对外提供 newSkillsUninstallCmd 函数；包级 planUninstallFunc / uninstallSkillsFunc / confirmUninstallFunc 可打桩变量
  * [POS]: cmd/skills 的 uninstall 子命令（与 install 对仗）：按名移除 / --all 全量互斥，缺省 huh confirm 确认（--yes 跳过，非 TTY 拒绝并指引），两阶段调用 skillsync.PlanRemove → Remove，逐项渲染结果
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
@@ -17,6 +17,7 @@ import (
 	"charm.land/huh/v2"
 	"github.com/mattn/go-isatty"
 	"github.com/qfeius/makecli/internal/skillsync"
+	"github.com/qfeius/makecli/internal/update"
 	"github.com/spf13/cobra"
 )
 
@@ -37,7 +38,9 @@ func newSkillsUninstallCmd() *cobra.Command {
   makecli skills uninstall --all --yes       # 跳过确认（CI / 非交互）`,
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runSkillsUninstall(cmd.Context(), cmd, args, all, yes)
+			return update.WithLock(func() error {
+				return runSkillsUninstall(cmd.Context(), cmd, args, all, yes)
+			})
 		},
 	}
 

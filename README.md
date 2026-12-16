@@ -29,6 +29,8 @@ git -C $(brew --repo qfeius/makecli) pull && brew upgrade makecli
 ```
 npm 安装的 makecli 执行 `makecli update` 时会自动委托给 `npm install -g @qfeius/makecli@<版本>`（pnpm 安装则委托 `pnpm add -g`），不会绕过包管理器原地替换二进制。
 
+同一用户一次只能运行一个更新任务。`makecli update`、`doctor --fix` 的更新步骤以及 `skills install/update/uninstall` 共用一把锁。遇到冲突时，后来的命令以退出码 1 提示稍后重试。进程结束后系统自动释放锁，无需删除 `~/.make/update.lock`。期间仍可运行 `makecli update --check`。
+
 ## 自动更新提示
 
 `makecli app list` 等命令发现新版本时，终端会在结果末尾显示当前版本、可用版本和升级命令。通过管道或 Agent 调用时，JSON 对象中的 `_notice.update` 包含同样的信息。Agent 可读取 `_notice.update.message` 向用户转述提示。

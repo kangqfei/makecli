@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 bytes、context、errors、slices、strings、testing、internal/skillsync
  * [OUTPUT]: 覆盖 skills uninstall 的互斥/无参报错/确认流/-y 跳过/警告出 stderr/逐项失败渲染/错误透传/非 TTY 门控
- * [POS]: cmd/skills uninstall 子命令测试；planUninstallFunc / uninstallSkillsFunc / confirmUninstallFunc 打桩隔离 lockfile、npx 与终端交互
+ * [POS]: cmd/skills uninstall 子命令测试；隔离用户更新锁，planUninstallFunc / uninstallSkillsFunc / confirmUninstallFunc 打桩隔离 lockfile、npx 与终端交互
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 
@@ -31,6 +31,7 @@ type uninstallStubs struct {
 // stubSkillsUninstall 打桩 planUninstallFunc / confirmUninstallFunc / uninstallSkillsFunc。
 func stubSkillsUninstall(t *testing.T, plan skillsync.RemovePlan, results []skillsync.RemoveResult, planErr, confirmErr, uninstallErr error) *uninstallStubs {
 	t.Helper()
+	isolateUpdateHome(t)
 	rec := &uninstallStubs{}
 
 	origPlan := planUninstallFunc

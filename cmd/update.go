@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 github.com/spf13/cobra、internal/update、internal/build、internal/config（通道常量）、internal/notifier（同步检测缓存）、internal/skillsync；client.go 的 resolveChannel
  * [OUTPUT]: 对外提供 newUpdateCmd 函数；包内 runUpdateCheck / changelogFileURL / channelSuffix / hintBetaAboveStable
- * [POS]: cmd 模块的 update 子命令，从 GitHub Releases 自更新二进制；
+ * [POS]: cmd 模块的 update 子命令，从 GitHub Releases 自更新二进制；runUpdate 与 doctor --fix 共用更新锁，--check 独立运行
  *        无 arg 走 latest 流程（按 [settings] channel 选通道：stable 走 /releases/latest、beta 走列表取 semver 最高），有 arg 走指定版本流程；降级需 --force；DEV 版本跳过比较；
  *        --check 仅检查最新版本并打印报告，不安装、不同步 skills；stable 通道下持有高于最新稳定版的 beta 时补降级去向提示；二进制流程结束后默认每次同步 Make platform skills
  * Skill 同步与 CLI 共用 settings.channel，stable/main、beta/beta。
@@ -97,11 +97,12 @@ func changelogFileURL() string {
 }
 
 func runUpdate(cmd *cobra.Command, target string, force, skipSkills bool) error {
-	currentVersion := build.Version
-	if target == "" {
-		return runUpdateLatest(cmd, currentVersion, skipSkills)
-	}
-	return runUpdateSpecific(cmd, currentVersion, target, force, skipSkills)
+	return update.WithLock(func() error {
+		if target == "" {
+			return runUpdateLatest(cmd, build.Version, skipSkills)
+		}
+		return runUpdateSpecific(cmd, build.Version, target, force, skipSkills)
+	})
 }
 
 func runUpdateLatest(cmd *cobra.Command, currentVersion string, skipSkills bool) error {

@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 bytes、context、strings、testing、internal/skillsync
  * [OUTPUT]: 覆盖 skills update 子命令走 runSkillSync 且不跳过
- * [POS]: cmd/skills update 子命令测试，syncSkillsFunc 打桩避免真实执行 npx
+ * [POS]: cmd/skills update 子命令测试，隔离用户更新锁，syncSkillsFunc 打桩避免真实执行 npx
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 
@@ -18,6 +18,7 @@ import (
 )
 
 func TestSkillsUpdateRunsSync(t *testing.T) {
+	isolateUpdateHome(t)
 	t.Setenv(config.EnvConfigDir, t.TempDir()) // 同步读 [settings] role，隔离本机配置
 	var gotOpts skillsync.Options
 	orig := syncSkillsFunc

@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 crypto/sha256、encoding/hex、bufio、net/http、os、time；与 update.go 同包共享 Asset
  * [OUTPUT]: 对外（包内）提供 verifyChecksum 纯函数、fetchChecksums 拉取步骤；供 Apply 在替换二进制前做完整性校验
- * [POS]: internal/update 的供应链安全闸门，挡在 download 与 replaceBinary 之间，fail-closed
+ * [POS]: internal/update 的供应链安全闸门，挡在 download 与 installBinary 之间，fail-closed
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 

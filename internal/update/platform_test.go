@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 archive/zip、bytes、net/http、net/http/httptest、os、path/filepath、testing；internal/update 自身
  * [OUTPUT]: 单元测试，无导出
- * [POS]: internal/update 的跨平台资产/解压测试，覆盖 Windows zip 与下载客户端超时
+ * [POS]: internal/update 的跨平台资产/解压测试，覆盖 Windows zip 解压到指定目录与下载客户端超时
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 
@@ -57,7 +57,7 @@ func TestExtractBinaryFromZip(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	binPath, err := extractBinary(archivePath, "makecli_1.0.0_windows_amd64.zip")
+	binPath, err := extractBinary(archivePath, "makecli_1.0.0_windows_amd64.zip", t.TempDir())
 	if err != nil {
 		t.Fatalf("extractBinary(zip): %v", err)
 	}
@@ -117,7 +117,7 @@ func TestDownloadThenExtractZip(t *testing.T) {
 	}
 	defer func() { _ = os.Remove(archivePath) }()
 
-	binPath, err := extractBinary(archivePath, assetName)
+	binPath, err := extractBinary(archivePath, assetName, t.TempDir())
 	if err != nil {
 		t.Fatalf("extractBinary after download: %v", err)
 	}

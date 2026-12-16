@@ -3,7 +3,7 @@
  * [OUTPUT]: 对外提供 newSkillsInstallCmd 函数；包级 planInstallFunc / installSkillsFunc / confirmInstallFunc 可打桩变量；包内 installSelection → installPlanArgs（按名 / --all / --role 归一，附确认后的 role 落盘动作）
  * [POS]: cmd/skills 的 install 子命令：按名选装（不碰 role）/ --all（全量，原有行为，并清除 [settings] role 回到全量同步）/ --role user（名单由 skillsync.RoleSkills 给出：只装 makecli，确认后、安装前写 [settings] role，让 update 后置同步沿用同一范围）三者互斥，
  *        缺省 huh confirm 确认（--yes 跳过，非 TTY 拒绝并指引），两阶段调用 skillsync.PlanInstall → Install
- * 按 settings.channel 规划来源与确认展示。
+ * 按 settings.channel 规划来源与确认展示，与自更新共用 internal/update.WithLock。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 
@@ -20,6 +20,7 @@ import (
 	"github.com/mattn/go-isatty"
 	"github.com/qfeius/makecli/internal/config"
 	"github.com/qfeius/makecli/internal/skillsync"
+	"github.com/qfeius/makecli/internal/update"
 	"github.com/spf13/cobra"
 )
 
@@ -51,7 +52,9 @@ beta uses beta. Existing skills with the same name are overwritten.`,
   makecli skills install --role user       # 只装 makecli，并记住只同步它`,
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runSkillsInstall(cmd.Context(), cmd, args, installSelection{all: all, role: role}, yes)
+			return update.WithLock(func() error {
+				return runSkillsInstall(cmd.Context(), cmd, args, installSelection{all: all, role: role}, yes)
+			})
 		},
 	}
 

@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 net/http、regexp、time、archive/tar、archive/zip、compress/gzip、encoding/json、github.com/Masterminds/semver/v3；依赖同包 checksum.go 的 fetchChecksums/verifyChecksum 做完整性校验、install_method.go 的 detectInstallMethod/applyViaPackageManager 做安装方式分流
  * [OUTPUT]: 对外提供 CheckLatest / ListReleases / NormalizeTag / GetRelease / BaseVersion / CompareVersions / Apply 函数、Release / Asset 结构体
- * [POS]: internal/update 的核心引擎，被 cmd/update.go 消费；Apply 先按安装方式分流（npm/pnpm 安装交还包管理器），裸二进制在替换前强制 SHA-256 校验（fail-closed）
+ * [POS]: internal/update 的核心引擎，被 cmd/update.go 消费；Apply 先按安装方式分流（npm/pnpm 安装交还包管理器），裸二进制校验 SHA-256 后直接解压到安装目录的独立暂存文件，Unix 单次改名，Windows 备份后替换
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 
@@ -12,6 +12,7 @@ import (
 	"archive/zip"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -262,14 +263,15 @@ func Apply(release *Release) error {
 		return err
 	}
 
-	// 从归档中提取二进制：格式由 asset 名决定，临时文件路径不携带扩展名
-	newBinaryPath, err := extractBinary(archivePath, asset.Name)
+	exe, err := os.Executable()
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to locate current binary: %w", err)
 	}
-	defer func() { _ = os.Remove(newBinaryPath) }()
-
-	return replaceBinary(newBinaryPath)
+	exe, err = filepath.EvalSymlinks(exe)
+	if err != nil {
+		return fmt.Errorf("failed to resolve symlink: %w", err)
+	}
+	return installBinary(archivePath, asset.Name, exe)
 }
 
 // -----------------------------------------------------------------------
@@ -331,11 +333,11 @@ func download(url string) (string, error) {
 // extractBinary 从归档中提取 makecli 二进制到临时文件，按 assetName 的扩展名分派：
 // .zip（Windows）走 extractFromZip，其余走 extractFromTarGz。
 // 分派依据必须是 release asset 名而非磁盘路径——download() 落盘的临时文件无扩展名。
-func extractBinary(archivePath, assetName string) (string, error) {
+func extractBinary(archivePath, assetName, dir string) (string, error) {
 	if strings.HasSuffix(assetName, ".zip") {
-		return extractFromZip(archivePath)
+		return extractFromZip(archivePath, dir)
 	}
-	return extractFromTarGz(archivePath)
+	return extractFromTarGz(archivePath, dir)
 }
 
 // isMakecliBinary 判定归档内某条目是否为目标二进制（忽略目录前缀与 .exe 后缀）。
@@ -345,27 +347,24 @@ func isMakecliBinary(name string) bool {
 }
 
 // writeBinaryTemp 把 r 落到一个可执行临时文件，返回路径。
-func writeBinaryTemp(r io.Reader) (string, error) {
-	tmp, err := os.CreateTemp("", "makecli-bin-*")
+func writeBinaryTemp(dir string, r io.Reader) (string, error) {
+	tmp, err := os.CreateTemp(dir, ".makecli-bin-*")
 	if err != nil {
 		return "", err
 	}
-	if _, err := io.Copy(tmp, r); err != nil {
-		_ = tmp.Close()
+	_, err = io.Copy(tmp, r)
+	if err == nil {
+		err = tmp.Chmod(0755)
+	}
+	if err := errors.Join(err, tmp.Close()); err != nil {
 		_ = os.Remove(tmp.Name())
 		return "", fmt.Errorf("failed to extract binary: %w", err)
-	}
-	_ = tmp.Close()
-
-	if err := os.Chmod(tmp.Name(), 0755); err != nil {
-		_ = os.Remove(tmp.Name())
-		return "", err
 	}
 	return tmp.Name(), nil
 }
 
 // extractFromTarGz 从 tar.gz 归档中提取 makecli 二进制
-func extractFromTarGz(archivePath string) (string, error) {
+func extractFromTarGz(archivePath, dir string) (string, error) {
 	f, err := os.Open(archivePath)
 	if err != nil {
 		return "", err
@@ -390,14 +389,14 @@ func extractFromTarGz(archivePath string) (string, error) {
 		if hdr.Typeflag != tar.TypeReg || !isMakecliBinary(hdr.Name) {
 			continue
 		}
-		return writeBinaryTemp(tr)
+		return writeBinaryTemp(dir, tr)
 	}
 
 	return "", fmt.Errorf("makecli binary not found in archive")
 }
 
 // extractFromZip 从 zip 归档（Windows）中提取 makecli 二进制
-func extractFromZip(archivePath string) (string, error) {
+func extractFromZip(archivePath, dir string) (string, error) {
 	zr, err := zip.OpenReader(archivePath)
 	if err != nil {
 		return "", fmt.Errorf("failed to open zip: %w", err)
@@ -412,7 +411,7 @@ func extractFromZip(archivePath string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("failed to read archive: %w", err)
 		}
-		path, err := writeBinaryTemp(rc)
+		path, err := writeBinaryTemp(dir, rc)
 		_ = rc.Close()
 		return path, err
 	}
@@ -420,52 +419,35 @@ func extractFromZip(archivePath string) (string, error) {
 	return "", fmt.Errorf("makecli binary not found in archive")
 }
 
-// replaceBinary 定位当前 exe、解析符号链接、校验写权限后，委托 installBinary 完成替换。
-func replaceBinary(newBinaryPath string) error {
-	exe, err := os.Executable()
-	if err != nil {
-		return fmt.Errorf("failed to locate current binary: %w", err)
-	}
-
-	// 解析符号链接（Homebrew 场景）
-	exe, err = filepath.EvalSymlinks(exe)
-	if err != nil {
-		return fmt.Errorf("failed to resolve symlink: %w", err)
-	}
-
-	// 检查目录写权限
-	if err := checkWritable(filepath.Dir(exe)); err != nil {
+// installBinary 直接解压到 exe 同目录，每次安装只清理自己的暂存文件。
+func installBinary(archivePath, assetName, exe string) error {
+	stage, err := extractBinary(archivePath, assetName, filepath.Dir(exe))
+	if errors.Is(err, os.ErrPermission) {
 		return fmt.Errorf("permission denied, try: sudo makecli update")
 	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(stage) }()
 
-	return installBinary(newBinaryPath, exe)
+	if runtime.GOOS == "windows" {
+		return installWithBackup(stage, exe)
+	}
+	// Unix 可直接替换正在运行的文件，其他进程始终能从原路径启动。
+	if err := renameFile(stage, exe); err != nil {
+		return fmt.Errorf("failed to install new binary: %w", err)
+	}
+	return nil
 }
 
-// installBinary 把 newBinaryPath 原子安装为 exe（exe 注入便于测试）。
-//
-// 步骤:
-//  1. copy 新二进制到 exe 同目录（确保同一文件系统）；defer 清理 stage，
-//     无论后续成败都不残留——一个 defer 消除了原先两处分散的 stage 删除分支。
-//  2. rename exe → exe.old（备份）
-//  3. rename stage → exe（安装）；失败则回滚 exe.old → exe
-//  4. 安装成功后删除 exe.old
-//
-// 若安装与回滚都失败，原二进制仍保留在 exe.old，错误信息附带手动恢复指令。
-func installBinary(newBinaryPath, exe string) error {
-	stagePath := filepath.Join(filepath.Dir(exe), ".makecli.tmp")
-	if err := copyFile(newBinaryPath, stagePath); err != nil {
-		return fmt.Errorf("failed to stage new binary: %w", err)
-	}
-	defer func() { _ = os.Remove(stagePath) }()
-
+// installWithBackup 在 Windows 上先移走运行中的 exe，失败时恢复原文件。
+func installWithBackup(stagePath, exe string) error {
 	backupPath := exe + ".old"
 
-	// 步骤 2: 备份当前二进制
 	if err := renameFile(exe, backupPath); err != nil {
 		return fmt.Errorf("failed to backup current binary: %w", err)
 	}
 
-	// 步骤 3: 安装新二进制
 	if err := renameFile(stagePath, exe); err != nil {
 		// 安装失败，尝试回滚备份
 		if rbErr := renameFile(backupPath, exe); rbErr != nil {
@@ -476,40 +458,9 @@ func installBinary(newBinaryPath, exe string) error {
 		return fmt.Errorf("failed to install new binary (rolled back): %w", err)
 	}
 
-	// 步骤 4: 清理备份（best-effort）
 	_ = os.Remove(backupPath)
 
 	return nil
-}
-
-// checkWritable 检查目录是否可写
-func checkWritable(dir string) error {
-	tmp := filepath.Join(dir, ".makecli-write-test")
-	f, err := os.Create(tmp)
-	if err != nil {
-		return err
-	}
-	_ = f.Close()
-	_ = os.Remove(tmp)
-	return nil
-}
-
-// copyFile 将 src 复制到 dst，保留可执行权限
-func copyFile(src, dst string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = in.Close() }()
-
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = out.Close() }()
-
-	_, err = io.Copy(out, in)
-	return err
 }
 
 // SetAPIBaseURLForTest 替换 GitHub API 基础 URL，返回原值用于恢复。仅供测试使用。
