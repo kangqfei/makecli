@@ -2,26 +2,40 @@
 package cmd
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/qfeius/makecli/internal/api"
 )
 
 type bindingChange struct {
-	patch    api.BindingPatch
-	remove   bool
-	skillKey string
-	action   string
+	patch            api.BindingPatch
+	remove           bool
+	skillKey         string
+	action           string
+	declOrder        int
+	dependsOnRemoval bool
+}
+
+type plannedBindingOp struct {
+	declOrder int
+	isPending bool
+	isAdd     bool
+	isRemove  bool
+	action    string
+	change    bindingChange
 }
 
 type agentPlan struct {
-	update     api.UpdateAgentRequest
-	scalars    []string
-	bindings   []bindingChange
-	postEnable *string
-	actions    []string
+	update         api.UpdateAgentRequest
+	scalars        []string
+	bindings       []bindingChange
+	postEnable     *string
+	actions        []string
+	previewActions []string
 }
 
 func reconcileAgent(c *api.Client, lock *skillLock, target *manifestTarget, a *agentManifest, mode manifestMode) (AgentDiff, error) {
@@ -41,7 +55,7 @@ func reconcileAgent(c *api.Client, lock *skillLock, target *manifestTarget, a *a
 		if err := confirmAgentAbsent(c, target.beta, a.key); err != nil {
 			return d, err
 		}
-		req, err := createFromManifest(a, target.beta, plugins, pending)
+		req, err := createFromManifest(a, target.beta, plugins, pending, target.firstPublishSkills)
 		if err != nil {
 			return d, err
 		}
@@ -62,14 +76,18 @@ func reconcileAgent(c *api.Client, lock *skillLock, target *manifestTarget, a *a
 		}
 		return d, nil
 	}
-	plan, err := planAgentUpdate(a, current, plugins, pending)
+	plan, err := planAgentUpdate(a, current, plugins, pending, target.firstPublishSkills)
 	if err != nil {
 		return d, err
 	}
 	if len(plan.actions) == 0 {
 		return d, nil
 	}
-	d.Status, d.Detail = diffChanged, strings.Join(plan.actions, ", ")
+	detailActions := plan.actions
+	if mode == manifestPreview {
+		detailActions = plan.previewActions
+	}
+	d.Status, d.Detail = diffChanged, strings.Join(detailActions, ", ")
 	if mode != manifestDiff {
 		err = plan.execute(c, lock, target.scope, current.ConfigVersion.ID, mode == manifestPreview)
 	}
@@ -100,12 +118,18 @@ func verifyAgentLockMappings(lock *skillLock, scope string, skillKeys []string) 
 }
 
 // validatePendingBinding 对尚未分配远端 pluginKey 的同批新 Skill 绑定执行全部可本地判定的约束校验。
-func validatePendingBinding(p manifestBinding) error {
+// 首次发布（无远端 pluginKey 与锁映射）的 Skill 初始版本恒为 1，提前拒绝固定至其他版本号。
+func validatePendingBinding(p manifestBinding, firstPublish bool) error {
 	if p.State == "absent" {
 		return nil
 	}
-	if p.VersionPolicy == "pinned" && p.PluginVersion == nil {
-		return fmt.Errorf("new pinned binding %q requires pluginVersion", p.SkillKey)
+	if p.VersionPolicy == "pinned" {
+		if p.PluginVersion == nil {
+			return fmt.Errorf("new pinned binding %q requires pluginVersion", p.SkillKey)
+		}
+		if firstPublish && *p.PluginVersion != 1 {
+			return fmt.Errorf("first-time skill %q starts at version 1 and cannot be pinned to version %d", p.SkillKey, *p.PluginVersion)
+		}
 	}
 	probe := p.CreateAgentPlugin
 	probe.PluginKey = p.SkillKey
@@ -128,7 +152,7 @@ func formatPendingBindings(pending []manifestBinding) []string {
 // preflightAgentBeforeSkills 在真实发布任何同批 Skill 之前完成全部确定性本地校验
 // （skillKey 映射可达性、待发布 Skill 的 pinned/pluginVersion 与配置校验、键冲突与 32 绑定上限），
 // 防止非法 Agent 清单导致同批 Skill 先发布并写锁后再失败。
-func preflightAgentBeforeSkills(a *agentManifest, plannedSkills map[string]string) error {
+func preflightAgentBeforeSkills(a *agentManifest, plannedSkills map[string]string, firstPublish map[string]bool) error {
 	seenPlugin := make(map[string]bool)
 	seenSkill := make(map[string]bool)
 	activeCount := 0
@@ -146,7 +170,7 @@ func preflightAgentBeforeSkills(a *agentManifest, plannedSkills map[string]strin
 					return fmt.Errorf("duplicate or conflicting binding for %q", p.SkillKey)
 				}
 				seenSkill[p.SkillKey] = true
-				if err := validatePendingBinding(p); err != nil {
+				if err := validatePendingBinding(p, firstPublish[p.SkillKey]); err != nil {
 					return err
 				}
 				if p.State != "absent" {
@@ -171,13 +195,15 @@ func preflightAgentBeforeSkills(a *agentManifest, plannedSkills map[string]strin
 }
 
 // preflightRemoteAgentBeforeSkills 在正式发布任何同批 Skill 之前对每个 Agent 执行只读远端预检
-// （获取当前 Agent 状态、计算完整更新/创建计划及执行期峰值绑定容量），避免已有 Agent 满 32 绑定或配置/版本非法时先发布 Skill 并写锁后再失败。
+// （获取当前 Agent 状态、校验配置版本前置条件与完整更新/创建计划及执行期峰值绑定容量），
+// 避免已有 Agent 缺少 configVersion.id、满 32 绑定或创建条件/版本非法时先发布 Skill 并写锁后再失败。
 func preflightRemoteAgentBeforeSkills(c *api.Client, target *manifestTarget, a *agentManifest, plannedSkills map[string]string) error {
 	view := &manifestTarget{
-		beta:           target.beta,
-		scope:          target.scope,
-		skills:         plannedSkills,
-		verifiedSkills: target.verifiedSkills,
+		beta:               target.beta,
+		scope:              target.scope,
+		skills:             plannedSkills,
+		verifiedSkills:     target.verifiedSkills,
+		firstPublishSkills: target.firstPublishSkills,
 	}
 	plugins, pending, _, err := resolveManifestBindings(c, a, view)
 	if err != nil {
@@ -192,11 +218,17 @@ func preflightRemoteAgentBeforeSkills(c *api.Client, target *manifestTarget, a *
 		if err := confirmAgentAbsent(c, target.beta, a.key); err != nil {
 			return err
 		}
-		_, err = createFromManifest(a, target.beta, plugins, pending)
+		_, err = createFromManifest(a, target.beta, plugins, pending, view.firstPublishSkills)
 		return err
 	}
-	_, err = planAgentUpdate(a, current, plugins, pending)
-	return err
+	plan, err := planAgentUpdate(a, current, plugins, pending, view.firstPublishSkills)
+	if err != nil {
+		return err
+	}
+	if len(plan.actions) > 0 && current.ConfigVersion.ID == "" {
+		return fmt.Errorf("cannot update agent %q without configVersion.id", current.Key)
+	}
+	return nil
 }
 
 func resolveManifestBindings(c *api.Client, a *agentManifest, target *manifestTarget) ([]manifestBinding, []manifestBinding, []string, error) {
@@ -205,7 +237,8 @@ func resolveManifestBindings(c *api.Client, a *agentManifest, target *manifestTa
 	var skillKeys []string
 	seen := make(map[string]bool)
 	seenPending := make(map[string]bool)
-	for _, p := range a.plugins {
+	for i, p := range a.plugins {
+		p.declOrder = i
 		if p.SkillKey != "" {
 			key, ok := target.skills[p.SkillKey]
 			if !ok {
@@ -217,7 +250,7 @@ func resolveManifestBindings(c *api.Client, a *agentManifest, target *manifestTa
 					return nil, nil, nil, fmt.Errorf("duplicate or conflicting binding for %q", p.SkillKey)
 				}
 				seenPending[p.SkillKey] = true
-				if err := validatePendingBinding(p); err != nil {
+				if err := validatePendingBinding(p, target.firstPublishSkills[p.SkillKey]); err != nil {
 					return nil, nil, nil, err
 				}
 				pending = append(pending, p)
@@ -246,7 +279,7 @@ func resolveManifestBindings(c *api.Client, a *agentManifest, target *manifestTa
 	return plugins, pending, skillKeys, nil
 }
 
-func createFromManifest(a *agentManifest, app string, plugins, pending []manifestBinding) (api.CreateAgentRequest, error) {
+func createFromManifest(a *agentManifest, app string, plugins, pending []manifestBinding, firstPublish map[string]bool) (api.CreateAgentRequest, error) {
 	req := api.CreateAgentRequest{Key: a.key, Name: defaultName(a.name, a.key), AppKey: app, Status: "disabled"}
 	if a.Description != nil {
 		req.Description = *a.Description
@@ -260,12 +293,16 @@ func createFromManifest(a *agentManifest, app string, plugins, pending []manifes
 	if a.RuntimeKey != nil {
 		req.RuntimeKey = *a.RuntimeKey
 	}
+	hasModelCandidate := a.Model != nil
 	if a.Model != nil {
 		req.Plugins = append(req.Plugins, api.CreateAgentPlugin{PluginKey: "make_model", Enabled: boolPtr(true), Config: map[string]any{"modelKey": *a.Model}})
 	}
 	for _, p := range plugins {
 		if p.State == "absent" {
 			continue
+		}
+		if p.SkillKey == "" && (p.Enabled == nil || *p.Enabled) {
+			hasModelCandidate = true
 		}
 		if p.Config == nil {
 			p.Config = map[string]any{} // PluginBindingCreate.config 必填，Patch 则允许省略。
@@ -275,9 +312,12 @@ func createFromManifest(a *agentManifest, app string, plugins, pending []manifes
 		}
 		req.Plugins = append(req.Plugins, p.CreateAgentPlugin)
 	}
+	if !hasModelCandidate {
+		return req, fmt.Errorf("new agent %q requires an enabled model (specify properties.model or an enabled model plugin)", a.key)
+	}
 	pendingActive := 0
 	for _, p := range pending {
-		if err := validatePendingBinding(p); err != nil {
+		if err := validatePendingBinding(p, firstPublish[p.SkillKey]); err != nil {
 			return req, err
 		}
 		if p.State != "absent" {
@@ -295,7 +335,10 @@ func createFromManifest(a *agentManifest, app string, plugins, pending []manifes
 	return req, nil
 }
 
-func planAgentUpdate(a *agentManifest, current *api.Agent, plugins, pending []manifestBinding) (*agentPlan, error) {
+func planAgentUpdate(a *agentManifest, current *api.Agent, plugins, pending []manifestBinding, firstPublish map[string]bool) (*agentPlan, error) {
+	if current.Plugins == nil && (a.Model != nil || len(plugins) > 0 || len(pending) > 0) {
+		return nil, fmt.Errorf("cannot plan binding changes for agent %q: remote plugins list is missing", current.Key)
+	}
 	plan := &agentPlan{}
 	req := &plan.update
 	req.Key, req.AppKey = current.Key, current.AppKey
@@ -313,6 +356,7 @@ func planAgentUpdate(a *agentManifest, current *api.Agent, plugins, pending []ma
 	req.Prompt = field("prompt", a.Prompt, current.Prompt)
 	req.RuntimeKey = field("runtimeKey", a.RuntimeKey, current.RuntimeKey)
 
+	var ops []plannedBindingOp
 	if a.Model != nil {
 		b, err := uniqueBinding(current, "make_model")
 		if err != nil {
@@ -329,77 +373,115 @@ func planAgentUpdate(a *agentManifest, current *api.Agent, plugins, pending []ma
 			}
 			patch := api.BindingPatch{Config: &cfg}
 			patch.BindingID = b.ID
-			plan.bindings = append(plan.bindings, bindingChange{patch: patch, action: "update model"})
+			change := bindingChange{patch: patch, action: "update model", declOrder: -1}
+			ops = append(ops, plannedBindingOp{declOrder: -1, action: change.action, change: change})
 		}
 	}
 	for i := range plugins {
-		if err := plan.addBinding(current, &plugins[i]); err != nil {
+		change, changed, err := planBindingChange(current, &plugins[i])
+		if err != nil {
 			return nil, err
 		}
+		if !changed {
+			continue
+		}
+		ops = append(ops, plannedBindingOp{
+			declOrder: change.declOrder,
+			isAdd:     !change.remove && change.patch.BindingID == "",
+			isRemove:  change.remove,
+			action:    change.action,
+			change:    change,
+		})
 	}
-	pendingActive := 0
 	for _, p := range pending {
-		if err := validatePendingBinding(p); err != nil {
+		if err := validatePendingBinding(p, firstPublish[p.SkillKey]); err != nil {
 			return nil, err
 		}
 		if p.State != "absent" {
-			pendingActive++
+			ops = append(ops, plannedBindingOp{
+				declOrder: p.declOrder,
+				isPending: true,
+				isAdd:     true,
+				action:    "bind " + p.SkillKey + " (local plan only: awaiting Skill publication)",
+			})
 		}
 	}
-	// 稳定排序绑定变更：已有绑定更新 -> 删除释放槽位 -> 新增绑定，防止满 32 绑定时先增后删触发瞬时超限。
-	if len(plan.bindings) > 1 {
-		var updates, removals, additions []bindingChange
-		for _, c := range plan.bindings {
-			switch {
-			case c.remove:
-				removals = append(removals, c)
-			case c.patch.BindingID == "":
-				additions = append(additions, c)
-			default:
-				updates = append(updates, c)
+	// 先按清单原始声明顺序排列（使 pending Skill 与普通新增绑定在 diff/dry-run/apply 中顺序完全一致），
+	// 再仅在实际容量不足（running + 1 > 32）时按最小必要原则提前后续最早的删除，避免容量充足时新增失败误删旧绑定。
+	slices.SortStableFunc(ops, func(x, y plannedBindingOp) int {
+		return cmp.Compare(x.declOrder, y.declOrder)
+	})
+	running := len(current.Plugins)
+	used := make([]bool, len(ops))
+	ordered := make([]plannedBindingOp, 0, len(ops))
+	for i := 0; i < len(ops); i++ {
+		if used[i] {
+			continue
+		}
+		op := ops[i]
+		if op.isAdd {
+			for running+1 > maxAgentPluginBindings {
+				remIdx := -1
+				for j := i + 1; j < len(ops); j++ {
+					if !used[j] && ops[j].isRemove {
+						remIdx = j
+						break
+					}
+				}
+				if remIdx < 0 {
+					return nil, fmt.Errorf("agent supports at most %d bindings", maxAgentPluginBindings)
+				}
+				used[remIdx] = true
+				ordered = append(ordered, ops[remIdx])
+				running--
 			}
+			running++
+		} else if op.isRemove {
+			running--
 		}
-		plan.bindings = append(append(updates, removals...), additions...)
-	}
-	// 按真实执行顺序逐步核验峰值绑定容量（包含待发布新 Skill 绑定）。
-	runningBindings := len(current.Plugins)
-	for i := range plan.bindings {
-		switch {
-		case plan.bindings[i].remove:
-			runningBindings--
-		case plan.bindings[i].patch.BindingID == "":
-			runningBindings++
-			if runningBindings > maxAgentPluginBindings {
-				return nil, fmt.Errorf("agent supports at most %d bindings", maxAgentPluginBindings)
-			}
-		}
-	}
-	if runningBindings+pendingActive > maxAgentPluginBindings {
-		return nil, fmt.Errorf("agent supports at most %d bindings", maxAgentPluginBindings)
+		used[i] = true
+		ordered = append(ordered, op)
 	}
 
 	// 停用操作优先随标量先行执行；启用操作若有绑定变更（含待发布 Skill 绑定），延后至全部绑定成功后再执行，防止绑定失败留下已启用的旧配置。
 	if a.Status != nil && *a.Status != current.Status {
-		if *a.Status == "enabled" && (len(plan.bindings) > 0 || pendingActive > 0) {
+		if *a.Status == "enabled" && len(ordered) > 0 {
 			plan.postEnable = a.Status
 		} else {
 			req.Status = field("status", a.Status, current.Status)
 		}
 	}
 	if len(plan.scalars) > 0 {
-		plan.actions = append(plan.actions, "update "+strings.Join(plan.scalars, "/"))
+		scalarAction := "update " + strings.Join(plan.scalars, "/")
+		plan.actions = append(plan.actions, scalarAction)
+		plan.previewActions = append(plan.previewActions, scalarAction)
 	}
-	for i := range plan.bindings {
-		plan.actions = append(plan.actions, plan.bindings[i].action)
+	persistedFull := len(current.Plugins) >= maxAgentPluginBindings
+	for _, op := range ordered {
+		if !op.isPending {
+			if op.isAdd && persistedFull {
+				op.change.dependsOnRemoval = true
+			}
+			plan.bindings = append(plan.bindings, op.change)
+			plan.actions = append(plan.actions, op.action)
+			if op.change.dependsOnRemoval {
+				plan.previewActions = append(plan.previewActions, op.action+" (local plan only: depends on prior binding removal)")
+			} else {
+				plan.previewActions = append(plan.previewActions, op.action)
+			}
+			continue
+		}
+		plan.actions = append(plan.actions, op.action)
+		plan.previewActions = append(plan.previewActions, op.action)
 	}
-	plan.actions = append(plan.actions, formatPendingBindings(pending)...)
 	if plan.postEnable != nil {
 		plan.actions = append(plan.actions, "update status")
+		plan.previewActions = append(plan.previewActions, "update status")
 	}
 	return plan, nil
 }
 
-func (plan *agentPlan) addBinding(a *api.Agent, p *manifestBinding) error {
+func planBindingChange(a *api.Agent, p *manifestBinding) (bindingChange, bool, error) {
 	var existing *api.AgentPlugin
 	for i := range a.Plugins {
 		b := &a.Plugins[i]
@@ -407,20 +489,20 @@ func (plan *agentPlan) addBinding(a *api.Agent, p *manifestBinding) error {
 			continue
 		}
 		if existing != nil {
-			return fmt.Errorf("ambiguous: multiple bindings for %q", p.PluginKey)
+			return bindingChange{}, false, fmt.Errorf("ambiguous: multiple bindings for %q", p.PluginKey)
 		}
 		if b.ID == "" {
-			return fmt.Errorf("missing bindingId for %q", p.PluginKey)
+			return bindingChange{}, false, fmt.Errorf("missing bindingId for %q", p.PluginKey)
 		}
 		existing = b
 	}
-	change := bindingChange{remove: p.State == "absent", skillKey: p.SkillKey}
+	change := bindingChange{remove: p.State == "absent", skillKey: p.SkillKey, declOrder: p.declOrder}
 	patch := &change.patch
 	action := "update"
 	switch {
 	case change.remove:
 		if existing == nil {
-			return nil
+			return bindingChange{}, false, nil
 		}
 		patch.BindingID = existing.ID
 		action = "remove"
@@ -444,28 +526,31 @@ func (plan *agentPlan) addBinding(a *api.Agent, p *manifestBinding) error {
 		}
 		if p.Config != nil {
 			if !agentConfigDeepEqual(p.Config, cleanConfig(p.Config, "", existing)) {
-				return fmt.Errorf("writeOnly fields are not allowed in manifest configuration")
+				return bindingChange{}, false, fmt.Errorf("writeOnly fields are not allowed in manifest configuration")
 			}
 			if !agentConfigDeepEqual(p.Config, cleanConfig(existing.Config, "", existing)) {
 				patch.Config = &p.Config
 			}
 		}
 		if patch.Enabled == nil && patch.Config == nil && patch.VersionPolicy == "" && patch.PluginVersion == nil {
-			return nil
+			return bindingChange{}, false, nil
 		}
 	}
 	if patch.VersionPolicy == "pinned" && patch.PluginVersion == nil {
 		if p.PluginVersion == nil {
-			return fmt.Errorf("switching %q to pinned requires pluginVersion", p.PluginKey)
+			return bindingChange{}, false, fmt.Errorf("switching %q to pinned requires pluginVersion", p.PluginKey)
 		}
 		patch.PluginVersion = p.PluginVersion
 	}
 	change.action = action + " binding " + p.PluginKey
-	plan.bindings = append(plan.bindings, change)
-	return nil
+	return change, true, nil
 }
 
 func (plan *agentPlan) execute(c *api.Client, lock *skillLock, scope, revision string, dryRun bool) error {
+	req := plan.update
+	if len(plan.actions) > 0 && revision == "" {
+		return fmt.Errorf("cannot update agent %q without configVersion.id", req.Key)
+	}
 	// 每个预检都基于同一个已持久化版本，不能将预检投影当作下一次 CAS 的依据。
 	advance := func(saved *api.Agent, err error) error {
 		if err != nil {
@@ -476,7 +561,6 @@ func (plan *agentPlan) execute(c *api.Client, lock *skillLock, scope, revision s
 		}
 		return nil
 	}
-	req := plan.update
 	if len(plan.scalars) != 0 {
 		if revision == "" {
 			return fmt.Errorf("cannot update without configVersion.id")
@@ -487,6 +571,11 @@ func (plan *agentPlan) execute(c *api.Client, lock *skillLock, scope, revision s
 		}
 	}
 	for i := range plan.bindings {
+		// 远端已满 32 条绑定时，新增依赖同批先执行的删除释放槽位；
+		// dry-run 删除不改变服务端持久化状态，跳过该依赖性新增的独立远端预检调用，保留正式 apply 的真实执行。
+		if dryRun && plan.bindings[i].dependsOnRemoval {
+			continue
+		}
 		if revision == "" {
 			return fmt.Errorf("cannot change binding without configVersion.id")
 		}

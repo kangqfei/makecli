@@ -164,22 +164,18 @@ func loadManifestsFromFile(path string) ([]ResourceManifest, error) {
 		if node.Kind == 0 || (node.Kind == yaml.DocumentNode && (len(node.Content) == 0 || node.Content[0].Tag == "!!null")) {
 			continue
 		}
+		if kind, ok := peekAgentManifestType(&node); ok {
+			m, err := decodeAgentResourceManifest(&node, kind)
+			if err != nil {
+				return nil, err
+			}
+			m.SourcePath = path
+			manifests = append(manifests, m)
+			continue
+		}
 		var m ResourceManifest
 		if err := node.Decode(&m); err != nil {
 			return nil, fmt.Errorf("解析 YAML 失败: %w", err)
-		}
-		if isAgentManifest(m.Type) {
-			if err := validateAgentManifestTopLevel(&node, m.Type); err != nil {
-				return nil, err
-			}
-			if m.Key == "" {
-				return nil, fmt.Errorf("%s requires key", m.Type)
-			}
-			props, err := decodeAgentYAMLProperties(&node)
-			if err != nil {
-				return nil, fmt.Errorf("%s %q: %w", m.Type, m.Key, err)
-			}
-			m.Properties = props
 		}
 		// 跳过空文档
 		if m.Key == "" || m.Type == "" {

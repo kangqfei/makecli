@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -407,6 +408,17 @@ type triviaJumpVal struct {
 	endedWithSpace bool
 }
 
+type wsJumpKey struct {
+	pos       int
+	openFence fenceState
+}
+
+type wsJumpVal struct {
+	next         int
+	crossedNL    bool
+	crossedFence bool
+}
+
 type lineSpanCache struct {
 	lineStart            int
 	lineEnd              int
@@ -423,6 +435,9 @@ type lineSpanCache struct {
 	blockCloseInit       bool
 	blockCloseSearchFrom int
 	nextBlockClosePos    int
+	blockCloseWork       int
+	allBlockClosesBuilt  bool
+	allBlockCloses       []int
 	curLineTermInit      bool
 	curLineTermFrom      int
 	curLineTermPos       int
@@ -431,17 +446,14 @@ type lineSpanCache struct {
 	nextLineTermPos      int
 	noLineTermFrom       int
 	noLineTermTo         int
+	lineTermWork         int
+	allLineTermsBuilt    bool
+	allLineTerms         []int
 	fenceCloseInit       bool
 	fenceCloseState      fenceState
 	fenceCloseSearchFrom int
 	nextFenceClosePos    int
-	wsInit               bool
-	wsOpenFence          fenceState
-	wsFrom               int
-	wsNext               int
-	wsWork               int
-	wsCrossedNL          bool
-	wsCrossedFence       bool
+	wsJumps              map[wsJumpKey]wsJumpVal
 	triviaJumps          map[triviaJumpKey]triviaJumpVal
 }
 
@@ -764,10 +776,54 @@ func isExprWhitespaceAt(text string, pos int) bool {
 	return sz > 0
 }
 
+func buildAllLineTerms(text string) []int {
+	var terms []int
+	for p := 0; p < len(text); {
+		b := text[p]
+		if b == '\r' || b == '\n' {
+			terms = append(terms, p)
+			p++
+			continue
+		}
+		if b < utf8.RuneSelf {
+			p++
+			continue
+		}
+		r, sz := utf8.DecodeRuneInString(text[p:])
+		if r == 0x2028 || r == 0x2029 || r == 0x0085 {
+			terms = append(terms, p)
+		}
+		p += sz
+	}
+	return terms
+}
+
+func buildAllBlockCloses(text string) []int {
+	var closes []int
+	for p := 0; p < len(text); {
+		rel := strings.Index(text[p:], "*/")
+		if rel < 0 {
+			break
+		}
+		pos := p + rel
+		closes = append(closes, pos)
+		p = pos + 2
+	}
+	return closes
+}
+
 // findLineTerminatorBounded 在 [from, limit) 内定位首个逻辑行终止符（\r/\n/U+2028/U+2029/U+0085），未命中返回 limit。
-// 将「当前物理行缓存」「跨行缓存」与「无行终止符块注释区间缓存」解耦，不依赖注释链内序号，确保任意混合注释序列均严格 O(N)。
+// 常规文本走零分配快速缓存；当累计线性扫描量超过 len(text) 时一次性构建全量有序行终止符索引并切至 O(log N) 二分查询，
+// 从根源消除相邻多个长块注释互相驱逐导致的二次扫描。
 func findLineTerminatorBounded(text string, from, limit int, cache *lineSpanCache) int {
 	if from >= limit {
+		return limit
+	}
+	if cache != nil && cache.allLineTermsBuilt {
+		idx := sort.SearchInts(cache.allLineTerms, from)
+		if idx < len(cache.allLineTerms) && cache.allLineTerms[idx] < limit {
+			return cache.allLineTerms[idx]
+		}
 		return limit
 	}
 	if cache != nil && cache.curLineTermInit && from >= cache.curLineTermFrom && from <= cache.curLineTermPos {
@@ -802,6 +858,12 @@ func findLineTerminatorBounded(text string, from, limit int, cache *lineSpanCach
 		p += sz
 	}
 	if cache != nil {
+		cache.lineTermWork += p - from
+		if cache.lineTermWork > len(text) {
+			cache.allLineTerms = buildAllLineTerms(text)
+			cache.allLineTermsBuilt = true
+			return p
+		}
 		if p < limit || limit == len(text) {
 			if cache.loaded && from >= cache.lineStart && from <= cache.lineEnd {
 				if !cache.curLineTermInit || from > cache.curLineTermPos || (p-from) > (cache.curLineTermPos-cache.curLineTermFrom) {
@@ -827,9 +889,20 @@ func skipToLineTerminator(text string, pos int, cache *lineSpanCache) int {
 	return findLineTerminatorBounded(text, pos, len(text), cache)
 }
 
-// findBlockCommentClose 查找 text[from:] 中首个 "*/" 位置（无则返回 -1），
-// 按扫描跨度与位置推进维护缓存，短块注释不覆盖长块注释缓存，避免混合长短块注释退化。
+// findBlockCommentClose 查找 text[from:] 中首个 "*/" 位置（无则返回 -1）。
+// 常规文本走零分配单槽缓存；当累计扫描量超过 len(text) 时一次性构建全量有序闭合位置索引并切至 O(log N) 二分查询，
+// 确保任意数量相邻或交错的长块注释总扫描量严格有界。
 func findBlockCommentClose(text string, from int, cache *lineSpanCache) int {
+	if from >= len(text) {
+		return -1
+	}
+	if cache != nil && cache.allBlockClosesBuilt {
+		idx := sort.SearchInts(cache.allBlockCloses, from)
+		if idx < len(cache.allBlockCloses) {
+			return cache.allBlockCloses[idx]
+		}
+		return -1
+	}
 	if cache != nil && cache.blockCloseInit && from >= cache.blockCloseSearchFrom {
 		if cache.nextBlockClosePos < 0 || from <= cache.nextBlockClosePos {
 			return cache.nextBlockClosePos
@@ -837,10 +910,18 @@ func findBlockCommentClose(text string, from int, cache *lineSpanCache) int {
 	}
 	rel := strings.Index(text[from:], "*/")
 	pos := -1
+	scanned := len(text) - from
 	if rel >= 0 {
 		pos = from + rel
+		scanned = rel + 2
 	}
 	if cache != nil {
+		cache.blockCloseWork += scanned
+		if cache.blockCloseWork > len(text) {
+			cache.allBlockCloses = buildAllBlockCloses(text)
+			cache.allBlockClosesBuilt = true
+			return pos
+		}
 		if pos < 0 {
 			cache.blockCloseInit = true
 			cache.blockCloseSearchFrom = from
@@ -857,13 +938,23 @@ func findBlockCommentClose(text string, from int, cache *lineSpanCache) int {
 }
 
 // findClosingFenceFrom 查找 text[from:] 之后首个匹配 openFence 的闭合围栏行起始位置（无则返回 -1）。
+// 若此前已对同一围栏扫过更靠后的区间，则仅向前补扫未覆盖前缀并向左扩展缓存起点，保证围栏内每行至多扫描一次。
 func findClosingFenceFrom(text string, from int, openFence fenceState, cache *lineSpanCache) int {
 	if openFence.char == 0 {
 		return -1
 	}
-	if cache != nil && cache.fenceCloseInit && cache.fenceCloseState == openFence && from >= cache.fenceCloseSearchFrom {
-		if cache.nextFenceClosePos < 0 || from <= cache.nextFenceClosePos {
-			return cache.nextFenceClosePos
+	scanLimit := len(text)
+	reuseTail := false
+	cachedTailPos := -1
+	if cache != nil && cache.fenceCloseInit && cache.fenceCloseState == openFence {
+		if from >= cache.fenceCloseSearchFrom {
+			if cache.nextFenceClosePos < 0 || from <= cache.nextFenceClosePos {
+				return cache.nextFenceClosePos
+			}
+		} else {
+			scanLimit = cache.fenceCloseSearchFrom
+			reuseTail = true
+			cachedTailPos = cache.nextFenceClosePos
 		}
 	}
 	pos := -1
@@ -871,6 +962,10 @@ func findClosingFenceFrom(text string, from int, openFence fenceState, cache *li
 		le := findLineEnd(text, p)
 		nextLine := advancePastNewline(text, le)
 		if nextLine >= len(text) {
+			break
+		}
+		if reuseTail && nextLine > scanLimit {
+			pos = cachedTailPos
 			break
 		}
 		nextEnd := findLineEnd(text, nextLine)
@@ -915,21 +1010,25 @@ func skipExprWhitespaceWithWork(text string, pos int, openFence fenceState) (nex
 }
 
 // skipExprWhitespaceCached 按实际扫描总成本（含空白跨度与围栏闭合探测字节数）缓存较重的共享空白/换行位置，
-// 保证多个前置命中复用同一换行或长空白后缀时均为 O(1)。
+// 仅在扫描成本 >= 16 时按位置惰性写入映射表，避免单槽覆盖同时在普通短空白上保持零分配。
 func skipExprWhitespaceCached(text string, pos int, openFence fenceState, cache *lineSpanCache) (next int, crossedNewline bool, crossedFence bool) {
-	if cache != nil && cache.wsInit && cache.wsOpenFence == openFence && pos == cache.wsFrom {
-		return cache.wsNext, cache.wsCrossedNL, cache.wsCrossedFence
+	key := wsJumpKey{pos: pos, openFence: openFence}
+	if cache != nil && cache.wsJumps != nil {
+		if hit, ok := cache.wsJumps[key]; ok {
+			return hit.next, hit.crossedNL, hit.crossedFence
+		}
 	}
 	var work int
 	next, crossedNewline, crossedFence, work = skipExprWhitespaceWithWork(text, pos, openFence)
-	if cache != nil && work >= 16 && (!cache.wsInit || cache.wsOpenFence != openFence || pos >= cache.wsNext || work > cache.wsWork) {
-		cache.wsInit = true
-		cache.wsOpenFence = openFence
-		cache.wsFrom = pos
-		cache.wsNext = next
-		cache.wsWork = work
-		cache.wsCrossedNL = crossedNewline
-		cache.wsCrossedFence = crossedFence
+	if cache != nil && work >= 16 {
+		if cache.wsJumps == nil {
+			cache.wsJumps = make(map[wsJumpKey]wsJumpVal)
+		}
+		cache.wsJumps[key] = wsJumpVal{
+			next:         next,
+			crossedNL:    crossedNewline,
+			crossedFence: crossedFence,
+		}
 	}
 	return next, crossedNewline, crossedFence
 }

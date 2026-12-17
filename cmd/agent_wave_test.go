@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/qfeius/makecli/internal/api"
 	"gopkg.in/yaml.v3"
@@ -2592,4 +2593,92 @@ func BenchmarkContainsSecretTextAdversarialComments(b *testing.B) {
 			})
 		}
 	})
+	b.Run("AdjacentLongBlockComments", func(b *testing.B) {
+		// 验证两个相邻、长度均独立随输入线性增长的长块注释（block1 含 256..2048 组匹配，紧接 2× 长度的 block2）
+		// 不因缓存互相驱逐退化为 O(N²)。
+		unit := `"Authorization: Bearer ${TOKEN}" + /* `
+		for _, count := range []int{256, 512, 1024, 2048} {
+			b.Run(fmt.Sprintf("%dAdjBlocks", count), func(b *testing.B) {
+				block1 := strings.Repeat(unit, count)
+				block2 := " /* " + strings.Repeat("x", len(block1)*2) + " */"
+				text := block1 + "*/" + block2 + " tokenVar"
+				b.SetBytes(int64(len(text)))
+				b.ResetTimer()
+				for range b.N {
+					if containsSecretText(text) {
+						b.Fatal("unexpected false positive")
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestSecretScannerAdjacentLongBlockCommentsBoundedWork(t *testing.T) {
+	// 直接验证两个相邻独立增长的长块注释在触发惰性全量索引后，累计线性扫描字节数严格有界且结果与朴素扫描一致。
+	unit := `"Authorization: Bearer ${TOKEN}" + /* `
+	block1 := strings.Repeat(unit, 1024)
+	block2 := " /* " + strings.Repeat("x", len(block1)*2) + " */"
+	text := block1 + "*/" + block2 + " tokenVar"
+
+	if containsSecretText(text) {
+		t.Fatal("expected placeholder concatenation across adjacent long block comments to be allowed")
+	}
+	if !containsSecretText(block1 + "*/" + block2 + ` "CANARY_SECRET"`) {
+		t.Fatal("expected real secret literal after adjacent long block comments to be rejected")
+	}
+
+	var cache lineSpanCache
+	locs := secretAuthHdrPrefixRe.FindAllStringIndex(text, -1)
+	if len(locs) != 1024 {
+		t.Fatalf("expected 1024 matches, got %d", len(locs))
+	}
+	for _, loc := range locs {
+		start := loc[1]
+		// 跳过 ${TOKEN}" +，定位到当前单元内的 /*
+		rel := strings.Index(text[start:], "/*")
+		if rel < 0 {
+			t.Fatal("missing /*")
+		}
+		p := start + rel
+		next, _, _, _, _ := skipExprTrivia(text, p, fenceState{}, false, true, false, &cache)
+		if text[next:] != "tokenVar" {
+			t.Fatalf("unexpected skipExprTrivia target: %q", text[next:])
+		}
+	}
+	if !cache.allBlockClosesBuilt || !cache.allLineTermsBuilt {
+		t.Fatalf("expected lazy full indices to activate under repeated rescans: block=%v line=%v", cache.allBlockClosesBuilt, cache.allLineTermsBuilt)
+	}
+	// 惰性索引触发前累计扫描不超过 2*len(text)，触发后不再增长，确保 O(N) 上界。
+	if cache.blockCloseWork > 2*len(text) || cache.lineTermWork > 2*len(text) {
+		t.Fatalf("bounded scan work exceeded 2*len(text) (%d): blockCloseWork=%d lineTermWork=%d", 2*len(text), cache.blockCloseWork, cache.lineTermWork)
+	}
+
+	// 验证存在行终止符与多处 */ 时的二分结果与朴素扫描完全一致（含 \r\n 与 U+2028/U+2029/U+0085）。
+	mixed := "a/*1*/b\r\nc/*2*/d\u2028e/*3*/f\u2029g\u0085h*/i"
+	var idxCache lineSpanCache
+	idxCache.allBlockCloses = buildAllBlockCloses(mixed)
+	idxCache.allBlockClosesBuilt = true
+	idxCache.allLineTerms = buildAllLineTerms(mixed)
+	idxCache.allLineTermsBuilt = true
+	for from := 0; from <= len(mixed); from++ {
+		if from < len(mixed) && !utf8.RuneStart(mixed[from]) {
+			continue
+		}
+		wantClose := findBlockCommentClose(mixed, from, nil)
+		gotClose := findBlockCommentClose(mixed, from, &idxCache)
+		if gotClose != wantClose {
+			t.Fatalf("blockClose mismatch at %d: got %d want %d", from, gotClose, wantClose)
+		}
+		for limit := from; limit <= len(mixed); limit++ {
+			if limit < len(mixed) && !utf8.RuneStart(mixed[limit]) {
+				continue
+			}
+			wantTerm := findLineTerminatorBounded(mixed, from, limit, nil)
+			gotTerm := findLineTerminatorBounded(mixed, from, limit, &idxCache)
+			if gotTerm != wantTerm {
+				t.Fatalf("lineTerm mismatch at [%d,%d): got %d want %d", from, limit, gotTerm, wantTerm)
+			}
+		}
+	}
 }

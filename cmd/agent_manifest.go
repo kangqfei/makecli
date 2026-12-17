@@ -144,8 +144,9 @@ func prepareAgentBatch(resources []ResourceManifest, path, lockFile string, dryR
 type manifestTarget struct {
 	beta, scope string
 	// 空值表示同批新 Skill 尚无远端 key。只允许在 diff 或预检计划中使用。
-	skills         map[string]string
-	verifiedSkills map[string]bool
+	skills             map[string]string
+	verifiedSkills     map[string]bool
+	firstPublishSkills map[string]bool
 }
 
 func resolveManifestTarget(c *api.Client, endpoint clientEndpoint, app string, lock *skillLock) (*manifestTarget, error) {
@@ -164,7 +165,12 @@ func resolveManifestTarget(c *api.Client, endpoint clientEndpoint, app string, l
 	if meta.Role() != api.RoleBeta && beta == app || strings.TrimSpace(beta) != beta || validAgentAppKey(beta) != nil {
 		return nil, fmt.Errorf("invalid beta pairing for %q", app)
 	}
-	target := &manifestTarget{beta: beta, skills: make(map[string]string), verifiedSkills: make(map[string]bool)}
+	target := &manifestTarget{
+		beta:               beta,
+		skills:             make(map[string]string),
+		verifiedSkills:     make(map[string]bool),
+		firstPublishSkills: make(map[string]bool),
+	}
 	if lock != nil {
 		scopeMeta := meta
 		// 若无租户提示而仅依赖 appID 构造锁作用域，必须统一使用实际 Beta 实例的 appID，
@@ -286,14 +292,18 @@ func (b *agentBatch) reconcile(c *api.Client, endpoint clientEndpoint, result *D
 	}
 	for i := range b.skills {
 		s := &b.skills[i]
-		beta := skillTargets[i].beta
-		planned := plannedSkillsByBeta[beta]
-		planned[s.key] = firstNonEmpty(s.pluginKey, planned[s.key])
+		target := skillTargets[i]
+		planned := plannedSkillsByBeta[target.beta]
+		resolvedKey := firstNonEmpty(s.pluginKey, planned[s.key])
+		planned[s.key] = resolvedKey
+		if resolvedKey == "" {
+			target.firstPublishSkills[s.key] = true
+		}
 	}
 	for i := range b.agents {
 		a := &b.agents[i]
 		beta := agentTargets[i].beta
-		if err := preflightAgentBeforeSkills(a, plannedSkillsByBeta[beta]); err != nil {
+		if err := preflightAgentBeforeSkills(a, plannedSkillsByBeta[beta], agentTargets[i].firstPublishSkills); err != nil {
 			return &commandErrorContext{
 				ResourceKey: a.key,
 				Message:     fmt.Sprintf("Make.Agent %q", a.key),

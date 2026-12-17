@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -47,8 +48,9 @@ type agentManifest struct {
 
 type manifestBinding struct {
 	api.CreateAgentPlugin
-	SkillKey string `json:"skillKey"`
-	State    string `json:"state"`
+	SkillKey  string `json:"skillKey"`
+	State     string `json:"state"`
+	declOrder int
 }
 
 // 只接受精确拼写及相应类型。尤其不能将 null、拼错的字段或空插件对象视为省略。
@@ -70,6 +72,62 @@ func decodeManifestObject(fields map[string]any, out any, allowed ...string) err
 	return nil
 }
 
+// peekAgentManifestType 在不触发 yaml.Node 通用类型转换（node.Decode）的前提下从 AST 识别 Agent/Skill 清单，
+// 防止 properties 中合法的显式数值标签（如 agent export 输出的 !!int 18446744073709551617 / !!float 1e400）被通用解码器提前拒绝。
+func peekAgentManifestType(doc *yaml.Node) (string, bool) {
+	root := doc
+	if root != nil && root.Kind == yaml.DocumentNode && len(root.Content) == 1 {
+		root = root.Content[0]
+	}
+	if root == nil || root.Kind != yaml.MappingNode {
+		return "", false
+	}
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		kn, vn := root.Content[i], root.Content[i+1]
+		if kn.Kind == yaml.ScalarNode && kn.ShortTag() == "!!str" && kn.Value == "type" &&
+			vn.Kind == yaml.ScalarNode && vn.ShortTag() == "!!str" && isAgentManifest(vn.Value) {
+			return vn.Value, true
+		}
+	}
+	return "", false
+}
+
+// decodeAgentResourceManifest 直接从 YAML AST 解码 Make.Agent / Make.AgentSkill 顶层字段与 properties，
+// 跳过通用 node.Decode(&ResourceManifest)，保持原始数字精度同时执行严格顶层字段校验。
+func decodeAgentResourceManifest(doc *yaml.Node, kind string) (ResourceManifest, error) {
+	var m ResourceManifest
+	if err := validateAgentManifestTopLevel(doc, kind); err != nil {
+		return m, err
+	}
+	root := doc
+	if root != nil && root.Kind == yaml.DocumentNode && len(root.Content) == 1 {
+		root = root.Content[0]
+	}
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		k := root.Content[i].Value
+		vn := root.Content[i+1]
+		switch k {
+		case "type":
+			m.Type = vn.Value
+		case "key":
+			m.Key = vn.Value
+		case "name":
+			m.Name = vn.Value
+		case "appKey":
+			m.AppKey = vn.Value
+		}
+	}
+	if m.Key == "" {
+		return m, fmt.Errorf("%s requires key", m.Type)
+	}
+	props, err := decodeAgentYAMLProperties(doc)
+	if err != nil {
+		return m, fmt.Errorf("%s %q: %w", m.Type, m.Key, err)
+	}
+	m.Properties = props
+	return m, nil
+}
+
 // validateAgentManifestTopLevel 对 Make.Agent 和 Make.AgentSkill 的顶层 YAML 键实施严格白名单校验，
 // 拒绝未知键、重复键、YAML 别名/锚点、null 以及显式空 appKey（防止误回退到 apps/dsl/app.yaml）。
 func validateAgentManifestTopLevel(doc *yaml.Node, kind string) error {
@@ -85,7 +143,7 @@ func validateAgentManifestTopLevel(doc *yaml.Node, kind string) error {
 	for i := 0; i+1 < len(root.Content); i += 2 {
 		kn := root.Content[i]
 		vn := root.Content[i+1]
-		if kn.Kind != yaml.ScalarNode || kn.Tag != "!!str" || kn.Anchor != "" {
+		if kn.Kind != yaml.ScalarNode || kn.ShortTag() != "!!str" || kn.Anchor != "" {
 			return fmt.Errorf("%s: top-level key must be a plain string", kind)
 		}
 		k := kn.Value
@@ -96,12 +154,12 @@ func validateAgentManifestTopLevel(doc *yaml.Node, kind string) error {
 			return fmt.Errorf("%s: duplicate top-level field %q", kind, k)
 		}
 		seen[k] = true
-		if vn.Kind == yaml.AliasNode || vn.Anchor != "" || vn.Tag == "!!null" {
+		if vn.Kind == yaml.AliasNode || vn.Anchor != "" || vn.ShortTag() == "!!null" {
 			return fmt.Errorf("%s: top-level field %q must not be null or a YAML alias", kind, k)
 		}
 		switch k {
 		case "type", "key", "name", "appKey":
-			if vn.Kind != yaml.ScalarNode || vn.Tag != "!!str" {
+			if vn.Kind != yaml.ScalarNode || vn.ShortTag() != "!!str" {
 				return fmt.Errorf("%s: top-level field %q must be a string", kind, k)
 			}
 			if (k == "appKey" || k == "key") && strings.TrimSpace(vn.Value) == "" {
@@ -116,7 +174,10 @@ func validateAgentManifestTopLevel(doc *yaml.Node, kind string) error {
 	return nil
 }
 
-var jsonNumberPattern = regexp.MustCompile(`^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$`)
+var (
+	jsonNumberPattern     = regexp.MustCompile(`^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$`)
+	yamlStyleFloatPattern = regexp.MustCompile(`^[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?$`)
+)
 
 // decodeAgentYAMLProperties 直接从 yaml.Node 节点树解码 Make.Agent / Make.AgentSkill 的 properties，
 // 在进入 JSON/结构体映射前保留原始数字字面量（含超 64 位整数、指数形式与高精度小数），
@@ -161,7 +222,7 @@ func decodeAgentYAMLNode(n *yaml.Node) (any, error) {
 		out := make(map[string]any, len(n.Content)/2)
 		for i := 0; i+1 < len(n.Content); i += 2 {
 			kn, vn := n.Content[i], n.Content[i+1]
-			if kn.Kind != yaml.ScalarNode || kn.Tag != "!!str" || kn.Anchor != "" {
+			if kn.Kind != yaml.ScalarNode || kn.ShortTag() != "!!str" || kn.Anchor != "" {
 				return nil, fmt.Errorf("mapping keys must be plain strings")
 			}
 			if _, dup := out[kn.Value]; dup {
@@ -185,7 +246,8 @@ func decodeAgentYAMLNode(n *yaml.Node) (any, error) {
 		}
 		return out, nil
 	case yaml.ScalarNode:
-		switch n.Tag {
+		tag := n.ShortTag()
+		switch tag {
 		case "!!null":
 			return nil, nil
 		case "!!bool":
@@ -195,11 +257,21 @@ func decodeAgentYAMLNode(n *yaml.Node) (any, error) {
 			}
 			return b, nil
 		case "!!str":
+			// yaml.v3 对超出 float64 范围的未加引号数字（如 1e400、-1e400、1e-400）会退化为 !!str；
+			// 仅对未显式加引号/块风格/显式 !!str 标签的纯数字字面量恢复数值语义，显式引号或 !!str 保持字符串。
+			if n.Style&(yaml.TaggedStyle|yaml.DoubleQuotedStyle|yaml.SingleQuotedStyle|yaml.LiteralStyle|yaml.FoldedStyle) == 0 {
+				plain := strings.ReplaceAll(strings.TrimSpace(n.Value), "_", "")
+				if yamlStyleFloatPattern.MatchString(plain) {
+					if _, err := strconv.ParseFloat(plain, 64); errors.Is(err, strconv.ErrRange) {
+						return parseYAMLJSONNumber(n.Value, "!!float")
+					}
+				}
+			}
 			return n.Value, nil
 		case "!!int", "!!float":
-			return parseYAMLJSONNumber(n.Value, n.Tag)
+			return parseYAMLJSONNumber(n.Value, tag)
 		default:
-			return nil, fmt.Errorf("unsupported YAML scalar tag %q", n.Tag)
+			return nil, fmt.Errorf("unsupported YAML scalar tag %q", tag)
 		}
 	default:
 		return nil, fmt.Errorf("unsupported YAML node kind")
@@ -232,6 +304,9 @@ func parseYAMLJSONNumber(raw, tag string) (json.Number, error) {
 				bi.Neg(bi)
 			}
 			return json.Number(bi.String()), nil
+		}
+		if strings.ContainsAny(clean, ".eE") {
+			return "", fmt.Errorf("invalid integer scalar %q", raw)
 		}
 		// 规范化前导零的普通十进制整数（YAML 1.2 下 010 为十进制 10，YAML 1.1 八进制已由前缀处理或拒绝）。
 		if len(clean) > 1 && clean[0] == '0' {
