@@ -831,6 +831,16 @@ properties:
 
 func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 	const canary = "sk-CANARY9876543210secret"
+	allCanaries := []string{canary, "CANARY987654", "ClIeNt", "dTpw", "dTo/", "dTo+", "dTo=", "OmE=", "abcde"}
+	assertNoSecretLeak := func(t *testing.T, label, stdout, stderr string, err error) {
+		t.Helper()
+		allOut := stdout + "\n" + stderr + "\n" + err.Error()
+		for _, tok := range allCanaries {
+			if strings.Contains(allOut, tok) {
+				t.Fatalf("%s: leaked secret token %q in stdout/stderr/error: stdout=%q stderr=%q err=%v", label, tok, stdout, stderr, err)
+			}
+		}
+	}
 
 	t.Run("manifest promptFile with secret canary makes zero requests and does not leak", func(t *testing.T) {
 		h := newManifestHarness(t)
@@ -838,13 +848,15 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 		writeTestFile(t, filepath.Join(dir, "prompt.md"), []byte("Use API key "+canary+" to call backend."))
 		path := filepath.Join(dir, "agent.yaml")
 		writeTestFile(t, path, []byte("type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  promptFile: ./prompt.md\n"))
-		_, err := h.run("apply", path)
+		var stdout string
+		var err error
+		stderr := captureStderr(t, func() {
+			stdout, err = h.run("apply", path)
+		})
 		if err == nil || len(h.calls) != 0 {
 			t.Fatalf("expected local rejection with 0 requests, err=%v calls=%d", err, len(h.calls))
 		}
-		if strings.Contains(err.Error(), canary) {
-			t.Fatalf("secret canary leaked in error message: %v", err)
-		}
+		assertNoSecretLeak(t, "manifest promptFile", stdout, stderr, err)
 	})
 
 	t.Run("imperative create/update/binding reject secret values and oversized/non-UTF8 prompt files with zero network", func(t *testing.T) {
@@ -902,6 +914,15 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"curl -H \"Authorization: Token \"` + "` echo CANARY987654`" + `"}}]`},
 			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"curl -H \"Authorization: Bearer ${TOKEN}\"` + "` echo CANARY987654`" + `"}}]`},
 			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Use Bearer ` + "`CANARY987654`" + `"}}]`},
+			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"expr":"SELECT 'Authorization: Basic '||'dTpw'"}}]`},
+			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"expr":"=\"Authorization: Basic \"&\"dTpw\""}}]`},
+			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Run ```curl -H \"Authorization: Token \"` echo CANARY987654` \"$url\"``` now."},
+			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Run ```curl -H \"Authorization: Bearer ${TOKEN}\"` echo CANARY987654` \"$url\"``` now."},
+			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Use ``Bearer ` CANARY987654 ` ``."},
+			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `Authorization: Token ${TOKEN}）CANARY987654`},
+			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `Use Bearer ${TOKEN}:CANARY987654`},
+			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `SELECT 'Authorization: Basic '||'dTpw'`},
+			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `="Authorization: Basic "&"dTpw"`},
 			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `Authorization: " Token CANARY987654"`},
 			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Authorization: Token \"\n  CANARY987654\""},
 			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Authorization: Bearer \"\n  CANARY987654\""},
@@ -949,10 +970,7 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 			if hits != 0 || notifyCount != 0 {
 				t.Errorf("args %v: expected 0 network requests and notifyCount=0, got hits=%d notifyCount=%d", args, hits, notifyCount)
 			}
-			allOut := stdout + "\n" + stderr + "\n" + err.Error()
-			if strings.Contains(allOut, canary) || strings.Contains(allOut, "CANARY987654") || strings.Contains(allOut, "ClIeNt") {
-				t.Errorf("args %v: leaked secret canary in stdout/stderr/error: stdout=%q stderr=%q err=%v", args, stdout, stderr, err)
-			}
+			assertNoSecretLeak(t, fmt.Sprintf("args %v", args), stdout, stderr, err)
 		}
 	})
 
@@ -980,6 +998,11 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 			{"partial placeholder dollar secret in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: \"Authorization: Bearer $CANARY987654\"\n", "plaintext credential detected"},
 			{"unclosed angle placeholder in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: \"Authorization: Bearer <CANARY987654\"\n", "plaintext credential detected"},
 			{"unclosed brace placeholder in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: \"Authorization: Bearer {CANARY987654\"\n", "plaintext credential detected"},
+			{"triple-backtick shell backtick in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: |\n    Run ```curl -H \"Authorization: Token \"` echo CANARY987654` \"$url\"``` now.\n", "plaintext credential detected"},
+			{"double-backtick standalone Bearer in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: |\n    Use ``Bearer ` CANARY987654 ` ``.\n", "plaintext credential detected"},
+			{"unpaired CJK bracket suffix in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: \"Authorization: Token ${TOKEN}）CANARY987654\"\n", "plaintext credential detected"},
+			{"SQL concat Basic in config", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        expr: \"SELECT 'Authorization: Basic '||'dTpw'\"\n", "credentials are not allowed"},
+			{"formula concat Basic in config", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        expr: '=\"Authorization: Basic \"&\"dTpw\"'\n", "credentials are not allowed"},
 			{"short password=123", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        note: \"password=123\"\n", "credentials are not allowed"},
 			{"secret-bearing dynamic map key", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        \"Bearer CANARY987654\": ok\n", "credentials are not allowed"},
 			{"secret in properties.model", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  model: " + canary + "\n", "plaintext credential detected"},
@@ -1000,10 +1023,7 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 				if !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("%s: expected error containing %q, got %v", tc.name, tc.wantErr, err)
 				}
-				allOut := stdout + "\n" + stderr + "\n" + err.Error()
-				if strings.Contains(allOut, canary) || strings.Contains(allOut, "CANARY987654") || strings.Contains(allOut, "dTpw") || strings.Contains(allOut, "ClIeNt") {
-					t.Fatalf("%s: leaked canary in stdout/stderr/error: stdout=%q stderr=%q err=%v", tc.name, stdout, stderr, err)
-				}
+				assertNoSecretLeak(t, tc.name, stdout, stderr, err)
 			})
 		}
 
@@ -1043,10 +1063,14 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 		}
 		for _, args := range cases {
 			hits := 0
-			_, err := runWave(t, func(w waveRequest) any {
-				hits++
-				return map[string]any{}
-			}, args...)
+			var stdout string
+			var err error
+			stderr := captureStderr(t, func() {
+				stdout, err = runWave(t, func(w waveRequest) any {
+					hits++
+					return map[string]any{}
+				}, args...)
+			})
 			if err == nil {
 				t.Errorf("args %v: expected local precheck rejection before Meta lookup", args)
 				continue
@@ -1054,9 +1078,7 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 			if hits != 0 {
 				t.Errorf("args %v: made %d HTTP requests (Meta GetApp must not run before local precheck)", args, hits)
 			}
-			if strings.Contains(err.Error(), "CANARY987654") {
-				t.Errorf("args %v: leaked canary in error: %v", args, err)
-			}
+			assertNoSecretLeak(t, fmt.Sprintf("default-app args %v", args), stdout, stderr, err)
 		}
 	})
 }
