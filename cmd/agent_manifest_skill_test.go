@@ -1104,6 +1104,46 @@ func TestManifestLockGuardRejectsSymlinkAndHardlinkToDataFile(t *testing.T) {
 		if err != nil || !bytes.Equal(got, orig) {
 			t.Fatalf("original lock altered after rejected tampered temp file: %q %v", got, err)
 		}
+
+		// 4) 提交后回读窗口内正式目标被并发替换：必须触发提交后复核失败，且 remember 不得推进内存 Scopes/baseline。
+		lockPath := filepath.Join(dir, "remember-postcommit.lock.json")
+		initEntry := skillLockEntry{PluginKey: "skill_init", Version: 1, ManifestDigest: strings.Repeat("a", 64)}
+		scope := "dev|https://example.invalid|t1|beta_1"
+		lock, err := loadSkillLock(lockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := lock.remember(scope, "k1", initEntry); err != nil {
+			t.Fatal(err)
+		}
+		prevHook := afterLockCommitRead
+		replaced := false
+		afterLockCommitRead = func() {
+			if replaced {
+				return
+			}
+			replaced = true
+			if rerr := pr.Rename("remember-postcommit.lock.json", "remember-postcommit.lock.json.held"); rerr != nil {
+				t.Fatal(rerr)
+			}
+			writeTestFile(t, lockPath, []byte(`{"version":1,"scopes":{}}`))
+		}
+		t.Cleanup(func() { afterLockCommitRead = prevHook })
+
+		newEntry := skillLockEntry{PluginKey: "skill_new", Version: 2, ManifestDigest: strings.Repeat("b", 64)}
+		err = lock.remember(scope, "k2", newEntry)
+		if err == nil || !strings.Contains(err.Error(), "replaced during post-commit verification") {
+			t.Fatalf("expected post-commit replacement verification failure, got %v", err)
+		}
+		if _, exists := lock.Scopes[scope]["k2"]; exists {
+			t.Fatalf("lock.Scopes advanced for k2 despite post-commit verification failure: %+v", lock.Scopes)
+		}
+		if _, exists := lock.baseline[scope]["k2"]; exists {
+			t.Fatalf("lock.baseline advanced for k2 despite post-commit verification failure: %+v", lock.baseline)
+		}
+		if lock.Scopes[scope]["k1"] != initEntry || lock.baseline[scope]["k1"] != initEntry {
+			t.Fatalf("existing lock state corrupted on post-commit failure: scopes=%+v baseline=%+v", lock.Scopes, lock.baseline)
+		}
 	})
 }
 

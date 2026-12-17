@@ -381,3 +381,56 @@ func TestAgentAppRoleIsolation(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestStrictErrorEnvelopeOptionalFieldsAndLengths(t *testing.T) {
+	t.Run("accepts valid optional fields including integer currentRevision", func(t *testing.T) {
+		raw := []byte(`{"code":404,"msg":"not found","data":{"reason":"not_found","requestId":"req-123","currentRevision":1,"details":{"field":"key"}}}`)
+		err := checkAgentResponse(404, raw, nil)
+		var e *AgentError
+		if !errors.As(err, &e) {
+			t.Fatalf("expected AgentError, got %T", err)
+		}
+		if !e.IsNotFound() || !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected strict not_found, got %+v", e)
+		}
+		if e.Data.RequestID != "req-123" || e.Data.CurrentRevision != "1" {
+			t.Fatalf("expected decoded optional fields, got requestId=%q currentRevision=%q", e.Data.RequestID, e.Data.CurrentRevision)
+		}
+		det, ok := e.Data.Details.(map[string]any)
+		if !ok || det["field"] != "key" {
+			t.Fatalf("expected filtered details map, got %#v", e.Data.Details)
+		}
+	})
+
+	t.Run("rejects malformed optional fields and oversized msg as non-strict", func(t *testing.T) {
+		badCases := []struct {
+			name string
+			raw  string
+		}{
+			{"integer requestId", `{"code":404,"msg":"missing","data":{"reason":"not_found","requestId":42}}`},
+			{"empty requestId", `{"code":404,"msg":"missing","data":{"reason":"not_found","requestId":""}}`},
+			{"overlong requestId", `{"code":404,"msg":"missing","data":{"reason":"not_found","requestId":"` + strings.Repeat("r", 129) + `"}}`},
+			{"negative currentRevision", `{"code":404,"msg":"missing","data":{"reason":"not_found","currentRevision":-1}}`},
+			{"oversized integer currentRevision", `{"code":404,"msg":"missing","data":{"reason":"not_found","currentRevision":9007199254740992}}`},
+			{"object currentRevision", `{"code":404,"msg":"missing","data":{"reason":"not_found","currentRevision":{}}}`},
+			{"whitespace in string currentRevision", `{"code":404,"msg":"missing","data":{"reason":"not_found","currentRevision":"rev 1"}}`},
+			{"empty string currentRevision", `{"code":404,"msg":"missing","data":{"reason":"not_found","currentRevision":""}}`},
+			{"array details", `{"code":404,"msg":"missing","data":{"reason":"not_found","details":[]}}`},
+			{"null details", `{"code":404,"msg":"missing","data":{"reason":"not_found","details":null}}`},
+			{"msg exceeding 4096 chars", `{"code":404,"msg":"` + strings.Repeat("m", 4097) + `","data":{"reason":"not_found"}}`},
+			{"reason exceeding 128 chars", `{"code":404,"msg":"missing","data":{"reason":"` + strings.Repeat("e", 129) + `"}}`},
+		}
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				err := checkAgentResponse(404, []byte(tc.raw), nil)
+				var e *AgentError
+				if !errors.As(err, &e) {
+					t.Fatalf("expected AgentError, got %T", err)
+				}
+				if e.IsNotFound() || errors.Is(err, ErrNotFound) {
+					t.Fatalf("%s: malformed 404 envelope must not satisfy IsNotFound: %+v", tc.name, e)
+				}
+			})
+		}
+	})
+}

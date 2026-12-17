@@ -78,6 +78,9 @@ func bindingCommand(verb string) *cobra.Command {
 		if err := validResourceKey(args[0]); err != nil {
 			return err
 		}
+		if p.PluginKey != "" && !validPluginKey(p.PluginKey) {
+			return fmt.Errorf("invalid --plugin %q", p.PluginKey)
+		}
 		if verb == "list" || read || verb == "remove" {
 			return nil
 		}

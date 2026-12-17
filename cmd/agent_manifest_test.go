@@ -871,6 +871,15 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"header":"Basic dTo="}}]`},
 			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"header":"Basic OmE="}}]`},
 			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"header":"Bearer abcde"}}]`},
+			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Bearer ClIeNt"}}]`},
+			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Bearer SERVER"}}]`},
+			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Bearer ACCESS"}}]`},
+			{"update", "demo", "--app", "shop", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Bearer ClIeNt"}}]`},
+			{"binding", "update", "demo", "--app", "shop", "--binding", "b1", "--config-json", `{"authHeader":"Bearer ClIeNt"}`},
+			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Authorization: Bearer $CANARY987654"},
+			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Authorization: Bearer <CANARY987654"},
+			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Authorization: Bearer {CANARY987654"},
+			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Authorization: Bearer <tok>CANARY987654"},
 			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"note":"password=123"}}]`},
 			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"Bearer ` + canary + `":"ok"}}]`},
 			{"create", "demo", "--app", "shop", "--model", canary},
@@ -894,7 +903,7 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 			if hits != 0 {
 				t.Errorf("args %v: sent %d network requests despite local violation", args, hits)
 			}
-			if strings.Contains(err.Error(), canary) || strings.Contains(err.Error(), "CANARY987654") {
+			if strings.Contains(err.Error(), canary) || strings.Contains(err.Error(), "CANARY987654") || strings.Contains(err.Error(), "ClIeNt") {
 				t.Errorf("args %v: leaked secret canary in error: %v", args, err)
 			}
 		}
@@ -916,6 +925,12 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 			{"short Basic dTo= trailing eq", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: \"Basic dTo=\"\n", "credentials are not allowed"},
 			{"short Basic OmE= leading colon", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: \"Basic OmE=\"\n", "credentials are not allowed"},
 			{"short Bearer abcde", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: \"Bearer abcde\"\n", "credentials are not allowed"},
+			{"structured Bearer ClIeNt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: \"Bearer ClIeNt\"\n", "credentials are not allowed"},
+			{"structured Bearer SERVER", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: \"Bearer SERVER\"\n", "credentials are not allowed"},
+			{"structured Bearer ACCESS", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: \"Bearer ACCESS\"\n", "credentials are not allowed"},
+			{"partial placeholder dollar secret in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: \"Authorization: Bearer $CANARY987654\"\n", "plaintext credential detected"},
+			{"unclosed angle placeholder in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: \"Authorization: Bearer <CANARY987654\"\n", "plaintext credential detected"},
+			{"unclosed brace placeholder in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: \"Authorization: Bearer {CANARY987654\"\n", "plaintext credential detected"},
 			{"short password=123", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        note: \"password=123\"\n", "credentials are not allowed"},
 			{"secret-bearing dynamic map key", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        \"Bearer CANARY987654\": ok\n", "credentials are not allowed"},
 			{"secret in properties.model", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  model: " + canary + "\n", "plaintext credential detected"},
@@ -932,7 +947,7 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 				if !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("%s: expected error containing %q, got %v", tc.name, tc.wantErr, err)
 				}
-				if strings.Contains(err.Error(), canary) || strings.Contains(err.Error(), "CANARY987654") || strings.Contains(err.Error(), "dTpw") {
+				if strings.Contains(err.Error(), canary) || strings.Contains(err.Error(), "CANARY987654") || strings.Contains(err.Error(), "dTpw") || strings.Contains(err.Error(), "ClIeNt") {
 					t.Fatalf("%s: leaked canary in error: %v", tc.name, err)
 				}
 			})
@@ -1063,6 +1078,13 @@ func TestManifestRouting404RequiresListAgentsConfirmation(t *testing.T) {
 			{"missing msg field", `{"code":404,"data":{"reason":"not_found"}}`},
 			{"case-conflicting reason and Reason", `{"code":404,"msg":"route missing","data":{"reason":"route_not_found","Reason":"not_found"}}`},
 			{"extra root field in 404 envelope", `{"code":404,"msg":"missing","data":{"reason":"not_found"},"extra":1}`},
+			{"integer requestId in 404 envelope", `{"code":404,"msg":"missing","data":{"reason":"not_found","requestId":42}}`},
+			{"empty requestId in 404 envelope", `{"code":404,"msg":"missing","data":{"reason":"not_found","requestId":""}}`},
+			{"negative currentRevision in 404 envelope", `{"code":404,"msg":"missing","data":{"reason":"not_found","currentRevision":-1}}`},
+			{"object currentRevision in 404 envelope", `{"code":404,"msg":"missing","data":{"reason":"not_found","currentRevision":{}}}`},
+			{"array details in 404 envelope", `{"code":404,"msg":"missing","data":{"reason":"not_found","details":[]}}`},
+			{"null details in 404 envelope", `{"code":404,"msg":"missing","data":{"reason":"not_found","details":null}}`},
+			{"msg exceeding 4096 chars in 404 envelope", `{"code":404,"msg":"` + strings.Repeat("m", 4097) + `","data":{"reason":"not_found"}}`},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				h := newManifestHarness(t)
@@ -1109,6 +1131,7 @@ func TestManifestRouting404RequiresListAgentsConfirmation(t *testing.T) {
 			{"exact filter returned another agent", http.StatusOK, `{"code":200,"msg":"ok","data":[{"key":"other_agent","appKey":"shop_beta","name":"Other","status":"enabled"}],"pagination":{"page":1,"size":20,"total":1}}`},
 			{"missing pagination", http.StatusOK, `{"code":200,"msg":"ok","data":[]}`},
 			{"pagination size exceeds OpenAPI max 9007199254740991", http.StatusOK, `{"code":200,"msg":"ok","data":[],"pagination":{"page":1,"size":9007199254740992,"total":0}}`},
+			{"list msg exceeds 4096 chars", http.StatusOK, `{"code":200,"msg":"` + strings.Repeat("m", 4097) + `","data":[],"pagination":{"page":1,"size":20,"total":0}}`},
 			{"HTTP 202 Accepted with code 200", http.StatusAccepted, `{"code":200,"msg":"ok","data":[],"pagination":{"page":1,"size":20,"total":0}}`},
 			{"HTTP 206 Partial Content with code 200", http.StatusPartialContent, `{"code":200,"msg":"ok","data":[],"pagination":{"page":1,"size":20,"total":0}}`},
 			{"case-conflicting duplicate data/Data and total/Total fields", http.StatusOK, `{"code":200,"msg":"ok","data":[{"key":"assistant","appKey":"shop_beta"}],"Data":[],"pagination":{"page":1,"size":20,"total":1,"Total":0}}`},
@@ -1157,6 +1180,42 @@ func TestManifestRouting404RequiresListAgentsConfirmation(t *testing.T) {
 					t.Fatalf("%s: CreateAgent called %d times on incomplete/contradictory list response", tc.name, created)
 				}
 			})
+		}
+	})
+
+	t.Run("valid 404 with integer currentRevision and valid empty list at max safe size enters CreateAgent", func(t *testing.T) {
+		h := newManifestHarness(t)
+		path := filepath.Join(t.TempDir(), "agent.yaml")
+		writeTestFile(t, path, []byte("type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  model: small\n"))
+		listed, created := 0, 0
+		h.reply = func(w waveRequest) any {
+			switch w.action {
+			case "GetResource":
+				return &http.Response{
+					StatusCode: http.StatusNotFound,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"code":404,"msg":"missing","data":{"reason":"not_found","requestId":"req-ok","currentRevision":1,"details":{"field":"key"}}}`)),
+				}
+			case "ListResources":
+				listed++
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"code":200,"msg":"ok","data":[],"pagination":{"page":1,"size":9007199254740991,"total":0}}`)),
+				}
+			case "CreateResource":
+				created++
+				return map[string]any{"key": "assistant", "appKey": "shop_beta", "status": "disabled", "configVersion": map[string]any{"id": "v1"}}
+			default:
+				t.Fatalf("unexpected request: %+v", w)
+				return nil
+			}
+		}
+		if _, err := h.run("apply", path); err != nil {
+			t.Fatalf("expected valid 404 + empty list at max safe size to create agent, got %v", err)
+		}
+		if listed != 1 || created != 1 {
+			t.Fatalf("expected listed=1 created=1, got listed=%d created=%d", listed, created)
 		}
 	})
 }

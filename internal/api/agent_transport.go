@@ -2,11 +2,14 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"regexp"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -142,13 +145,22 @@ func checkAgentResponse(status int, raw []byte, headers [][2]string) error {
 		}
 		return value
 	}
+	if parsed, ok := parseStrictErrorEnvelope(raw); ok {
+		parsed.HTTPStatus = status
+		parsed.Message = clean(parsed.Message)
+		parsed.Data.Reason = clean(parsed.Data.Reason)
+		parsed.Data.RequestID = clean(parsed.Data.RequestID)
+		parsed.Data.CurrentRevision = clean(parsed.Data.CurrentRevision)
+		parsed.Data.Details = safeDetail(parsed.Data.Details, clean)
+		return &parsed
+	}
 	var e AgentError
 	_ = json.Unmarshal(raw, &e)
 	if head.Code != nil {
 		e.Code = *head.Code
 	}
 	e.HTTPStatus = status
-	e.parsedEnvelope = isStrictErrorEnvelope(raw)
+	e.parsedEnvelope = false
 	e.Message = clean(e.Message)
 	e.Data.Reason = clean(e.Data.Reason)
 	e.Data.RequestID = clean(e.Data.RequestID)
@@ -157,26 +169,108 @@ func checkAgentResponse(status int, raw []byte, headers [][2]string) error {
 	return &e
 }
 
-// isStrictErrorEnvelope 对齐公开 OpenAPI Error Schema（root: code[400..599]/msg/data；data: reason + 可选 requestId/currentRevision/details），
-// 拒绝重复键、大小写冲突键（如 reason 与 Reason 并存）和未知字段，避免异常 404 信封被误判为可进入创建的业务 not_found。
-func isStrictErrorEnvelope(raw []byte) bool {
+const (
+	maxErrorReasonChars       = 128
+	maxErrorRequestIDChars    = 128
+	maxErrorRevisionChars     = 256
+	maxErrorDetailsBytes      = 65536
+	maxErrorDetailsProperties = 128
+	maxErrorDetailsKeyChars   = 128
+)
+
+// parseStrictErrorEnvelope 严格对齐公开 OpenAPI Error Schema（root: code[400..599]/msg[0..4096]/data；
+// data: reason[1..128] + 可选 requestId[1..128]、currentRevision(不透明 ASCII 令牌或 0..9007199254740991 整数)、
+// 非 null 对象 details），拒绝重复键、大小写冲突键、未知字段与错误类型的可选字段，
+// 避免异常 404 信封被误判为可进入创建的业务 not_found。
+func parseStrictErrorEnvelope(raw []byte) (AgentError, bool) {
+	var e AgentError
 	rootFields, err := decodeStrictJSONObject(raw, []string{"code", "msg", "data"}, nil)
 	if err != nil {
-		return false
+		return e, false
 	}
 	code, err := decodeExactInt64(rootFields["code"])
 	if err != nil || code < 400 || code > 599 {
-		return false
+		return e, false
 	}
-	if _, err := decodeExactString(rootFields["msg"]); err != nil {
-		return false
+	msg, err := decodeExactString(rootFields["msg"])
+	if err != nil || utf8.RuneCountInString(msg) > maxEnvelopeMsgChars {
+		return e, false
 	}
 	dataFields, err := decodeStrictJSONObject(rootFields["data"], []string{"reason"}, []string{"requestId", "currentRevision", "details"})
 	if err != nil {
-		return false
+		return e, false
 	}
 	reason, err := decodeExactString(dataFields["reason"])
-	return err == nil && strings.TrimSpace(reason) != ""
+	if err != nil || strings.TrimSpace(reason) == "" || utf8.RuneCountInString(reason) > maxErrorReasonChars {
+		return e, false
+	}
+	e.Code = int(code)
+	e.Message = msg
+	e.Data.Reason = reason
+	if reqRaw, present := dataFields["requestId"]; present {
+		reqID, err := decodeExactString(reqRaw)
+		if err != nil {
+			return AgentError{}, false
+		}
+		if n := utf8.RuneCountInString(reqID); n < 1 || n > maxErrorRequestIDChars {
+			return AgentError{}, false
+		}
+		e.Data.RequestID = reqID
+	}
+	if revRaw, present := dataFields["currentRevision"]; present {
+		rev, ok := decodeStrictCurrentRevision(revRaw)
+		if !ok {
+			return AgentError{}, false
+		}
+		e.Data.CurrentRevision = rev
+	}
+	if detRaw, present := dataFields["details"]; present {
+		details, ok := decodeStrictErrorDetails(detRaw)
+		if !ok {
+			return AgentError{}, false
+		}
+		e.Data.Details = details
+	}
+	e.parsedEnvelope = true
+	return e, true
+}
+
+func decodeStrictCurrentRevision(raw json.RawMessage) (string, bool) {
+	if s, err := decodeExactString(raw); err == nil {
+		if len(s) < 1 || len(s) > maxErrorRevisionChars {
+			return "", false
+		}
+		for i := 0; i < len(s); i++ {
+			if s[i] < '!' || s[i] > '~' {
+				return "", false
+			}
+		}
+		return s, true
+	}
+	if n, err := decodeExactInt64(raw); err == nil {
+		if n < 0 || n > maxSafeJSONInt {
+			return "", false
+		}
+		return strconv.FormatInt(n, 10), true
+	}
+	return "", false
+}
+
+func decodeStrictErrorDetails(raw json.RawMessage) (map[string]any, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || len(trimmed) > maxErrorDetailsBytes || trimmed[0] != '{' {
+		return nil, false
+	}
+	var m map[string]any
+	if err := json.Unmarshal(trimmed, &m); err != nil || m == nil || len(m) > maxErrorDetailsProperties {
+		return nil, false
+	}
+	for k := range m {
+		if utf8.RuneCountInString(k) > maxErrorDetailsKeyChars {
+			return nil, false
+		}
+	}
+	return m, true
 }
 
 // Capabilities is tied to a single response, never a client's previous request.

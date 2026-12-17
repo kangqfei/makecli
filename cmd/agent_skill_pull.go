@@ -50,15 +50,38 @@ func skillPullCommand() *cobra.Command {
 	return cmd
 }
 
-// validatePullOutputPrecheck 在发起 Meta/GetPlugin 网络请求前做无副作用的本地输出目录校验（不创建任何目录），
-// 提前拦截根目录、.git、工作目录及其祖先、已存在父路径符号链接以及非空目录缺 --force。
-func validatePullOutputPrecheck(out string, force bool) error {
+// validatePullOutputPath 标准化输出目录路径并逐级拒绝卷根及任意名为 .git（大小写不敏感）的路径分量，
+// 同时保护 .git 自身及其内部子目录（如 .git/objects、.git/refs、.GIT/hooks）。
+func validatePullOutputPath(out string) (string, error) {
+	if strings.TrimSpace(out) == "" {
+		return "", fmt.Errorf("unsafe output directory")
+	}
 	rawDest, err := filepath.Abs(out)
 	if err != nil {
-		return err
+		return "", err
 	}
-	if rawDest == filepath.Dir(rawDest) || strings.EqualFold(filepath.Base(rawDest), ".git") {
-		return fmt.Errorf("unsafe output directory")
+	clean := filepath.Clean(rawDest)
+	if clean == filepath.Dir(clean) {
+		return "", fmt.Errorf("unsafe output directory")
+	}
+	vol := filepath.VolumeName(clean)
+	rest := strings.TrimPrefix(clean, vol)
+	for _, part := range strings.FieldsFunc(rest, func(r rune) bool {
+		return r == os.PathSeparator || r == '/'
+	}) {
+		if strings.EqualFold(strings.TrimRight(part, ". "), ".git") {
+			return "", fmt.Errorf("unsafe output directory")
+		}
+	}
+	return clean, nil
+}
+
+// validatePullOutputPrecheck 在发起 Meta/GetPlugin 网络请求前做无副作用的本地输出目录校验（不创建任何目录），
+// 提前拦截根目录、.git 及任意 .git 子目录、工作目录及其祖先、已存在父路径符号链接以及非空目录缺 --force。
+func validatePullOutputPrecheck(out string, force bool) error {
+	rawDest, err := validatePullOutputPath(out)
+	if err != nil {
+		return err
 	}
 	if blocked, err := isCWDOrAncestor(rawDest); err != nil {
 		return err
@@ -124,12 +147,9 @@ func installSkill(out string, force bool, pkg *api.PluginPackage, fetch func(str
 		return fmt.Errorf("skill manifest digest mismatch (expected %s, computed %s)", pkg.ManifestDigest, got)
 	}
 
-	rawDest, err := filepath.Abs(out)
+	rawDest, err := validatePullOutputPath(out)
 	if err != nil {
 		return err
-	}
-	if rawDest == filepath.Dir(rawDest) || strings.EqualFold(filepath.Base(rawDest), ".git") {
-		return fmt.Errorf("unsafe output directory")
 	}
 	// 逐级检查父路径拒绝符号链接，并在固定父目录句柄上创建缺失的中间目录。
 	parentRoot, baseName, resolvedParent, err := openNoSymlinkParent(rawDest, true)
@@ -186,38 +206,7 @@ func installSkill(out string, force bool, pkg *api.PluginPackage, fetch func(str
 		if !cleanupStage {
 			return
 		}
-		cur, statErr := parentRoot.Lstat(stageName)
-		if errors.Is(statErr, os.ErrNotExist) {
-			return
-		}
-		if statErr != nil {
-			if retErr == nil {
-				retErr = fmt.Errorf("failed to inspect staging directory %s for cleanup: %w", filepath.Join(resolvedParent, stageName), statErr)
-			} else {
-				retErr = fmt.Errorf("%w (failed to inspect staging directory %s for cleanup: %v)", retErr, filepath.Join(resolvedParent, stageName), statErr)
-			}
-			return
-		}
-		if !os.SameFile(stageInfo, cur) {
-			return
-		}
-		// 任何递归清理前均必须复核 CWD/祖先关系，并传播清理异常而不吞掉错误。
-		if blocked, ancErr := isCWDOrAncestorInfo(cur); ancErr != nil || blocked {
-			msg := fmt.Sprintf("staging directory retained at %s because it became working directory or ancestor", filepath.Join(resolvedParent, stageName))
-			if retErr == nil {
-				retErr = errors.New(msg)
-			} else {
-				retErr = fmt.Errorf("%w (%s)", retErr, msg)
-			}
-			return
-		}
-		if rmErr := parentRoot.RemoveAll(stageName); rmErr != nil {
-			if retErr == nil {
-				retErr = fmt.Errorf("failed to clean staging directory %s: %w", filepath.Join(resolvedParent, stageName), rmErr)
-			} else {
-				retErr = fmt.Errorf("%w (failed to clean staging directory %s: %v)", retErr, filepath.Join(resolvedParent, stageName), rmErr)
-			}
-		}
+		cleanupStagingDir(parentRoot, resolvedParent, stageName, stageInfo, &retErr)
 	}()
 
 	if err := stageSkillFiles(parentRoot, stageName, stageInfo, pkg, fetch); err != nil {
@@ -284,7 +273,7 @@ func finalizeExchangedSkillDir(parentRoot *os.Root, resolvedParent, stageName, b
 		// 若原目录在交换窗口内变为当前工作目录或其祖先，仅尝试无破坏性的原子交换恢复（禁止进入带 RemoveAll 的降级路径），
 		// 恢复成功或失败均不删除任何已对用户可见的目录，明确报告实际保留路径。
 		if restoreErr := restoreSkillExchangeFn(parentRoot, stageName, baseName); restoreErr != nil {
-			return fmt.Errorf("previous directory became working directory or ancestor; original retained at %s and installed directory retained at %s (restore failed: %v)",
+			return fmt.Errorf("previous directory became working directory or ancestor; original retained at %s and installed directory retained at %s (restore failed: %w)",
 				filepath.Join(resolvedParent, stageName), filepath.Join(resolvedParent, baseName), restoreErr)
 		}
 		if ancErr != nil {
@@ -296,6 +285,41 @@ func finalizeExchangedSkillDir(parentRoot *os.Root, resolvedParent, stageName, b
 		return fmt.Errorf("installed skill, but failed to clean previous directory at %s: %w", filepath.Join(resolvedParent, stageName), rmErr)
 	}
 	return nil
+}
+
+func cleanupStagingDir(parentRoot *os.Root, resolvedParent, stageName string, stageInfo os.FileInfo, retErr *error) {
+	cur, statErr := parentRoot.Lstat(stageName)
+	if errors.Is(statErr, os.ErrNotExist) {
+		return
+	}
+	if statErr != nil {
+		if *retErr == nil {
+			*retErr = fmt.Errorf("failed to inspect staging directory %s for cleanup: %w", filepath.Join(resolvedParent, stageName), statErr)
+		} else {
+			*retErr = fmt.Errorf("%w (failed to inspect staging directory %s for cleanup: %v)", *retErr, filepath.Join(resolvedParent, stageName), statErr)
+		}
+		return
+	}
+	if !os.SameFile(stageInfo, cur) {
+		return
+	}
+	// 任何递归清理前均必须复核 CWD/祖先关系，并传播清理异常而不吞掉错误。
+	if blocked, ancErr := isCWDOrAncestorInfo(cur); ancErr != nil || blocked {
+		msg := fmt.Sprintf("staging directory retained at %s because it became working directory or ancestor", filepath.Join(resolvedParent, stageName))
+		if *retErr == nil {
+			*retErr = errors.New(msg)
+		} else {
+			*retErr = fmt.Errorf("%w (%s)", *retErr, msg)
+		}
+		return
+	}
+	if rmErr := parentRoot.RemoveAll(stageName); rmErr != nil {
+		if *retErr == nil {
+			*retErr = fmt.Errorf("failed to clean staging directory %s: %w", filepath.Join(resolvedParent, stageName), rmErr)
+		} else {
+			*retErr = fmt.Errorf("%w (failed to clean staging directory %s: %v)", *retErr, filepath.Join(resolvedParent, stageName), rmErr)
+		}
+	}
 }
 
 // stageSkillFiles 在独立作用域打开并显式关闭 stageRoot，确保 Windows 上重命名/交换暂存目录时无未释放句柄冲突；

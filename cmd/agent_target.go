@@ -11,6 +11,11 @@ import (
 	"github.com/spf13/cobra"
 )
 
+const (
+	maxAgentPluginBindings = 32
+	maxPluginVersionNumber = 9007199254740991
+)
+
 // agentAfterValidation 由 Execute 注入，在本地预检通过后才启动版本更新检查，
 // 避免本地非法参数或含明文凭据的命令提前触发任何网络请求。
 var agentAfterValidation func(string)
@@ -46,7 +51,7 @@ func addAgentTargetPrecheck(cmd *cobra.Command, app *string, precheck func(*cobr
 		for _, name := range []string{"version", "expected-version"} {
 			if f.Changed(name) {
 				v, _ := f.GetInt(name)
-				if v < 1 || v > 9007199254740991 {
+				if v < 1 || v > maxPluginVersionNumber {
 					return fmt.Errorf("invalid --%s", name)
 				}
 			}
@@ -165,8 +170,8 @@ func (s *agentScope) show(a *api.Agent, err error) error {
 }
 
 func validatePluginInput(p api.CreateAgentPlugin) error {
-	if strings.TrimSpace(p.PluginKey) == "" || p.Config == nil {
-		return fmt.Errorf("each plugin requires pluginKey and config object")
+	if !validPluginKey(p.PluginKey) || p.Config == nil {
+		return fmt.Errorf("each plugin requires a valid pluginKey (1-128 chars) and config object")
 	}
 	if p.VersionPolicy != "" && p.VersionPolicy != "latest" && p.VersionPolicy != "pinned" {
 		return fmt.Errorf("invalid versionPolicy")
@@ -174,7 +179,7 @@ func validatePluginInput(p api.CreateAgentPlugin) error {
 	if p.VersionPolicy == "pinned" && p.PluginVersion == nil {
 		return fmt.Errorf("pinned versionPolicy requires pluginVersion")
 	}
-	if p.PluginVersion != nil && (*p.PluginVersion < 1 || p.VersionPolicy == "latest") {
+	if p.PluginVersion != nil && (*p.PluginVersion < 1 || *p.PluginVersion > maxPluginVersionNumber || p.VersionPolicy == "latest") {
 		return fmt.Errorf("invalid pluginVersion")
 	}
 	return checkConfig(p.Config)
@@ -187,7 +192,7 @@ func checkConfig(v any) error {
 	case map[string]any:
 		for k, item := range obj {
 			trimmed := strings.TrimSpace(k)
-			if containsSecretText(trimmed) || secretName.MatchString(trimmed) || credentialKey.MatchString(trimmed) {
+			if containsSecretConfigValue(trimmed) || secretName.MatchString(trimmed) || credentialKey.MatchString(trimmed) {
 				return fmt.Errorf("credentials are not allowed in CLI configuration")
 			}
 			if err := checkConfig(item); err != nil {
@@ -201,7 +206,7 @@ func checkConfig(v any) error {
 			}
 		}
 	case string:
-		if containsSecretText(obj) {
+		if containsSecretConfigValue(obj) {
 			return fmt.Errorf("credentials are not allowed in CLI configuration")
 		}
 	}

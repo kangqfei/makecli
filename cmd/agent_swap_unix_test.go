@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -53,6 +54,65 @@ func TestSwapSkillDirExchangeErrors(t *testing.T) {
 			}
 			if leftovers, err := filepath.Glob(filepath.Join(parent, ".skill-old-*")); err != nil || len(leftovers) != 0 {
 				t.Fatalf("backup not cleaned: %v %v", leftovers, err)
+			}
+		})
+	}
+}
+
+func TestFinalizeExchangedSkillDirRestorePrimitiveErrorNeverFallsBackToRemoveAll(t *testing.T) {
+	for _, errno := range []unix.Errno{unix.EOPNOTSUPP, unix.ENOSYS, unix.EINVAL, unix.ENOTSUP} {
+		t.Run(errno.Error(), func(t *testing.T) {
+			parent := t.TempDir()
+			stageName, destName := ".skill-stage-old", "dest-live"
+			stage := filepath.Join(parent, stageName)
+			work := filepath.Join(stage, "work")
+			dest := filepath.Join(parent, destName)
+			if err := os.MkdirAll(work, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(dest, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(work, "old.txt"), []byte("keep-old"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dest, "keep-new.txt"), []byte("keep-new"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Chdir(work)
+
+			pr, err := os.OpenRoot(parent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = pr.Close() }()
+			oldInfo, err := pr.Lstat(stageName)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// 仅向底层交换原语注入真实 Unix 错误码，调用真实的 restoreExchangedSkillDirAt 验证绝不退回破坏性 fallback。
+			prev := exchangeSkillDirFn
+			exchangeSkillDirFn = func(_ *os.Root, from, to string) error {
+				return &os.LinkError{Op: "exchange", Old: from, New: to, Err: errno}
+			}
+			t.Cleanup(func() { exchangeSkillDirFn = prev })
+
+			err = finalizeExchangedSkillDir(pr, parent, stageName, destName, oldInfo)
+			if err == nil {
+				t.Fatal("expected restore failure error")
+			}
+			if !errors.Is(err, errno) {
+				t.Fatalf("expected wrapped errno %v, got %v", errno, err)
+			}
+			if !strings.Contains(err.Error(), stage) || !strings.Contains(err.Error(), dest) {
+				t.Fatalf("error must report both retained directories (%s and %s), got: %v", stage, dest, err)
+			}
+			if got, rerr := os.ReadFile(filepath.Join(dest, "keep-new.txt")); rerr != nil || string(got) != "keep-new" {
+				t.Fatalf("installed directory file lost on restore failure: %q %v", got, rerr)
+			}
+			if got, rerr := os.ReadFile(filepath.Join(work, "old.txt")); rerr != nil || string(got) != "keep-old" {
+				t.Fatalf("original CWD directory file lost on restore failure: %q %v", got, rerr)
 			}
 		})
 	}

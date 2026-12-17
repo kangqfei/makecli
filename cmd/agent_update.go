@@ -70,6 +70,9 @@ func newAgentUpdateCmd() *cobra.Command {
 			if list == nil {
 				return fmt.Errorf("--plugins-json must be an array")
 			}
+			if len(list) > maxAgentPluginBindings {
+				return fmt.Errorf("--plugins-json supports at most %d bindings", maxAgentPluginBindings)
+			}
 			for i := range list {
 				if err := validatePluginInput(list[i].CreateAgentPlugin); err != nil {
 					return err
@@ -79,7 +82,7 @@ func newAgentUpdateCmd() *cobra.Command {
 		}
 		fields := req.Name != nil || req.Description != nil || req.Prompt != nil || req.RuntimeKey != nil || req.Status != nil || req.Plugins != nil
 		if changed("model") {
-			if err := rejectSecretText("--model", *model); err != nil {
+			if err := rejectSecretConfigValue("--model", *model); err != nil {
 				return err
 			}
 			if fields {

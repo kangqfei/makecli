@@ -252,13 +252,20 @@ func (l *skillLock) remember(scope, key string, entry skillLockEntry) error {
 	return nil
 }
 
+// afterLockCommitRead 仅用于包内测试在提交后正式目标回读完成后、目录项复核前注入并发替换。
+var afterLockCommitRead func()
+
 // replaceLockFileInRoot 锚定在 parentRoot 上，在每次原子替换尝试前后均校验对象身份与落盘内容一致性，
 // 防止同目录并发写入方在回读前后替换文件或原地篡改内容；Windows 上若短暂命中共享冲突做有界重试。
 func replaceLockFileInRoot(parentRoot *os.Root, tmpName, targetName string, expectedTmpInfo os.FileInfo, expectedContent []byte) error {
-	return replaceLockFileInRootWithHook(parentRoot, tmpName, targetName, expectedTmpInfo, expectedContent, nil)
+	return replaceLockFileInRootWithHooks(parentRoot, tmpName, targetName, expectedTmpInfo, expectedContent, nil, afterLockCommitRead)
 }
 
 func replaceLockFileInRootWithHook(parentRoot *os.Root, tmpName, targetName string, expectedTmpInfo os.FileInfo, expectedContent []byte, afterRead func()) error {
+	return replaceLockFileInRootWithHooks(parentRoot, tmpName, targetName, expectedTmpInfo, expectedContent, afterRead, nil)
+}
+
+func replaceLockFileInRootWithHooks(parentRoot *os.Root, tmpName, targetName string, expectedTmpInfo os.FileInfo, expectedContent []byte, afterRead, afterCommitRead func()) error {
 	attempts := 1
 	if runtime.GOOS == "windows" {
 		attempts = 10
@@ -270,7 +277,7 @@ func replaceLockFileInRootWithHook(parentRoot *os.Root, tmpName, targetName stri
 		}
 		err = commitLockTempFileAttempt(parentRoot, tmpName, targetName, expectedTmpInfo, expectedContent, afterRead)
 		if err == nil {
-			return verifyCommittedLockFile(parentRoot, targetName, expectedTmpInfo, expectedContent)
+			return verifyCommittedLockFileWithHook(parentRoot, targetName, expectedTmpInfo, expectedContent, afterCommitRead)
 		}
 		if errors.Is(err, errLockTempTampered) {
 			return err
@@ -327,7 +334,7 @@ func commitLockTempFileAttempt(parentRoot *os.Root, tmpName, targetName string, 
 	return parentRoot.Rename(tmpName, targetName)
 }
 
-func verifyCommittedLockFile(parentRoot *os.Root, targetName string, expectedTmpInfo os.FileInfo, expectedContent []byte) error {
+func verifyCommittedLockFileWithHook(parentRoot *os.Root, targetName string, expectedTmpInfo os.FileInfo, expectedContent []byte, afterCommitRead func()) error {
 	st, err := parentRoot.Lstat(targetName)
 	if err != nil || !st.Mode().IsRegular() || !os.SameFile(expectedTmpInfo, st) {
 		return fmt.Errorf("skill lock %q identity verification failed after commit", targetName)
@@ -336,16 +343,41 @@ func verifyCommittedLockFile(parentRoot *os.Root, targetName string, expectedTmp
 	if err != nil {
 		return err
 	}
+	fdInfo, sErr := f.Stat()
+	if sErr != nil || !fdInfo.Mode().IsRegular() || !os.SameFile(expectedTmpInfo, fdInfo) {
+		_ = f.Close()
+		return fmt.Errorf("skill lock %q opened handle identity verification failed after commit", targetName)
+	}
 	actual, rErr := io.ReadAll(io.LimitReader(f, maxSkillLockBytes+1))
-	cErr := f.Close()
 	if rErr != nil {
+		_ = f.Close()
 		return rErr
+	}
+	if !bytes.Equal(actual, expectedContent) {
+		_ = f.Close()
+		return fmt.Errorf("skill lock %q content verification failed after commit", targetName)
+	}
+	if afterCommitRead != nil {
+		afterCommitRead()
+	}
+	if runtime.GOOS == "windows" {
+		if cErr := f.Close(); cErr != nil {
+			return cErr
+		}
+		postSt, pErr := parentRoot.Lstat(targetName)
+		if pErr != nil || !postSt.Mode().IsRegular() || !os.SameFile(expectedTmpInfo, postSt) {
+			return fmt.Errorf("skill lock %q directory entry replaced during post-commit verification", targetName)
+		}
+		return nil
+	}
+	// Unix 上保留已验证句柄直至复核完目标目录项身份，防止回读窗口内目录项被替换为不同对象。
+	postSt, pErr := parentRoot.Lstat(targetName)
+	cErr := f.Close()
+	if pErr != nil || !postSt.Mode().IsRegular() || !os.SameFile(expectedTmpInfo, postSt) {
+		return fmt.Errorf("skill lock %q directory entry replaced during post-commit verification", targetName)
 	}
 	if cErr != nil {
 		return cErr
-	}
-	if !bytes.Equal(actual, expectedContent) {
-		return fmt.Errorf("skill lock %q content verification failed after commit", targetName)
 	}
 	return nil
 }

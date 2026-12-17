@@ -29,10 +29,13 @@ func swapSkillDirAt(parentRoot *os.Root, stageName, destName string, force bool,
 	return swapSkillDirAtWithExchange(parentRoot, stageName, destName, force, expectedDestInfo, exchangeSkillDirAt)
 }
 
+// exchangeSkillDirFn 默认为底层原子目录交换原语，保留包内变量便于 Unix 测试直接向真实恢复逻辑注入底层错误（如 unix.EOPNOTSUPP）。
+var exchangeSkillDirFn = exchangeSkillDirAt
+
 // restoreExchangedSkillDirAt 专用于原子交换后的换回恢复：只调用无破坏性的原子目录交换原语，
 // 绝不降级到带有 RemoveAll 的 swapSkillDirFallbackAt，防止删除已对用户可见的目录。
 func restoreExchangedSkillDirAt(parentRoot *os.Root, stageName, destName string) error {
-	return exchangeSkillDirAt(parentRoot, stageName, destName)
+	return exchangeSkillDirFn(parentRoot, stageName, destName)
 }
 
 func swapSkillDirAtWithExchange(parentRoot *os.Root, stageName, destName string, force bool, expectedDestInfo os.FileInfo, exchange func(*os.Root, string, string) error) (bool, error) {

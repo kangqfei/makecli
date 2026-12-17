@@ -28,8 +28,12 @@ const (
 )
 
 var (
-	secretBearerTokenRe    = regexp.MustCompile(`(?i)\bbearer\s+([A-Za-z0-9._~+/=-]{4,})`)
-	secretAuthHdrPattern   = regexp.MustCompile(`(?i)\bauthorization\s*[:=]\s*["']?(?:bearer|basic|token)\s+[^\s"',;<${]+`)
+	secretBearerPrefixRe   = regexp.MustCompile(`(?i)\bbearer[ \t]+`)
+	secretAuthHdrLineRe    = regexp.MustCompile(`(?i)\bauthorization\s*[:=]\s*(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\r\n,;\x60]+))`)
+	secretAuthSchemeRe     = regexp.MustCompile(`(?i)^\s*(?:bearer|basic|token)[ \t]+(.+?)\s*$`)
+	placeholderEnvRe       = regexp.MustCompile(`^\$\{[A-Za-z_][A-Za-z0-9_.-]*\}$`)
+	placeholderMustacheRe  = regexp.MustCompile(`^\{\{[ \t]*[A-Za-z_][A-Za-z0-9_.-]*[ \t]*\}\}$`)
+	placeholderAngleRe     = regexp.MustCompile(`^<[A-Za-z][A-Za-z0-9_.-]{0,63}(?: [A-Za-z0-9_.-]{1,63}){0,3}>$`)
 	secretBasicTokenRe     = regexp.MustCompile(`(?i)\bbasic\s+([A-Za-z0-9+/=_-]{4,})`)
 	secretCookieHdrPattern = regexp.MustCompile(`(?i)\bcookie\s*:\s*[^;\r\n=]+=[^;\r\n]+`)
 	secretJWTPattern       = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b`)
@@ -39,21 +43,45 @@ var (
 	secretAssignPattern    = regexp.MustCompile(`(?i)(?:^|[\s{,"'?&])(?:password|passwd|token|access[_-]?token|refresh[_-]?token|auth[_-]?token|api[_-]?token|api[_-]?key|api[_-]?secret|secret|secret[_-]?key|client[_-]?secret|app[_-]?secret|private[_-]?key|signing[_-]?secret|verification[_-]?token|encrypt[_-]?key|webhook[_-]?secret|session[_-]?token|passphrase)["']?\s*[:=]\s*["']?[A-Za-z0-9._~+/=!@#$%^&*-]{3,}["']?`)
 )
 
-// bearerProseTerms 排除自然语言认证说明中紧跟在 "bearer" 后的常规英文名词（如 "bearer token"、"bearer auth"），
-// 避免误伤合法文档与仓库内置 Skill，同时保留对真实短令牌（如 "Bearer abcde"）的拦截。
-var bearerProseTerms = map[string]bool{
-	"token": true, "tokens": true, "auth": true, "authentication": true, "authorization": true,
-	"header": true, "headers": true, "scheme": true, "credential": true, "credentials": true,
-	"format": true, "prefix": true, "string": true, "value": true, "mode": true, "flow": true,
-	"type": true, "access": true, "only": true, "based": true, "request": true, "requests": true,
-	"client": true, "server": true,
+// bearerProseStopwords 仅用于放行自然语言句子中紧跟在 "bearer" 后的极短英文功能词（如 "bearer or cookie"、"bearer is"），
+// 避免误伤文档同时防止任意 3 字母短凭据（如 "Bearer xyz"）绕过检测。
+var bearerProseStopwords = map[string]bool{
+	"a": true, "an": true, "and": true, "as": true, "at": true, "by": true,
+	"for": true, "in": true, "is": true, "of": true, "on": true, "or": true,
+	"the": true, "to": true,
 }
 
-// containsSecretText 检测文本（配置键/值、Markdown 正文、普通文本附件、提示词、各协议 URL userinfo/查询参数）中是否包含常见明文凭据。
+// bearerProseNouns 仅包含说明性文档上下文中紧跟在 "bearer" 后的严格小写认证术语名词，
+// 不包含 client/server/access/value 等普通词，且只允许在自然语言上下文中生效。
+var bearerProseNouns = map[string]bool{
+	"token":          true,
+	"tokens":         true,
+	"auth":           true,
+	"authentication": true,
+	"authorization":  true,
+	"header":         true,
+	"headers":        true,
+	"scheme":         true,
+	"credential":     true,
+	"credentials":    true,
+}
+
+// containsSecretText 检测说明性文本（Markdown 正文、普通文本附件、提示词）中是否包含明文凭据；
+// 允许明确的说明性上下文中的严格小写 "bearer token/auth" 短语与完整结构化占位符（<...>、${...}、{{...}}）。
 func containsSecretText(text string) bool {
+	return containsSecretWithMode(text, false)
+}
+
+// containsSecretConfigValue 检测结构化配置键值（插件 config、--model、声明式配置字段）中的明文凭据；
+// 结构化配置不适用自然语言 Bearer 豁免，也不放行任何独立 Bearer 认证值。
+func containsSecretConfigValue(text string) bool {
+	return containsSecretWithMode(text, true)
+}
+
+func containsSecretWithMode(text string, strictStructured bool) bool {
 	return privateKeyPattern.MatchString(text) ||
-		containsBearerCredential(text) ||
-		secretAuthHdrPattern.MatchString(text) ||
+		containsBearerCredential(text, strictStructured) ||
+		containsAuthHeaderCredential(text, strictStructured) ||
 		containsBasicCredential(text) ||
 		secretCookieHdrPattern.MatchString(text) ||
 		secretJWTPattern.MatchString(text) ||
@@ -63,17 +91,150 @@ func containsSecretText(text string) bool {
 		containsSensitiveURLQuery(text)
 }
 
-func containsBearerCredential(text string) bool {
-	for _, m := range secretBearerTokenRe.FindAllStringSubmatch(text, -1) {
-		if len(m) < 2 {
+func containsAuthHeaderCredential(text string, strictStructured bool) bool {
+	for _, m := range secretAuthHdrLineRe.FindAllStringSubmatch(text, -1) {
+		rawVal := firstNonEmpty(m[1], m[2], m[3])
+		sm := secretAuthSchemeRe.FindStringSubmatch(rawVal)
+		if len(sm) < 2 {
 			continue
 		}
-		word := strings.TrimRight(strings.ToLower(m[1]), ".,;:)")
-		if !bearerProseTerms[word] {
-			return true
+		candidate := strings.TrimSpace(sm[1])
+		if candidate == "" {
+			continue
 		}
+		if !strictStructured && isCompletePlaceholder(candidate) {
+			continue
+		}
+		return true
 	}
 	return false
+}
+
+func containsBearerCredential(text string, strictStructured bool) bool {
+	for _, loc := range secretBearerPrefixRe.FindAllStringIndex(text, -1) {
+		start, end := loc[0], loc[1]
+		rest := text[end:]
+		if nl := strings.IndexAny(rest, "\r\n"); nl >= 0 {
+			rest = rest[:nl]
+		}
+		if !strictStructured && startsWithCompletePlaceholder(rest) {
+			continue
+		}
+		tok := leadingBearerToken(text[:start], rest)
+		if tok == "" {
+			continue
+		}
+		if strictStructured {
+			return true
+		}
+		if isBearerProseContext(text[:start], tok) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func leadingBearerToken(before, rest string) string {
+	if rest == "" {
+		return ""
+	}
+	// 代码片段中的字符串字面量拼接（如 'Bearer ' + accessToken）以配对闭合引号结束，不视作明文凭据。
+	if (rest[0] == '\'' || rest[0] == '"') && len(before) > 0 && before[len(before)-1] == rest[0] {
+		return ""
+	}
+	if rest[0] == '\'' || rest[0] == '"' {
+		rest = rest[1:]
+	}
+	idx := strings.IndexAny(rest, " \t\"'`,;")
+	if idx < 0 {
+		return rest
+	}
+	return rest[:idx]
+}
+
+func isCompletePlaceholder(s string) bool {
+	s = strings.TrimSpace(s)
+	s = strings.TrimRight(s, ".,;:)")
+	if placeholderEnvRe.MatchString(s) || placeholderMustacheRe.MatchString(s) {
+		return true
+	}
+	if placeholderAngleRe.MatchString(s) {
+		return strings.TrimSpace(s[1:len(s)-1]) != ""
+	}
+	return false
+}
+
+func startsWithCompletePlaceholder(rest string) bool {
+	if rest == "" {
+		return false
+	}
+	var end int
+	switch {
+	case strings.HasPrefix(rest, "<"):
+		idx := strings.IndexByte(rest, '>')
+		if idx <= 1 {
+			return false
+		}
+		if !placeholderAngleRe.MatchString(rest[:idx+1]) || strings.TrimSpace(rest[1:idx]) == "" {
+			return false
+		}
+		end = idx + 1
+	case strings.HasPrefix(rest, "${"):
+		idx := strings.IndexByte(rest, '}')
+		if idx <= 2 || !placeholderEnvRe.MatchString(rest[:idx+1]) {
+			return false
+		}
+		end = idx + 1
+	case strings.HasPrefix(rest, "{{"):
+		idx := strings.Index(rest, "}}")
+		if idx <= 2 || !placeholderMustacheRe.MatchString(rest[:idx+2]) {
+			return false
+		}
+		end = idx + 2
+	default:
+		return false
+	}
+	if end == len(rest) {
+		return true
+	}
+	switch rest[end] {
+	case ' ', '\t', '"', '\'', '`', ',', ';', '.', ')', ']', '}':
+		return true
+	default:
+		return false
+	}
+}
+
+func isBearerProseContext(beforeRaw, tok string) bool {
+	if nl := strings.LastIndexAny(beforeRaw, "\r\n"); nl >= 0 {
+		beforeRaw = beforeRaw[nl+1:]
+	}
+	before := strings.TrimRight(beforeRaw, " \t")
+	if before == "" {
+		return false
+	}
+	switch before[len(before)-1] {
+	case ':', '=', '"', '\'', '{', '[', ',':
+		return false
+	}
+	word := strings.TrimRight(tok, ".,;:)")
+	if word == "" || !isAllLowerASCIIAlpha(word) {
+		return false
+	}
+	if len(word) < 4 {
+		return bearerProseStopwords[word]
+	}
+	return bearerProseNouns[word]
+}
+
+func isAllLowerASCIIAlpha(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 'a' || s[i] > 'z' {
+			return false
+		}
+	}
+	return len(s) > 0
 }
 
 // containsBasicCredential 识别长 Base64 Basic 令牌以及可解码为 RFC 7617 "user:pass" 形态的短 Basic 凭据（如 "Basic dTpw"），
@@ -142,6 +303,14 @@ func isSensitiveQueryKey(name string) bool {
 // rejectSecretText 返回不含敏感原文的安全错误，确保凭据 canary 不会出现在错误消息或网络请求中。
 func rejectSecretText(location, text string) error {
 	if containsSecretText(text) {
+		return fmt.Errorf("plaintext credential detected in %s", location)
+	}
+	return nil
+}
+
+// rejectSecretConfigValue 对结构化单值参数（如 --model）执行严格凭据检测，不放行自然语言 Bearer 豁免。
+func rejectSecretConfigValue(location, text string) error {
+	if containsSecretConfigValue(text) {
 		return fmt.Errorf("plaintext credential detected in %s", location)
 	}
 	return nil

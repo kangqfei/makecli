@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"unicode/utf8"
 )
 
 type CreateAgentRequest struct {
@@ -182,10 +183,13 @@ func (c *Client) ListAgents(page, size int, filter string) ([]AgentSummary, int,
 	return r.Data, r.Pagination.Total, nil
 }
 
-const maxSafeJSONInt int64 = 9007199254740991
+const (
+	maxSafeJSONInt      int64 = 9007199254740991
+	maxEnvelopeMsgChars int   = 4096
+)
 
 // ConfirmAgentAbsent 严格核验精确过滤的 Agent 列表响应：仅当 HTTP 200 且响应完整返回
-// 精确大小写、无重复/未知键的 code=200、string 类型 msg、非 null 空数组 data 及
+// 精确大小写、无重复/未知键的 code=200、string 类型且长度不超过 4096 字符的 msg、非 null 空数组 data 及
 // page=1 / 1<=size<=9007199254740991 / total=0 的 pagination 时才确认目标不存在。
 // 任何非 200 状态、残缺/重复/大小写冲突字段、越界分页、非空结果或 total != 0 一律拒绝进入创建。
 func (c *Client) ConfirmAgentAbsent(appKey, agentKey, filter string) error {
@@ -202,8 +206,9 @@ func (c *Client) ConfirmAgentAbsent(appKey, agentKey, filter string) error {
 	if err != nil || code != 200 {
 		return fmt.Errorf("Agent 列表确认响应不完整: code 必须为 200")
 	}
-	if _, err := decodeExactString(fields["msg"]); err != nil {
-		return fmt.Errorf("Agent 列表确认响应不完整: msg 必须为字符串")
+	msg, err := decodeExactString(fields["msg"])
+	if err != nil || utf8.RuneCountInString(msg) > maxEnvelopeMsgChars {
+		return fmt.Errorf("Agent 列表确认响应不完整: msg 必须为不超过 %d 字符的字符串", maxEnvelopeMsgChars)
 	}
 	trimmedData := bytes.TrimSpace(fields["data"])
 	if len(trimmedData) == 0 || trimmedData[0] != '[' {

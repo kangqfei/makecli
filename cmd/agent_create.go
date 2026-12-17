@@ -114,7 +114,7 @@ func prepareAgentCreateRequest(key string, o agentCreateOptions) (api.CreateAgen
 	if strings.TrimSpace(req.Name) == "" || strings.TrimSpace(o.modelKey) == "" {
 		return req, fmt.Errorf("--name and --model must not be blank")
 	}
-	if err := rejectSecretText("--model", o.modelKey); err != nil {
+	if err := rejectSecretConfigValue("--model", o.modelKey); err != nil {
 		return req, err
 	}
 	if o.status != "enabled" && o.status != "disabled" {
@@ -153,6 +153,9 @@ func prepareAgentCreateRequest(key string, o agentCreateOptions) (api.CreateAgen
 	}
 	if !found {
 		req.Plugins = append(req.Plugins, api.CreateAgentPlugin{PluginKey: "make_model", Enabled: boolPtr(true), Config: map[string]any{"modelKey": o.modelKey}})
+	}
+	if len(req.Plugins) > maxAgentPluginBindings {
+		return req, fmt.Errorf("agent create supports at most %d bindings", maxAgentPluginBindings)
 	}
 	// 对最终发送的全部插件配置（包含自动补齐的 make_model）统一执行配置与凭据扫描。
 	for i := range req.Plugins {

@@ -169,8 +169,8 @@ func createFromManifest(a *agentManifest, app string, plugins []manifestBinding)
 		}
 		req.Plugins = append(req.Plugins, p.CreateAgentPlugin)
 	}
-	if len(req.Plugins) > 32 {
-		return req, fmt.Errorf("AgentCreate supports at most 32 bindings")
+	if len(req.Plugins) > maxAgentPluginBindings {
+		return req, fmt.Errorf("AgentCreate supports at most %d bindings", maxAgentPluginBindings)
 	}
 	for i := range req.Plugins {
 		if err := validatePluginInput(req.Plugins[i]); err != nil {

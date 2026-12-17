@@ -1060,28 +1060,182 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 		}
 	})
 
-	t.Run("real repo Skill docs with natural-language bearer prose pass local validation while short Bearer tokens fail", func(t *testing.T) {
+	t.Run("real repo Skill docs with natural-language bearer prose pass local validation while Bearer credentials and partial placeholders fail", func(t *testing.T) {
 		for _, rel := range []string{
 			"../skills/skills/make-app-auth/SKILL.md",
 			"../skills/skills/make-app-service/SKILL.md",
+			"../skills/skills/make-app-service",
 		} {
 			if _, err := os.Stat(rel); err != nil {
-				continue
+				t.Fatalf("expected pinned repo Skill fixture %s to exist: %v", rel, err)
 			}
 			if _, _, err := skillSource(rel); err != nil {
 				t.Fatalf("repo Skill %s rejected by false positive: %v", rel, err)
 			}
 		}
+		for _, refDoc := range []string{
+			"../skills/skills/make-app-auth/references/service-fronted-mode.md",
+			"../skills/skills/makedsl/references/DepartmentFieldDesign.md",
+			"../skills/skills/makedsl/references/DataAPIDesign.md",
+		} {
+			raw, err := os.ReadFile(refDoc)
+			if err != nil {
+				t.Fatalf("expected pinned repo reference doc %s to exist: %v", refDoc, err)
+			}
+			if err := rejectSecretText(refDoc, string(raw)); err != nil {
+				t.Fatalf("repo reference doc %s with Bearer placeholders rejected by false positive: %v", refDoc, err)
+			}
+		}
 		cleanDir := testSkillDir(t)
-		writeTestFile(t, filepath.Join(cleanDir, skillEntry), []byte("---\nname: auth-doc\ndescription: Auth notes\n---\n\nIf a Make file download requires a bearer token, or already uses bearer auth, send `Authorization: Bearer <JWT Token>`.\n"))
+		writeTestFile(t, filepath.Join(cleanDir, skillEntry), []byte("---\nname: auth-doc\ndescription: Auth notes\n---\n\nIf a Make file download requires a bearer token, or already uses bearer auth, send `Authorization: Bearer <JWT Token>`, `Authorization: Bearer ${TOKEN}`, or `Authorization: Bearer {{TOKEN}}`.\n"))
 		if _, _, err := skillSource(cleanDir); err != nil {
 			t.Fatalf("natural-language bearer documentation rejected: %v", err)
 		}
 		if err := validatePromptText("--prompt", "Service already uses bearer auth and requires a bearer token."); err != nil {
 			t.Fatalf("natural-language bearer prompt rejected: %v", err)
 		}
-		if err := validatePromptText("--prompt", "Use Bearer abcde now"); err == nil {
-			t.Fatal("short Bearer abcde token must still be rejected")
+		for _, bad := range []string{
+			"Use Bearer abcde now",
+			"Use Bearer ClIeNt now",
+			"Use Bearer SERVER now",
+			"Use Bearer ACCESS now",
+			"Bearer token",
+			"Authorization: Bearer ACCESS",
+			"Authorization: Bearer token",
+			"Authorization: Bearer $real_secret",
+			"Authorization: Bearer <unclosed",
+			"Authorization: Bearer {real_secret",
+			"Authorization: Bearer <tok>extra",
+			"Authorization: Bearer <secret_canary and note > 0",
+			"Use Bearer xyz now",
+		} {
+			if err := validatePromptText("--prompt", bad); err == nil {
+				t.Errorf("prompt %q must be rejected", bad)
+			}
+		}
+		for _, badCfg := range []string{
+			"Bearer ClIeNt",
+			"Bearer SERVER",
+			"Bearer ACCESS",
+			"Bearer token",
+			"Bearer auth",
+			"Bearer <JWT Token>",
+			"Authorization: Bearer $real_secret",
+		} {
+			if err := checkConfig(map[string]any{"authHeader": badCfg}); err == nil {
+				t.Errorf("structured config authHeader=%q must be rejected", badCfg)
+			}
+		}
+	})
+
+	t.Run("skill pull rejects .git and any .git subdirectory under --force with zero network and original files intact", func(t *testing.T) {
+		prevAfter := agentAfterValidation
+		var notifyCount int
+		agentAfterValidation = func(string) { notifyCount++ }
+		t.Cleanup(func() { agentAfterValidation = prevAfter })
+
+		raw := []byte("---\nname: demo-skill\ndescription: Pull test\n---\n\n# Demo\n")
+		entry := api.FileEntry{Path: skillEntry, MediaType: "text/markdown", Size: len(raw), Digest: fmt.Sprintf("%x", sha256.Sum256(raw))}
+		pkg := &api.PluginPackage{
+			SourceType:     "zip_upload",
+			EntryPath:      skillEntry,
+			ManifestDigest: computeManifestDigest([]api.FileEntry{entry}),
+			Files:          []api.FileEntry{entry},
+		}
+
+		for _, tc := range []struct {
+			name string
+			rel  string
+		}{
+			{"direct .git", filepath.Join("project", ".git")},
+			{"direct uppercase .GIT", filepath.Join("project", ".GIT")},
+			{".git objects subdir", filepath.Join("project", ".git", "objects")},
+			{".git refs subdir", filepath.Join("project", ".git", "refs")},
+			{"uppercase .GIT hooks subdir", filepath.Join("project", ".GIT", "hooks")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				base := t.TempDir()
+				out := filepath.Join(base, tc.rel)
+				if err := os.MkdirAll(out, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				keepFile := filepath.Join(out, "keep-original.txt")
+				writeTestFile(t, keepFile, []byte("precious-git-data"))
+
+				if err := validatePullOutputPrecheck(out, true); err == nil || !strings.Contains(err.Error(), "unsafe output directory") {
+					t.Fatalf("validatePullOutputPrecheck(%s): expected unsafe output directory error, got %v", out, err)
+				}
+				fetchHits := 0
+				if err := installSkill(out, true, pkg, func(string) (*api.PluginFile, error) {
+					fetchHits++
+					return &api.PluginFile{FileEntry: entry, Encoding: "utf8", Content: string(raw)}, nil
+				}); err == nil || !strings.Contains(err.Error(), "unsafe output directory") {
+					t.Fatalf("installSkill(%s): expected unsafe output directory error, got %v", out, err)
+				}
+				if fetchHits != 0 {
+					t.Fatalf("installSkill(%s): made %d fetch calls", out, fetchHits)
+				}
+				notifyCount = 0
+				httpHits := 0
+				_, err := runWave(t, func(w waveRequest) any {
+					httpHits++
+					return map[string]any{}
+				}, "skill", "pull", "demo_skill", "--app", "shop", "--appRole", "prod", "--out", out, "--force")
+				if err == nil || !strings.Contains(err.Error(), "unsafe output directory") {
+					t.Fatalf("CLI skill pull(%s): expected unsafe output directory error, got %v", out, err)
+				}
+				if httpHits != 0 || notifyCount != 0 {
+					t.Fatalf("CLI skill pull(%s): expected 0 HTTP and 0 notifier calls, got http=%d notify=%d", out, httpHits, notifyCount)
+				}
+				if got, rerr := os.ReadFile(keepFile); rerr != nil || string(got) != "precious-git-data" {
+					t.Fatalf("original file inside %s was modified or deleted: %q %v", out, got, rerr)
+				}
+				if leftovers, gerr := filepath.Glob(filepath.Join(filepath.Dir(out), ".skill-stage-*")); gerr != nil || len(leftovers) != 0 {
+					t.Fatalf("unexpected staging leftovers near %s: %v %v", out, leftovers, gerr)
+				}
+			})
+		}
+
+		// 对照正例：.github 目录不误判为 .git。
+		okOut := filepath.Join(t.TempDir(), ".github", "skills", "demo")
+		if _, err := validatePullOutputPath(okOut); err != nil {
+			t.Fatalf(".github output path falsely rejected: %v", err)
+		}
+	})
+
+	t.Run("cleanupStagingDir propagates non-ErrNotExist Lstat errors and ignores ErrNotExist", func(t *testing.T) {
+		parent := t.TempDir()
+		stageName := ".skill-stage-lstat"
+		if err := os.Mkdir(filepath.Join(parent, stageName), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		pr, err := os.OpenRoot(parent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stageInfo, err := pr.Lstat(stageName)
+		if err != nil {
+			_ = pr.Close()
+			t.Fatal(err)
+		}
+
+		// 1) 目录已不存在时返回 ErrNotExist，不覆盖 retErr。
+		var retErr error
+		cleanupStagingDir(pr, parent, "already-gone", stageInfo, &retErr)
+		if retErr != nil {
+			t.Fatalf("expected nil retErr on ErrNotExist, got %v", retErr)
+		}
+
+		// 2) 关闭 root 后 Lstat 返回非 ErrNotExist 错误（os.ErrClosed），必须传播到 retErr。
+		_ = pr.Close()
+		cleanupStagingDir(pr, parent, stageName, stageInfo, &retErr)
+		if retErr == nil || !strings.Contains(retErr.Error(), "failed to inspect staging directory") {
+			t.Fatalf("expected propagated Lstat error when retErr was nil, got %v", retErr)
+		}
+		prior := fmt.Errorf("download failed")
+		cleanupStagingDir(pr, parent, stageName, stageInfo, &prior)
+		if !strings.Contains(prior.Error(), "download failed") || !strings.Contains(prior.Error(), "failed to inspect staging directory") {
+			t.Fatalf("expected appended Lstat error alongside original error, got %v", prior)
 		}
 	})
 
@@ -1383,23 +1537,45 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 		agentAfterValidation = func(string) { notifyCount++ }
 		t.Cleanup(func() { agentAfterValidation = prevAfter })
 
+		skillDir := testSkillDir(t)
+		thirtyTwoPlugins := make([]map[string]any, 0, 32)
+		for i := range 32 {
+			thirtyTwoPlugins = append(thirtyTwoPlugins, map[string]any{
+				"pluginKey": fmt.Sprintf("custom_%02d", i),
+				"config":    map[string]any{},
+			})
+		}
+		thirtyTwoJSON, _ := json.Marshal(thirtyTwoPlugins)
+		thirtyThreeJSON, _ := json.Marshal(append(thirtyTwoPlugins, map[string]any{"pluginKey": "custom_32", "config": map[string]any{}}))
+		longKey := strings.Repeat("p", 129)
+
 		badCmds := [][]string{
 			{"binding", "update", "demo", "--app", "shop", "--appRole", "prod", "--plugin", "custom", "--version-policy", "latest", "--version", "1"},
 			{"binding", "add", "demo", "--app", "shop", "--appRole", "prod", "--plugin", "custom", "--version-policy", "pinned"},
+			{"binding", "add", "demo", "--app", "shop", "--appRole", "prod", "--plugin", longKey},
+			{"binding", "remove", "demo", "--app", "shop", "--appRole", "prod", "--plugin", longKey},
 			{"binding", "update", "demo", "--app", "shop", "--appRole", "prod", "--plugin", "custom"},
 			{"update", "demo", "--app", "shop", "--appRole", "prod", "--model", "large", "--name", "both"},
 			{"update", "demo", "--app", "shop", "--appRole", "prod"},
+			{"update", "demo", "--app", "shop", "--appRole", "prod", "--plugins-json", fmt.Sprintf(`[{"pluginKey":%q,"config":{}}]`, longKey)},
+			{"update", "demo", "--app", "shop", "--appRole", "prod", "--plugins-json", `[{"pluginKey":"custom","versionPolicy":"pinned","pluginVersion":9007199254740992,"config":{}}]`},
+			{"update", "demo", "--app", "shop", "--appRole", "prod", "--plugins-json", string(thirtyThreeJSON)},
 			{"create", "demo", "--app", "shop", "--appRole", "prod"},
+			{"create", "demo", "--app", "shop", "--appRole", "prod", "--model", "small", "--plugins-json", `[{"pluginKey":"custom","versionPolicy":"pinned","config":{}}]`},
+			{"create", "demo", "--app", "shop", "--appRole", "prod", "--model", "small", "--plugins-json", fmt.Sprintf(`[{"pluginKey":%q,"config":{}}]`, longKey)},
+			{"create", "demo", "--app", "shop", "--appRole", "prod", "--model", "small", "--plugins-json", `[{"pluginKey":"custom","versionPolicy":"pinned","pluginVersion":9007199254740992,"config":{}}]`},
+			{"create", "demo", "--app", "shop", "--appRole", "prod", "--model", "small", "--plugins-json", string(thirtyTwoJSON)},
 			{"list", "--app", "shop", "--appRole", "prod", "--page", "0"},
 			{"list", "--app", strings.Repeat("a", 129), "--appRole", "prod"},
 			{"plugin", "list", "--app", "shop", "--appRole", "prod", "--owner-scope", "bad"},
+			{"plugin", "info", longKey, "--app", "shop", "--appRole", "prod"},
+			{"plugin", "file", longKey, "SKILL.md", "--app", "shop", "--appRole", "prod"},
 			{"export", "demo", "--app", "shop", "--appRole", "prod", "--output", "bad"},
 			{"channel", "enable", "demo", "--app", "shop", "--appRole", "prod", "--channel", "feishu"},
 			{"delete", "a", "--app", "shop", "--appRole", "prod"},
-			{"create", "demo", "--app", "shop", "--appRole", "prod", "--model", "small", "--plugins-json", `[{"pluginKey":"custom","versionPolicy":"pinned","config":{}}]`},
 			{"skill", "pull", "demo_skill", "--app", "shop", "--appRole", "prod", "--out", "."},
-			{"plugin", "info", strings.Repeat("p", 129), "--app", "shop", "--appRole", "prod"},
-			{"skill", "delete", strings.Repeat("p", 129), "--app", "shop", "--appRole", "prod", "--expected-version", "1"},
+			{"skill", "delete", longKey, "--app", "shop", "--appRole", "prod", "--expected-version", "1"},
+			{"skill", "push", skillDir, "--app", "shop", "--appRole", "prod", "--key", longKey, "--expected-version", "1", "--dry-run"},
 			{"model", "list", "--page", "0"},
 			{"runtime", "list", "--size", "101"},
 		}
@@ -1420,7 +1596,6 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 		}
 
 		// 验证合法命令（包含不依赖 --app 的 model/runtime/skill validate）在校验通过后准确触发一次 notifier。
-		skillDir := testSkillDir(t)
 		validCmds := []struct {
 			args  []string
 			reply any

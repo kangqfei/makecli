@@ -203,7 +203,7 @@ func parseAgentManifest(m ResourceManifest) (agentManifest, error) {
 		return a, fmt.Errorf("invalid name, description, prompt, runtimeKey or model")
 	}
 	if a.Model != nil {
-		if err := rejectSecretText("model", *a.Model); err != nil {
+		if err := rejectSecretConfigValue("model", *a.Model); err != nil {
 			return a, err
 		}
 	}
@@ -261,7 +261,7 @@ func parseManifestBinding(entry map[string]any) (manifestBinding, error) {
 	if _, ok := entry["versionPolicy"]; ok && p.VersionPolicy != "latest" && p.VersionPolicy != "pinned" {
 		return p, fmt.Errorf("invalid versionPolicy")
 	}
-	if p.PluginVersion != nil && (*p.PluginVersion < 1 || *p.PluginVersion > 9007199254740991 || p.VersionPolicy == "latest") {
+	if p.PluginVersion != nil && (*p.PluginVersion < 1 || *p.PluginVersion > maxPluginVersionNumber || p.VersionPolicy == "latest") {
 		return p, fmt.Errorf("invalid pluginVersion")
 	}
 	return p, nil
