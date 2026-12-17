@@ -1129,17 +1129,30 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 			`curl "$url" -H "Authorization: Bearer ${TOKEN}" & echo ok`,
 			`curl "$url" -H "Authorization: Bearer ${TOKEN}" &echo ok`,
 			`curl "$url" -H "Authorization: Bearer ${TOKEN}"&echo ok`,
+			`curl "$url" -H "Authorization: Bearer ${TOKEN}" & (echo ok)`,
+			`curl "$url" -H "Authorization: Bearer ${TOKEN}" & 2>/dev/null echo ok`,
 			`curl "$url" -H "Authorization: Bearer ${TOKEN}" &>/dev/null`,
 			`curl "$url" -H "Authorization: Bearer ${TOKEN}"&>/dev/null`,
 			`curl "$url" -H "Authorization: Bearer ${TOKEN}" &>> /tmp/out.log`,
 			"curl \"$url\" -H \"Authorization: Bearer ${TOKEN}\"\n./run.sh",
 			"Send \"Authorization: Bearer ${TOKEN}\". Next step.",
 			"Send \"Authorization: Bearer ${TOKEN}\". 接下来继续。",
+			"Send \"Authorization: Bearer ${TOKEN}\". [Next](#next)",
+			"Send \"Authorization: Bearer ${TOKEN}\". **Next step**",
+			"Send \"Authorization: Bearer ${TOKEN}\".\n# Next",
+			"Send \"Authorization: Bearer ${TOKEN}\".\n1. Next step",
+			"Send \"Authorization: Bearer ${TOKEN}\".\n- Next item",
+			"Send \"Authorization: Bearer ${TOKEN}\".\n> Note",
+			"+ 先设置 \"Authorization: Bearer ${TOKEN}\"\n+ 发送请求",
+			"+ 先设置 \"Authorization: Bearer ${TOKEN}\"\n+ [Next](#next)",
+			"+ First \"Authorization: Bearer ${TOKEN}\"\n+ Install",
 			"Send \"Authorization: Bearer ${TOKEN}\".\n\n```sh\nprintf ok\n```",
 			"Send \"Authorization: Bearer ${TOKEN}\".\n```sh\nprintf ok\n```",
 			"Send \"Authorization: Bearer ${TOKEN}\".\n\n`curl https://example.com`",
 			"Send \"Authorization: Bearer ${TOKEN}\".\n\n## Next section",
 			"| Name | Example |\n| --- | --- |\n| Auth | \"Authorization: Bearer ${TOKEN}\" |",
+			"| Name | Example |\n| --- | --- |\n| Auth | \"Authorization: Bearer ${TOKEN}\" |\n\n```sh\nprintf ok\n```",
+			"| Name | Example |\n| --- | --- |\n| Auth | \"Authorization: Bearer ${TOKEN}\" |\n```sh\nprintf ok\n```",
 			"const header = \"Authorization: Bearer ${TOKEN}\" + EOL;",
 			"const header = \"Authorization: Bearer ${TOKEN}\"+EOL;",
 			"const header = \"Authorization: Bearer ${TOKEN}\"\n  + EOL;",
@@ -1183,6 +1196,10 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 			"~~~javascript\nconst prefix = 'Bearer ';\n~~~~",
 			"````javascript\nconst prefix = 'Bearer ';\n````",
 			"````javascript\nconst prefix = 'Bearer ';\n`````",
+			"1. ```javascript\n   const prefix = 'Bearer ';\n   ```",
+			"- ```javascript\n  const prefix = 'Bearer ';\n  ```",
+			"1.  Example\n\n    ```javascript\n    const prefix = 'Bearer ';\n    ```",
+			"- Example\n\n  ```javascript\n  const prefix = 'Bearer ';\n  ```",
 			"```sh\ncurl \"$url\" -H \"Authorization: Bearer ${TOKEN}\";\n```",
 			"(Authorization: Bearer ${TOKEN})",
 			fmt.Sprintf(`curl -H "Authorization: Bearer ${%s}"`, longVar129),
@@ -1270,9 +1287,33 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 			"````javascript\nconst prefix = 'Bearer ';\n```\n````",
 			"~~~javascript\nconst prefix = 'Bearer ';\n```\n~~~",
 			"```javascript\nconst prefix = 'Bearer ';\n    ```\n```",
+			"1.  Example\n\n    ```javascript\n    const prefix = 'Bearer ';\n        ```\n    ```",
+			"1.  Example\n\n    ```javascript\n    const prefix = 'Bearer ';\n    ```\n\n```javascript\nconst prefix = 'Bearer ';\n    ```\n```",
 			"const prefix = 'Bearer ';\n```",
 			"'Authorization: Basic '.\n\n'dTpw'",
 			"'Authorization: Bearer ${TOKEN}'.\n\n'CANARY987654'",
+			"'Authorization: Bearer ${TOKEN}'.\n\n('CANARY987654')",
+			"'Authorization: Bearer ${TOKEN}'.\n\n123456",
+			"'Authorization: Bearer ${TOKEN}'.\n\n(123456)",
+			"'Authorization: Bearer ${TOKEN}'.\n\n()",
+			"```perl\nmy $h = 'Authorization: Bearer ${TOKEN}'.\n\n('CANARY987654');\n```",
+			"```perl\nmy $h = 'Authorization: Bearer ${TOKEN}'.\r\n  \r\n('CANARY987654');\n```",
+			"```perl\nmy $h = 'Authorization: Bearer ${TOKEN}'.\n\n123456;\n```",
+			"```perl\nmy $h = 'Authorization: Bearer ${TOKEN}'.\n\n(123456);\n```",
+			"```perl\nmy $h = 'Authorization: Bearer ${TOKEN}'.\n\n();\n```",
+			"```perl\nmy $h = 'Authorization: Bearer ${TOKEN}'.\n\n`echo CANARY987654`;\n```",
+			`="Authorization: Bearer ${TOKEN}"&("CANARY987654")`,
+			`="Authorization: Bearer ${TOKEN}"&(("CANARY987654"))`,
+			`="Authorization: Bearer ${TOKEN}" & ("CANARY987654")`,
+			`="Authorization: Bearer ${TOKEN}" & (('CANARY987654'))`,
+			"=\"Authorization: Bearer ${TOKEN}\"&\n(\"CANARY987654\")",
+			`="Authorization: Bearer ${TOKEN}"&123456`,
+			`="Authorization: Bearer ${TOKEN}"&(123456)`,
+			`="Authorization: Bearer ${TOKEN}"&()`,
+			`SELECT 'Authorization: Bearer ${TOKEN}'||('CANARY987654')`,
+			`SELECT CONCAT('Authorization: Basic ', ('dTpw'))`,
+			"+ 先设置 \"Authorization: Bearer ${TOKEN}\"\n+ \"CANARY987654\"",
+			"+ 先设置 \"Authorization: Bearer ${TOKEN}\"\n+ (\"CANARY987654\")",
 			`curl "$url" -H "Authorization: Bearer ${TOKEN}" &>"CANARY987654"`,
 			`'Authorization: Basic ' . ('dTpw')`,
 			`'Authorization: Basic ' . 123456`,
@@ -1975,25 +2016,27 @@ func BenchmarkContainsSecretTextDenseCodeSpans(b *testing.B) {
 }
 
 func BenchmarkContainsSecretTextMixedLongAndShortLines(b *testing.B) {
-	// 首行包含大量不同长度的长反引号游程（17..216），后续紧跟大量含 17 反引号的短行，验证跨行释放 lastLarge 无历史容量清空退化。
-	var firstLine strings.Builder
-	for k := 17; k <= 216; k++ {
-		firstLine.WriteString(strings.Repeat("`", k))
-		firstLine.WriteByte(' ')
-	}
-	firstLine.WriteString("`Authorization: Bearer ${TOKEN}`.\n")
-	head := firstLine.String()
+	// 同时变化首行不同长反引号游程数量（100 / 400）与后续短行数量（64 / 256），验证跨行释放 lastLarge 在二维规模下均无历史容量清空退化。
 	shortLine := strings.Repeat("`", 17) + "Authorization: Bearer ${TOKEN}" + strings.Repeat("`", 17) + "\n"
-	for _, lines := range []int{64, 128, 256, 512} {
-		b.Run(fmt.Sprintf("%dShortLines", lines), func(b *testing.B) {
-			text := head + strings.Repeat(shortLine, lines)
-			b.SetBytes(int64(len(text)))
-			b.ResetTimer()
-			for range b.N {
-				if containsSecretText(text) {
-					b.Fatal("unexpected false positive")
+	for _, firstRuns := range []int{100, 400} {
+		var firstLine strings.Builder
+		for k := 17; k < 17+firstRuns; k++ {
+			firstLine.WriteString(strings.Repeat("`", k))
+			firstLine.WriteByte(' ')
+		}
+		firstLine.WriteString("`Authorization: Bearer ${TOKEN}`.\n")
+		head := firstLine.String()
+		for _, lines := range []int{64, 256} {
+			b.Run(fmt.Sprintf("%dDistinct_%dShortLines", firstRuns, lines), func(b *testing.B) {
+				text := head + strings.Repeat(shortLine, lines)
+				b.SetBytes(int64(len(text)))
+				b.ResetTimer()
+				for range b.N {
+					if containsSecretText(text) {
+						b.Fatal("unexpected false positive")
+					}
 				}
-			}
-		})
+			})
+		}
 	}
 }
