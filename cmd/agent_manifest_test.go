@@ -921,10 +921,15 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"expr":"SELECT 'Authorization: Basic '\n || 'dTpw'"}}]`}, []string{"dTpw"}},
 			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"expr":"=\"Authorization: Basic \"&\"dTpw\""}}]`}, []string{"dTpw"}},
 			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"expr":"=\"Authorization: Basic \" & \"dTpw\""}}]`}, []string{"dTpw"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"expr":"=\"Authorization: Basic \"\n & \"dTpw\""}}]`}, []string{"dTpw"}},
 			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"expr":"\"Authorization: Basic \" + \"dTpw\""}}]`}, []string{"dTpw"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"expr":"\"Authorization: Basic \"\n + \"dTpw\""}}]`}, []string{"dTpw"}},
 			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"expr":"SELECT CONCAT('Authorization: Basic ', 'dTpw')"}}]`}, []string{"dTpw"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"expr":"SELECT CONCAT('Authorization: Basic ' , 'dTpw')"}}]`}, []string{"dTpw"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"expr":"'Authorization: Basic '. 'dTpw'"}}]`}, []string{"dTpw"}},
 			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"expr":"SELECT 'Authorization: Basic ';"}}]`}, []string{"Authorization: Basic"}},
 			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"expr":"'Bearer ' + 'CANARY987654'"}}]`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"expr":"'Bearer ' + ('CANARY987654')"}}]`}, []string{"CANARY987654"}},
 			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Run ```curl -H \"Authorization: Token \"` echo CANARY987654` \"$url\"``` now."}, []string{"CANARY987654"}},
 			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Run ```curl -H \"Authorization: Bearer ${TOKEN}\"` echo CANARY987654` \"$url\"``` now."}, []string{"CANARY987654"}},
 			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Use ``Bearer ` CANARY987654 ` ``."}, []string{"CANARY987654"}},
@@ -935,9 +940,16 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "SELECT 'Authorization: Basic '\n || 'dTpw'"}, []string{"dTpw"}},
 			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `="Authorization: Basic "&"dTpw"`}, []string{"dTpw"}},
 			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `="Authorization: Basic " & "dTpw"`}, []string{"dTpw"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "=\"Authorization: Basic \"\n  & \"dTpw\""}, []string{"dTpw"}},
 			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `"Authorization: Basic " + "dTpw"`}, []string{"dTpw"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "\"Authorization: Basic \"\n  + \"dTpw\""}, []string{"dTpw"}},
 			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `SELECT CONCAT('Authorization: Basic ', 'dTpw')`}, []string{"dTpw"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `SELECT CONCAT('Authorization: Basic ' , 'dTpw')`}, []string{"dTpw"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `'Authorization: Basic '. 'dTpw'`}, []string{"dTpw"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `'Authorization: Basic ' . 'dTpw'`}, []string{"dTpw"}},
 			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `'Bearer ' + 'CANARY987654'`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `'Bearer ' + ('CANARY987654')`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "curl \"$url\" -H \"Authorization: Bearer ${TOKEN}\" |\n  \"CANARY987654\""}, []string{"CANARY987654"}},
 			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `curl "$url" -H "Authorization: Bearer ${TOKEN}";"CANARY987654"`}, []string{"CANARY987654"}},
 			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `Authorization: " Token CANARY987654"`}, []string{"CANARY987654"}},
 			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Authorization: Token \"\n  CANARY987654\""}, []string{"CANARY987654"}},
@@ -1025,9 +1037,15 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 			{"formula concat Basic in config", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        expr: '=\"Authorization: Basic \"&\"dTpw\"'\n", "credentials are not allowed", []string{"dTpw"}},
 			{"spaced formula concat Basic in config", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        expr: '=\"Authorization: Basic \" & \"dTpw\"'\n", "credentials are not allowed", []string{"dTpw"}},
 			{"spaced formula concat Basic in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: '=\"Authorization: Basic \" & \"dTpw\"'\n", "plaintext credential detected", []string{"dTpw"}},
+			{"multiline formula concat Basic in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: |\n    =\"Authorization: Basic \"\n      & \"dTpw\"\n", "plaintext credential detected", []string{"dTpw"}},
 			{"plus concat Basic in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: '\"Authorization: Basic \" + \"dTpw\"'\n", "plaintext credential detected", []string{"dTpw"}},
+			{"multiline plus concat Basic in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: |\n    \"Authorization: Basic \"\n      + \"dTpw\"\n", "plaintext credential detected", []string{"dTpw"}},
 			{"SQL CONCAT Basic in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: \"SELECT CONCAT('Authorization: Basic ', 'dTpw')\"\n", "plaintext credential detected", []string{"dTpw"}},
+			{"spaced SQL CONCAT Basic in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: \"SELECT CONCAT('Authorization: Basic ' , 'dTpw')\"\n", "plaintext credential detected", []string{"dTpw"}},
+			{"dot concat Basic in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: \"'Authorization: Basic '. 'dTpw'\"\n", "plaintext credential detected", []string{"dTpw"}},
+			{"multiline pipe literal in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: |\n    curl \"$url\" -H \"Authorization: Bearer ${TOKEN}\" |\n      \"CANARY987654\"\n", "plaintext credential detected", []string{"CANARY987654"}},
 			{"Bearer literal plus concat in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: \"'Bearer ' + 'CANARY987654'\"\n", "plaintext credential detected", []string{"CANARY987654"}},
+			{"Bearer parenthesized literal plus concat in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: \"'Bearer ' + ('CANARY987654')\"\n", "plaintext credential detected", []string{"CANARY987654"}},
 			{"semicolon Basic statement in config", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        expr: \"SELECT 'Authorization: Basic ';\"\n", "credentials are not allowed", []string{"Authorization: Basic"}},
 			{"short password=123", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        note: \"password=123\"\n", "credentials are not allowed", []string{"password=123"}},
 			{"secret-bearing dynamic map key", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        \"Bearer CANARY987654\": ok\n", "credentials are not allowed", []string{"CANARY987654"}},
@@ -1053,11 +1071,19 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 			})
 		}
 
-		// 对照正例：移除凭据并保留普通英文、CommonMark 未配对反引号及紧凑 Shell 命令，确认零误报。
+		// 对照正例：移除凭据并保留普通英文、CommonMark 未配对反引号、Markdown 围栏代码块、合法代码变量拼接及紧凑 Shell 命令，确认零误报。
 		h := newManifestHarness(t)
 		p := filepath.Join(t.TempDir(), "clean-agent.yaml")
-		cleanPrompt := "Service already uses bearer auth and requires a bearer token. Write `` literally, then use `Authorization: Bearer ${TOKEN}`. Run `curl \"$url\" -H \"Authorization: Bearer ${TOKEN}\"&&echo ok`."
-		writeTestFile(t, p, []byte("type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  model: small\n  description: Basic setup guide for bearer auth\n  prompt: |\n    "+cleanPrompt+"\n  plugins:\n    - pluginKey: custom\n      config:\n        endpoint: https://demo.invalid/cb?mode=strict\n        note: Basic usage notes\n"))
+		cleanPrompt := strings.Join([]string{
+			"Service already uses bearer auth and requires a bearer token. Write `` literally, then use `Authorization: Bearer ${TOKEN}`. Run `curl \"$url\" -H \"Authorization: Bearer ${TOKEN}\"&&echo ok`.",
+			"```javascript",
+			"headers.set('authorization', 'Bearer ' + $accessToken);",
+			"headers.set('authorization', 'Bearer ' + (accessToken));",
+			"const prefix = 'Bearer ';",
+			"```",
+		}, "\n")
+		indentedPrompt := "    " + strings.ReplaceAll(cleanPrompt, "\n", "\n    ")
+		writeTestFile(t, p, []byte("type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  model: small\n  description: Basic setup guide for bearer auth\n  prompt: |\n"+indentedPrompt+"\n  plugins:\n    - pluginKey: custom\n      config:\n        endpoint: https://demo.invalid/cb?mode=strict\n        note: Basic usage notes\n"))
 		h.reply = func(w waveRequest) any {
 			return map[string]any{"key": "assistant", "appKey": "shop_beta", "description": "Basic setup guide for bearer auth", "prompt": cleanPrompt + "\n", "configVersion": map[string]any{"id": "r0"}, "plugins": []any{
 				map[string]any{"id": "m1", "pluginKey": "make_model", "enabled": true, "config": map[string]any{"modelKey": "small"}},
