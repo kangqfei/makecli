@@ -543,6 +543,26 @@ func TestJsonDeepEqual(t *testing.T) {
 			t.Error("different strings should not be equal")
 		}
 	})
+
+	t.Run("preserves precision for integers beyond 2^53", func(t *testing.T) {
+		a := map[string]any{"externalId": json.Number("9007199254740993")}
+		b := map[string]any{"externalId": json.Number("9007199254740992")}
+		if jsonDeepEqual(a, b) {
+			t.Fatal("9007199254740993 and 9007199254740992 must not compare equal")
+		}
+		if !jsonDeepEqual(map[string]any{"externalId": int64(9007199254740993)}, a) {
+			t.Fatal("int64(9007199254740993) should equal json.Number(9007199254740993)")
+		}
+		if jsonDeepEqual(map[string]any{"externalId": "9007199254740993"}, a) {
+			t.Fatal("string must not equal number")
+		}
+		if !jsonDeepEqual(json.Number("1e2"), 100) || !jsonDeepEqual(json.Number("42.0"), 42) {
+			t.Fatal("equivalent numeric forms should compare equal")
+		}
+		if !jsonDeepEqual(json.Number("1e9999999"), json.Number("1e9999999")) {
+			t.Fatal("bounded exponent fallback should compare identical strings safely")
+		}
+	})
 }
 
 // ---------------------------------- 辅助函数 ----------------------------------

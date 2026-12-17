@@ -23,6 +23,7 @@ import (
 type waveRequest struct {
 	path, action string
 	body         map[string]any
+	raw          string
 }
 
 type waveTransport func(*http.Request) (*http.Response, error)
@@ -35,7 +36,12 @@ func runWave(t *testing.T, reply func(waveRequest) any, args ...string) (string,
 	defer func() { http.DefaultTransport = prev }()
 	http.DefaultTransport = waveTransport(func(r *http.Request) (*http.Response, error) {
 		w := waveRequest{path: strings.TrimPrefix(r.URL.Path, "/api/make/"), action: strings.TrimPrefix(r.Header.Get("X-Make-Target"), "MakeService.")}
-		if err := json.NewDecoder(r.Body).Decode(&w.body); err != nil {
+		rawBytes, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.raw = string(rawBytes)
+		if err := json.Unmarshal(rawBytes, &w.body); err != nil {
 			t.Fatal(err)
 		}
 		if r.Header.Get("X-Dry-Run") != "" || r.Method != "POST" {
@@ -461,24 +467,27 @@ func TestWavePluginFilesAndDelete(t *testing.T) {
 }
 
 func TestWaveExplicitBindingActions(t *testing.T) {
-	for _, tc := range []struct{ args, action string }{
-		{"binding info demo --binding channel", "GetResource"},
-		{"binding verify demo --binding channel", "StatusResource"},
-		{"channel verify demo --channel webchat", "StatusResource"},
-		{"channel verify demo --binding channel", "StatusResource"},
-		{"channel enable demo --channel webchat", "UpdateResource"},
-		{"channel disable demo --channel webchat", "UpdateResource"},
+	for _, tc := range []struct {
+		args    string
+		actions []string
+	}{
+		{"binding info demo --binding channel", []string{"GetResource"}},
+		{"binding verify demo --binding channel", []string{"StatusResource"}},
+		{"channel verify demo --channel webchat", []string{"StatusResource"}},
+		{"channel verify demo --binding channel", []string{"GetResource", "StatusResource"}},
+		{"channel enable demo --channel webchat", []string{"UpdateResource"}},
+		{"channel disable demo --channel webchat", []string{"UpdateResource"}},
 	} {
-		calls := 0
+		var gotActions []string
 		out, err := runWave(t, func(w waveRequest) any {
 			if w.path == "agent/v1/agent" && w.action == "GetResource" {
 				return waveData()
 			}
-			calls++
-			if w.path != "agent/v1/agent/plugin-binding" || w.action != tc.action || w.body["config"] != nil {
+			gotActions = append(gotActions, w.action)
+			if w.path != "agent/v1/agent/plugin-binding" || w.body["config"] != nil {
 				t.Fatal(w)
 			}
-			if tc.action == "UpdateResource" {
+			if w.action == "UpdateResource" {
 				if w.body["enabled"] != strings.Contains(tc.args, "enable") || w.body["pluginKey"] != "channel_webchat" && w.body["bindingId"] != "channel" {
 					t.Fatal(w)
 				}
@@ -489,8 +498,8 @@ func TestWaveExplicitBindingActions(t *testing.T) {
 			}
 			return json.RawMessage(`{"id":"channel","pluginKey":"channel_webchat","config":{"secret":"canary"},"enabled":true,"bindingStatus":{"state":"active","deploymentReady":true}}`)
 		}, append(strings.Fields(tc.args), "--app", "shop", "--output", "json")...)
-		if err != nil || calls != 1 || strings.HasPrefix(tc.args, "channel") && strings.Contains(out, "canary") {
-			t.Fatalf("%s: %v %s", tc.args, err, out)
+		if err != nil || !slices.Equal(gotActions, tc.actions) || strings.HasPrefix(tc.args, "channel") && strings.Contains(out, "canary") {
+			t.Fatalf("%s: err=%v actions=%v want=%v out=%s", tc.args, err, gotActions, tc.actions, out)
 		}
 	}
 }
@@ -1238,6 +1247,18 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 			`curl -H "Authorization: Bearer ${TOKEN}" $'https://api.example.com'`,
 			`const h = ("Authorization: Bearer ${TOKEN}"/* note */);`,
 			"```js\nconst h = \"Authorization: Bearer ${TOKEN}\" + /* unclosed\n```\nLater prose mentions */ \"quoted title\".",
+			"headers.set('authorization', 'Bearer ' + /* runtime value */ accessToken);",
+			"headers.set('authorization', 'Bearer ' + (/* runtime value */ $accessToken));",
+			"headers.set('authorization', 'Bearer ' + // runtime value\n  accessToken);",
+			"headers.set('authorization', 'Bearer ' + # runtime value\n  accessToken);",
+		}
+		// 覆盖扩展空白符在句末点号后接 EOF、普通正文与合法围栏时的正例放行（保留物理换行语义）。
+		for _, ws := range []string{"\v", "\f", "\u00a0", "\u2028", "\u2029", "\u3000", "\ufeff"} {
+			okPrompts = append(okPrompts,
+				`Use "Authorization: Bearer ${TOKEN}".`+ws,
+				`Use "Authorization: Bearer ${TOKEN}".`+ws+`Next sentence.`,
+				`Use "Authorization: Bearer ${TOKEN}".`+ws+"\n```sh\nprintf ok\n```",
+			)
 		}
 		// 验证 8/9/10 层深嵌套列表退回父容器后开启并闭合围栏代码块不丢失父容器列。
 		for _, depth := range []int{8, 9, 10} {
@@ -1379,7 +1400,13 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 			"\"Bearer \"\n# comment\n\"CANARY987654\"",
 			`"Authorization: Basic " $'dTpw'`,
 			`'Bearer ' $'CANARY987654'`,
+			`'Bearer ' + /* runtime */ 'CANARY987654'`,
+			`'Bearer ' + /* runtime */ 123456`,
+			`'Bearer ' + /* runtime */ ()`,
+			`'Bearer ' + /* runtime */ +accessToken`,
 			`"Authorization: Bearer ${TOKEN}"$'CANARY987654'`,
+			"Send \"Authorization: Bearer ${TOKEN}\".\u00a0\"CANARY987654\"",
+			"Send \"Authorization: Bearer ${TOKEN}\".\u2028\u2028`echo CANARY987654`",
 			`const h = "Authorization: Bearer ${TOKEN}"/* note */CANARY987654`,
 			"Send \"Authorization: Bearer ${TOKEN}\".\n+ \"CANARY987654\"",
 			"curl \"$url\" -H \"Authorization: Bearer ${TOKEN}\"; # comment\n\"CANARY987654\"",
@@ -2050,6 +2077,217 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 	})
 }
 
+func TestWaveTrailingJSONAndLargeIntegerPrecision(t *testing.T) {
+	t.Run("update --plugins-json and binding update --config-json reject trailing JSON with zero requests", func(t *testing.T) {
+		cases := [][]string{
+			{"update", "demo", "--app", "shop", "--plugins-json", `[{"pluginKey":"a","config":{}}][{"pluginKey":"b","config":{}}]`},
+			{"binding", "update", "demo", "--app", "shop", "--binding", "b1", "--config-json", `{"a":1}{"b":2}`},
+			{"binding", "update", "demo", "--app", "shop", "--binding", "b1", "--config-json", `{"a":1} trailing`},
+		}
+		for _, args := range cases {
+			hits := 0
+			_, err := runWave(t, func(w waveRequest) any {
+				hits++
+				return waveData()
+			}, args...)
+			if err == nil || hits != 0 {
+				t.Fatalf("args %v: expected local rejection with 0 requests, err=%v hits=%d", args, err, hits)
+			}
+		}
+	})
+
+	t.Run("imperative write and export preserve exact 64-bit integer beyond 2^53", func(t *testing.T) {
+		const exactID = "9007199254740993"
+		var sawBindingRaw, sawPluginsRaw string
+		if _, err := runWave(t, func(w waveRequest) any {
+			sawBindingRaw = w.raw
+			return waveData()
+		}, "binding", "update", "demo", "--app", "shop", "--binding", "b1", "--config-json", `{"externalId":`+exactID+`}`); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(sawBindingRaw, `"externalId":`+exactID) {
+			t.Fatalf("binding update lost integer precision: %s", sawBindingRaw)
+		}
+
+		if _, err := runWave(t, func(w waveRequest) any {
+			sawPluginsRaw = w.raw
+			return waveData()
+		}, "update", "demo", "--app", "shop", "--plugins-json", `[{"pluginKey":"crm_sync","config":{"externalId":`+exactID+`}}]`); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(sawPluginsRaw, `"externalId":`+exactID) {
+			t.Fatalf("agent update --plugins-json lost integer precision: %s", sawPluginsRaw)
+		}
+
+		remoteBigIntAgent := json.RawMessage(`{"key":"demo","appKey":"shop","name":"Demo","prompt":"p","runtimeKey":"run","status":"disabled","configVersion":{"id":"rev","version":1},"plugins":[{"id":"b1","pluginKey":"crm_sync","enabled":true,"config":{"externalId":` + exactID + `}}]}`)
+		yamlOut, err := runWave(t, func(w waveRequest) any { return remoteBigIntAgent }, "export", "demo", "--app", "shop", "--output", "yaml")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(yamlOut, "externalId: "+exactID) || strings.Contains(yamlOut, `"`+exactID+`"`) || strings.Contains(yamlOut, `'`+exactID+`'`) {
+			t.Fatalf("export --output yaml must emit unquoted exact integer %s, got:\n%s", exactID, yamlOut)
+		}
+		jsonOut, err := runWave(t, func(w waveRequest) any { return remoteBigIntAgent }, "export", "demo", "--app", "shop", "--output", "json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(jsonOut, `"externalId":`+exactID) {
+			t.Fatalf("export --output json lost integer precision: %s", jsonOut)
+		}
+	})
+}
+
+func TestWaveChannelVerifyBindingPrechecksTypeBeforeStatusResource(t *testing.T) {
+	t.Run("non-channel binding rejected on GetResource with zero StatusResource calls", func(t *testing.T) {
+		statusCalls := 0
+		getCalls := 0
+		_, err := runWave(t, func(w waveRequest) any {
+			switch w.action {
+			case "GetResource":
+				getCalls++
+				return json.RawMessage(`{"id":"b-model","pluginKey":"make_model","enabled":true,"config":{"modelKey":"small"}}`)
+			case "StatusResource":
+				statusCalls++
+				t.Fatalf("StatusResource must not be called for non-channel binding")
+				return nil
+			default:
+				t.Fatalf("unexpected request: %+v", w)
+				return nil
+			}
+		}, "channel", "verify", "demo", "--app", "shop", "--binding", "b-model")
+		if err == nil || !strings.Contains(err.Error(), "not a supported channel binding") {
+			t.Fatalf("expected unsupported channel error, got %v", err)
+		}
+		if getCalls != 1 || statusCalls != 0 {
+			t.Fatalf("expected getCalls=1 statusCalls=0, got get=%d status=%d", getCalls, statusCalls)
+		}
+	})
+
+	t.Run("valid feishu binding checks GetResource then calls StatusResource", func(t *testing.T) {
+		var order []string
+		out, err := runWave(t, func(w waveRequest) any {
+			order = append(order, w.action)
+			return json.RawMessage(`{"id":"b-feishu","pluginKey":"channel_feishu","enabled":true,"config":{},"bindingStatus":{"state":"active","deploymentReady":true}}`)
+		}, "channel", "verify", "demo", "--app", "shop", "--binding", "b-feishu", "--output", "json")
+		if err != nil {
+			t.Fatalf("expected valid channel verify success, got %v", err)
+		}
+		if !slices.Equal(order, []string{"GetResource", "StatusResource"}) {
+			t.Fatalf("expected [GetResource StatusResource], got %v", order)
+		}
+		if !strings.Contains(out, `"channel": "feishu"`) {
+			t.Fatalf("unexpected verify output: %s", out)
+		}
+	})
+}
+
+func TestWaveOutputTableContract(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	impact := strings.Repeat("b", 64)
+	skillDef := map[string]any{
+		"key": "demo_skill", "name": "Demo Skill", "type": "skill", "version": 2,
+		"ownerScope": "app", "status": "active", "description": "desc",
+		"package": map[string]any{"sourceType": "zip_upload", "entryPath": "SKILL.md", "manifestDigest": digest, "files": []any{}},
+		"usage":   map[string]any{"count": 1, "impactDigest": impact, "agents": []any{map[string]any{"key": "demo"}}},
+	}
+	skillDir := testSkillDir(t)
+
+	cases := []struct {
+		name     string
+		args     []string
+		reply    func(waveRequest) any
+		wantCols []string
+	}{
+		{
+			name:     "binding list table",
+			args:     []string{"binding", "list", "demo", "--app", "shop", "--output", "table"},
+			reply:    func(w waveRequest) any { return waveData() },
+			wantCols: []string{"BINDING ID", "PLUGIN KEY", "make_model"},
+		},
+		{
+			name: "binding info table",
+			args: []string{"binding", "info", "demo", "--app", "shop", "--binding", "f", "--output", "table"},
+			reply: func(w waveRequest) any {
+				return json.RawMessage(`{"id":"f","pluginKey":"channel_feishu","enabled":true,"config":{},"bindingStatus":{"state":"pending","missing":["scope"]}}`)
+			},
+			wantCols: []string{"FIELD", "VALUE", "channel_feishu", "pending"},
+		},
+		{
+			name: "binding verify table",
+			args: []string{"binding", "verify", "demo", "--app", "shop", "--binding", "f", "--output", "table"},
+			reply: func(w waveRequest) any {
+				return json.RawMessage(`{"id":"f","pluginKey":"channel_feishu","enabled":true,"config":{},"bindingStatus":{"state":"active"}}`)
+			},
+			wantCols: []string{"FIELD", "VALUE", "active"},
+		},
+		{
+			name:     "plugin info table",
+			args:     []string{"plugin", "info", "demo_skill", "--app", "shop", "--output", "table"},
+			reply:    func(w waveRequest) any { return skillDef },
+			wantCols: []string{"FIELD", "VALUE", "demo_skill", digest},
+		},
+		{
+			name:     "plugin usage table",
+			args:     []string{"plugin", "usage", "demo_skill", "--app", "shop", "--output", "table"},
+			reply:    func(w waveRequest) any { return skillDef },
+			wantCols: []string{"FIELD", "VALUE", "Usage Count", impact},
+		},
+		{
+			name:     "skill info table",
+			args:     []string{"skill", "info", "demo_skill", "--app", "shop", "--output", "table"},
+			reply:    func(w waveRequest) any { return skillDef },
+			wantCols: []string{"FIELD", "VALUE", "demo_skill"},
+		},
+		{
+			name: "skill status table",
+			args: []string{"skill", "status", "req-1", "--app", "shop", "--output", "table"},
+			reply: func(w waveRequest) any {
+				return map[string]any{"requestId": "req-1", "dryRun": false, "status": "published", "sourceKind": "zip_upload", "warnings": []any{}, "plugin": skillDef}
+			},
+			wantCols: []string{"FIELD", "VALUE", "req-1", "published"},
+		},
+		{
+			name: "skill push dry-run table",
+			args: []string{"skill", "push", skillDir, "--app", "shop", "--dry-run", "--request-id", "req-dry", "--output", "table"},
+			reply: func(w waveRequest) any {
+				return map[string]any{
+					"requestId": "req-dry", "dryRun": true, "status": "ready", "sourceKind": "zip_upload", "warnings": []any{},
+					"candidate": map[string]any{"name": "demo-skill", "description": "desc", "size": 42, "package": map[string]any{"sourceType": "zip_upload", "entryPath": "SKILL.md", "manifestDigest": digest}},
+				}
+			},
+			wantCols: []string{"FIELD", "VALUE", "req-dry", "ready"},
+		},
+		{
+			name: "skill delete table",
+			args: []string{"skill", "delete", "demo_skill", "--app", "shop", "--expected-version", "2", "--yes", "--output", "table"},
+			reply: func(w waveRequest) any {
+				if w.action == "GetResource" {
+					return skillDef
+				}
+				return map[string]any{"key": "demo_skill", "deletedVersion": 2, "unboundAgentCount": 1, "unboundAgentKeys": []string{"demo"}}
+			},
+			wantCols: []string{"FIELD", "VALUE", "Deleted Version", "demo_skill"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := runWave(t, tc.reply, tc.args...)
+			if err != nil {
+				t.Fatalf("%s failed: %v", tc.name, err)
+			}
+			if json.Valid([]byte(out)) {
+				t.Fatalf("%s with --output table must not emit raw JSON, got:\n%s", tc.name, out)
+			}
+			for _, want := range tc.wantCols {
+				if !strings.Contains(out, want) {
+					t.Errorf("%s output missing %q:\n%s", tc.name, want, out)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkContainsSecretTextLongSingleLine(b *testing.B) {
 	for _, kb := range []int{128, 256, 512, 1024} {
 		b.Run(fmt.Sprintf("%dKiB", kb), func(b *testing.B) {
@@ -2148,6 +2386,38 @@ func BenchmarkContainsSecretTextAdversarialComments(b *testing.B) {
 		for _, kb := range []int{16, 32, 64, 128} {
 			b.Run(fmt.Sprintf("%dKiB", kb), func(b *testing.B) {
 				text := strings.Repeat(unit, (kb*1024)/len(unit)) + "*/ " + strings.Repeat("/* c */ ", 64) + "tokenVar"
+				b.SetBytes(int64(len(text)))
+				b.ResetTimer()
+				for range b.N {
+					if containsSecretText(text) {
+						b.Fatal("unexpected false positive")
+					}
+				}
+			})
+		}
+	})
+	b.Run("CrossLineChainedBlockComments", func(b *testing.B) {
+		// 专门验证跨行后增长短块注释数量（256..2048）时的严格线性扩展，避免回退为 O(N²)。
+		for _, count := range []int{256, 512, 1024, 2048} {
+			b.Run(fmt.Sprintf("%dComments", count), func(b *testing.B) {
+				text := "\"Authorization: Bearer ${TOKEN}\" + /* first */\n" + strings.Repeat("/* c */ ", count) + "tokenVar"
+				b.SetBytes(int64(len(text)))
+				b.ResetTimer()
+				for range b.N {
+					if containsSecretText(text) {
+						b.Fatal("unexpected false positive")
+					}
+				}
+			})
+		}
+	})
+	b.Run("SingleLineCommentSharedWhitespace", func(b *testing.B) {
+		// 验证单行重复 // 注释共享同一超长空白后缀（64 KiB）时通过空白缓存保持线性。
+		unit := `"Authorization: Bearer ${TOKEN}" + // `
+		suffix := "\n" + strings.Repeat(" ", 64*1024) + "tokenVar"
+		for _, kb := range []int{16, 32, 64, 128} {
+			b.Run(fmt.Sprintf("%dKiB", kb), func(b *testing.B) {
+				text := strings.Repeat(unit, (kb*1024)/len(unit)) + suffix
 				b.SetBytes(int64(len(text)))
 				b.ResetTimer()
 				for range b.N {

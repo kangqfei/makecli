@@ -40,13 +40,13 @@ func reconcileAgent(c *api.Client, lock *skillLock, target *manifestTarget, a *a
 		if err := confirmAgentAbsent(c, target.beta, a.key); err != nil {
 			return d, err
 		}
-		req, err := createFromManifest(a, target.beta, plugins)
+		req, err := createFromManifest(a, target.beta, plugins, pending)
 		if err != nil {
 			return d, err
 		}
 		d.Status, d.Detail = diffAdded, "create"
-		if len(pending) > 0 {
-			d.Detail += ", " + strings.Join(pending, ", ")
+		if pendingActions := formatPendingBindings(pending); len(pendingActions) > 0 {
+			d.Detail += ", " + strings.Join(pendingActions, ", ")
 		}
 		switch mode {
 		case manifestPreview:
@@ -61,11 +61,11 @@ func reconcileAgent(c *api.Client, lock *skillLock, target *manifestTarget, a *a
 		}
 		return d, nil
 	}
-	plan, err := planAgentUpdate(a, current, plugins)
+	plan, err := planAgentUpdate(a, current, plugins, pending)
 	if err != nil {
 		return d, err
 	}
-	plan.actions = append(plan.actions, pending...)
+	plan.actions = append(plan.actions, formatPendingBindings(pending)...)
 	if len(plan.actions) == 0 {
 		return d, nil
 	}
@@ -99,11 +99,83 @@ func verifyAgentLockMappings(lock *skillLock, scope string, skillKeys []string) 
 	return nil
 }
 
-func resolveManifestBindings(c *api.Client, a *agentManifest, target *manifestTarget) ([]manifestBinding, []string, []string, error) {
+// validatePendingBinding 对尚未分配远端 pluginKey 的同批新 Skill 绑定执行全部可本地判定的约束校验。
+func validatePendingBinding(p manifestBinding) error {
+	if p.State == "absent" {
+		return nil
+	}
+	if p.VersionPolicy == "pinned" && p.PluginVersion == nil {
+		return fmt.Errorf("new pinned binding %q requires pluginVersion", p.SkillKey)
+	}
+	probe := p.CreateAgentPlugin
+	probe.PluginKey = p.SkillKey
+	if probe.Config == nil {
+		probe.Config = map[string]any{}
+	}
+	return validatePluginInput(probe)
+}
+
+func formatPendingBindings(pending []manifestBinding) []string {
+	actions := make([]string, 0, len(pending))
+	for _, p := range pending {
+		if p.State != "absent" {
+			actions = append(actions, "bind "+p.SkillKey+" (local plan only: awaiting Skill publication)")
+		}
+	}
+	return actions
+}
+
+// preflightAgentBeforeSkills 在真实发布任何同批 Skill 之前完成全部确定性本地校验
+// （skillKey 映射可达性、待发布 Skill 的 pinned/pluginVersion 与配置校验、键冲突与 32 绑定上限），
+// 防止非法 Agent 清单导致同批 Skill 先发布并写锁后再失败。
+func preflightAgentBeforeSkills(a *agentManifest, plannedSkills map[string]string) error {
+	seenPlugin := make(map[string]bool)
+	seenSkill := make(map[string]bool)
+	activeCount := 0
+	if a.Model != nil {
+		activeCount++
+	}
+	for _, p := range a.plugins {
+		if p.SkillKey != "" {
+			key, ok := plannedSkills[p.SkillKey]
+			if !ok {
+				return fmt.Errorf("unmapped skillKey %q: supply Make.AgentSkill or the matching scoped lock", p.SkillKey)
+			}
+			if key == "" {
+				if seenSkill[p.SkillKey] {
+					return fmt.Errorf("duplicate or conflicting binding for %q", p.SkillKey)
+				}
+				seenSkill[p.SkillKey] = true
+				if err := validatePendingBinding(p); err != nil {
+					return err
+				}
+				if p.State != "absent" {
+					activeCount++
+				}
+				continue
+			}
+			p.PluginKey = key
+		}
+		if seenPlugin[p.PluginKey] || a.Model != nil && p.PluginKey == "make_model" {
+			return fmt.Errorf("duplicate or conflicting binding for %q", p.PluginKey)
+		}
+		seenPlugin[p.PluginKey] = true
+		if p.State != "absent" {
+			activeCount++
+		}
+	}
+	if activeCount > maxAgentPluginBindings {
+		return fmt.Errorf("agent supports at most %d bindings", maxAgentPluginBindings)
+	}
+	return nil
+}
+
+func resolveManifestBindings(c *api.Client, a *agentManifest, target *manifestTarget) ([]manifestBinding, []manifestBinding, []string, error) {
 	var plugins []manifestBinding
-	var pending []string
+	var pending []manifestBinding
 	var skillKeys []string
 	seen := make(map[string]bool)
+	seenPending := make(map[string]bool)
 	for _, p := range a.plugins {
 		if p.SkillKey != "" {
 			key, ok := target.skills[p.SkillKey]
@@ -111,10 +183,15 @@ func resolveManifestBindings(c *api.Client, a *agentManifest, target *manifestTa
 				return nil, nil, nil, fmt.Errorf("unmapped skillKey %q: supply Make.AgentSkill or the matching scoped lock", p.SkillKey)
 			}
 			if key == "" {
-				// 预检不会分配 pluginKey，不能发送占位键或猜测同名插件。
-				if p.State != "absent" {
-					pending = append(pending, "bind "+p.SkillKey+" (local plan only: awaiting Skill publication)")
+				// 预检不会分配 pluginKey，不能发送占位键或猜测同名插件，但仍保留结构化声明并执行全部可本地判定的校验。
+				if seenPending[p.SkillKey] {
+					return nil, nil, nil, fmt.Errorf("duplicate or conflicting binding for %q", p.SkillKey)
 				}
+				seenPending[p.SkillKey] = true
+				if err := validatePendingBinding(p); err != nil {
+					return nil, nil, nil, err
+				}
+				pending = append(pending, p)
 				continue
 			}
 			// 仅从锁文件解析出的 skillKey 必须先核验远端资源类型确实为 skill，防止误绑或误解绑普通/渠道插件。
@@ -140,7 +217,7 @@ func resolveManifestBindings(c *api.Client, a *agentManifest, target *manifestTa
 	return plugins, pending, skillKeys, nil
 }
 
-func createFromManifest(a *agentManifest, app string, plugins []manifestBinding) (api.CreateAgentRequest, error) {
+func createFromManifest(a *agentManifest, app string, plugins, pending []manifestBinding) (api.CreateAgentRequest, error) {
 	req := api.CreateAgentRequest{Key: a.key, Name: defaultName(a.name, a.key), AppKey: app, Status: "disabled"}
 	if a.Description != nil {
 		req.Description = *a.Description
@@ -169,7 +246,16 @@ func createFromManifest(a *agentManifest, app string, plugins []manifestBinding)
 		}
 		req.Plugins = append(req.Plugins, p.CreateAgentPlugin)
 	}
-	if len(req.Plugins) > maxAgentPluginBindings {
+	pendingActive := 0
+	for _, p := range pending {
+		if err := validatePendingBinding(p); err != nil {
+			return req, err
+		}
+		if p.State != "absent" {
+			pendingActive++
+		}
+	}
+	if len(req.Plugins)+pendingActive > maxAgentPluginBindings {
 		return req, fmt.Errorf("AgentCreate supports at most %d bindings", maxAgentPluginBindings)
 	}
 	for i := range req.Plugins {
@@ -180,7 +266,7 @@ func createFromManifest(a *agentManifest, app string, plugins []manifestBinding)
 	return req, nil
 }
 
-func planAgentUpdate(a *agentManifest, current *api.Agent, plugins []manifestBinding) (*agentPlan, error) {
+func planAgentUpdate(a *agentManifest, current *api.Agent, plugins, pending []manifestBinding) (*agentPlan, error) {
 	plan := &agentPlan{}
 	req := &plan.update
 	req.Key, req.AppKey = current.Key, current.AppKey
@@ -228,6 +314,27 @@ func planAgentUpdate(a *agentManifest, current *api.Agent, plugins []manifestBin
 			bindingActions = append(bindingActions, plan.actions[before:]...)
 			plan.actions = plan.actions[:before]
 		}
+	}
+	pendingActive := 0
+	for _, p := range pending {
+		if err := validatePendingBinding(p); err != nil {
+			return nil, err
+		}
+		if p.State != "absent" {
+			pendingActive++
+		}
+	}
+	projectedBindings := len(current.Plugins) + pendingActive
+	for i := range plan.bindings {
+		switch {
+		case plan.bindings[i].remove:
+			projectedBindings--
+		case plan.bindings[i].patch.BindingID == "":
+			projectedBindings++
+		}
+	}
+	if projectedBindings > maxAgentPluginBindings {
+		return nil, fmt.Errorf("agent supports at most %d bindings", maxAgentPluginBindings)
 	}
 
 	// 停用操作优先随标量先行执行；启用操作若有绑定变更，延后至全部绑定成功后再执行，防止绑定失败留下已启用的旧配置。

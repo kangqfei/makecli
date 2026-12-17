@@ -35,9 +35,46 @@ func newAgentExportCmd() *cobra.Command {
 		if *format == "json" {
 			return json.NewEncoder(os.Stdout).Encode(config)
 		}
-		return yaml.NewEncoder(os.Stdout).Encode(config)
+		return yaml.NewEncoder(os.Stdout).Encode(yamlSafeValue(config))
 	}
 	return cmd
+}
+
+// yamlSafeValue 将经 UseNumber 解码得到的 json.Number 还原为原生数值标量，防止 yaml.v3 将其输出为带引号的字符串。
+func yamlSafeValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, item := range x {
+			out[k] = yamlSafeValue(item)
+		}
+		return out
+	case []map[string]any:
+		out := make([]map[string]any, len(x))
+		for i, item := range x {
+			out[i] = yamlSafeValue(item).(map[string]any)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = yamlSafeValue(item)
+		}
+		return out
+	case json.Number:
+		s := x.String()
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return n
+		}
+		if u, err := strconv.ParseUint(s, 10, 64); err == nil {
+			return u
+		}
+		if f, err := strconv.ParseFloat(s, 64); err == nil {
+			return f
+		}
+		return s
+	}
+	return v
 }
 
 func portableAgent(a *api.Agent) map[string]any {

@@ -274,6 +274,33 @@ func (b *agentBatch) reconcile(c *api.Client, endpoint clientEndpoint, result *D
 		seenAgentRemote[remoteID] = true
 	}
 
+	// 在正式发布任何 Skill 之前，按当前锁映射与同批待发布 Skill 视图对全部 Agent 完成确定性本地校验，
+	// 防止待发布 Skill 绑定缺少 pluginVersion、超绑定上限或存在键冲突时先发布 Skill 并写锁后再失败。
+	plannedSkillsByBeta := make(map[string]map[string]string, len(targetsByBeta))
+	for beta, t := range targetsByBeta {
+		m := make(map[string]string, len(t.skills))
+		for k, v := range t.skills {
+			m[k] = v
+		}
+		plannedSkillsByBeta[beta] = m
+	}
+	for i := range b.skills {
+		s := &b.skills[i]
+		beta := skillTargets[i].beta
+		planned := plannedSkillsByBeta[beta]
+		planned[s.key] = firstNonEmpty(s.pluginKey, planned[s.key])
+	}
+	for i := range b.agents {
+		a := &b.agents[i]
+		if err := preflightAgentBeforeSkills(a, plannedSkillsByBeta[agentTargets[i].beta]); err != nil {
+			return &commandErrorContext{
+				ResourceKey: a.key,
+				Message:     fmt.Sprintf("Make.Agent %q", a.key),
+				Err:         err,
+			}
+		}
+	}
+
 	for i := range b.skills {
 		s := &b.skills[i]
 		d, err := reconcileSkill(c, b.lock, skillTargets[i], s, mode)

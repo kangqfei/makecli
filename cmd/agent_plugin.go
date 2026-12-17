@@ -153,11 +153,66 @@ func pluginInfoCommand(skill, usage bool) *cobra.Command {
 			if p.Usage == nil {
 				return fmt.Errorf("plugin usage unavailable")
 			}
-			return writeJSON(p.Usage)
+			if s.json() {
+				return writeJSON(p.Usage)
+			}
+			return renderPluginUsage(p.Key, p.Usage)
 		}
-		return writeJSON(p)
+		if s.json() {
+			return writeJSON(p)
+		}
+		return renderPluginInfo(p)
 	}
 	return cmd
+}
+
+func renderPluginInfo(p *api.AgentPluginDefinition) error {
+	table := tablewriter.NewTable(os.Stdout)
+	table.Header("FIELD", "VALUE")
+	rows := [][]string{
+		{"Key", p.Key},
+		{"Name", p.Name},
+		{"Type", p.Type},
+		{"Version", fmt.Sprint(p.Version)},
+		{"Owner Scope", firstNonEmpty(p.OwnerScope, "-")},
+		{"Status", firstNonEmpty(p.Status, "-")},
+		{"Description", firstNonEmpty(p.Description, "-")},
+	}
+	if p.Package != nil {
+		rows = append(rows,
+			[]string{"Entry Path", firstNonEmpty(p.Package.EntryPath, "-")},
+			[]string{"Source Type", firstNonEmpty(p.Package.SourceType, "-")},
+			[]string{"Manifest Digest", firstNonEmpty(p.Package.ManifestDigest, "-")},
+		)
+		if p.Package.Files != nil {
+			rows = append(rows, []string{"Files", fmt.Sprint(len(p.Package.Files))})
+		}
+	}
+	if p.Usage != nil {
+		rows = append(rows,
+			[]string{"Usage Count", fmt.Sprint(p.Usage.Count)},
+			[]string{"Impact Digest", firstNonEmpty(p.Usage.ImpactDigest, "-")},
+		)
+	}
+	if err := table.Bulk(rows); err != nil {
+		return err
+	}
+	return table.Render()
+}
+
+func renderPluginUsage(key string, u *api.PluginUsage) error {
+	table := tablewriter.NewTable(os.Stdout)
+	table.Header("FIELD", "VALUE")
+	rows := [][]string{
+		{"Plugin Key", key},
+		{"Usage Count", fmt.Sprint(u.Count)},
+		{"Impact Digest", firstNonEmpty(u.ImpactDigest, "-")},
+		{"Bound Agents", fmt.Sprint(len(u.Agents))},
+	}
+	if err := table.Bulk(rows); err != nil {
+		return err
+	}
+	return table.Render()
 }
 
 func pluginFileCommand() *cobra.Command {

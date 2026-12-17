@@ -141,15 +141,24 @@ func newAgentChannelCmd() *cobra.Command {
 						return err
 					}
 					t.BindingID = b.ID
+				} else {
+					// 按绑定 ID 核验前先只读确认确为支持的渠道插件，避免对普通插件误触发 StatusResource 实时核验。
+					existing, err := c.ReadBinding(t, false)
+					if err != nil {
+						return err
+					}
+					if existing.PluginKey != "channel_feishu" && existing.PluginKey != "channel_webchat" {
+						return fmt.Errorf("not a supported channel binding: %q", existing.PluginKey)
+					}
 				}
 				b, err := c.ReadBinding(t, true)
 				if err != nil {
 					return err
 				}
-				name = strings.TrimPrefix(b.PluginKey, "channel_")
-				if name != "feishu" && name != "webchat" {
-					return fmt.Errorf("not a supported channel binding")
+				if b.PluginKey != "channel_feishu" && b.PluginKey != "channel_webchat" {
+					return fmt.Errorf("not a supported channel binding: %q", b.PluginKey)
 				}
+				name = strings.TrimPrefix(b.PluginKey, "channel_")
 				list = []api.AgentPlugin{*b}
 			default:
 				a, err := c.GetAgent(args[0], s.app)

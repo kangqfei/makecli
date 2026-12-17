@@ -396,10 +396,18 @@ type lineSpanCache struct {
 	lineTermInit         bool
 	lineTermSearchFrom   int
 	nextLineTermPos      int
+	noLineTermFrom       int
+	noLineTermTo         int
 	fenceCloseInit       bool
 	fenceCloseState      fenceState
 	fenceCloseSearchFrom int
 	nextFenceClosePos    int
+	wsInit               bool
+	wsOpenFence          fenceState
+	wsFrom               int
+	wsNext               int
+	wsCrossedNL          bool
+	wsCrossedFence       bool
 	triviaJumps          map[triviaJumpKey]triviaJumpVal
 }
 
@@ -722,13 +730,23 @@ func isExprWhitespaceAt(text string, pos int) bool {
 }
 
 // skipToLineTerminator 跳过单行注释正文直到下一个逻辑行终止符（\r/\n/U+2028/U+2029/U+0085）或 EOF；
-// 借助 cache 缓存首个行终止符位置，保证单行超长注释内重复命中仍严格 O(N)。
-func skipToLineTerminator(text string, pos int, cache *lineSpanCache, updateCache bool) int {
-	if cache != nil && cache.lineTermInit && pos >= cache.lineTermSearchFrom && pos <= cache.nextLineTermPos {
-		return cache.nextLineTermPos
+// findLineTerminatorBounded 在 [from, limit) 内定位首个逻辑行终止符（\r/\n/U+2028/U+2029/U+0085），未命中返回 limit。
+// 分别维护「已定位行终止符」与「已证实无行终止符的块注释区间」缓存，既避免长单行注释重复回扫，也防止跨行短块注释链触发二次退化。
+func findLineTerminatorBounded(text string, from, limit int, cache *lineSpanCache, updateLineCache bool) int {
+	if from >= limit {
+		return limit
 	}
-	p := pos
-	for p < len(text) {
+	if cache != nil && cache.lineTermInit && from >= cache.lineTermSearchFrom && from <= cache.nextLineTermPos {
+		if cache.nextLineTermPos < limit {
+			return cache.nextLineTermPos
+		}
+		return limit
+	}
+	if cache != nil && cache.noLineTermTo > cache.noLineTermFrom && from >= cache.noLineTermFrom && limit <= cache.noLineTermTo {
+		return limit
+	}
+	p := from
+	for p < limit {
 		b := text[p]
 		if b == '\r' || b == '\n' {
 			break
@@ -743,12 +761,24 @@ func skipToLineTerminator(text string, pos int, cache *lineSpanCache, updateCach
 		}
 		p += sz
 	}
-	if cache != nil && updateCache {
-		cache.lineTermInit = true
-		cache.lineTermSearchFrom = pos
-		cache.nextLineTermPos = p
+	if cache != nil {
+		if p < limit || limit == len(text) {
+			if updateLineCache {
+				cache.lineTermInit = true
+				cache.lineTermSearchFrom = from
+				cache.nextLineTermPos = p
+			}
+		} else if from >= cache.noLineTermTo || (limit-from) > (cache.noLineTermTo-cache.noLineTermFrom) {
+			cache.noLineTermFrom = from
+			cache.noLineTermTo = limit
+		}
 	}
 	return p
+}
+
+// skipToLineTerminator 跳过单行注释正文直到下一个逻辑行终止符（\r/\n/U+2028/U+2029/U+0085）或 EOF。
+func skipToLineTerminator(text string, pos int, cache *lineSpanCache, updateCache bool) int {
+	return findLineTerminatorBounded(text, pos, len(text), cache, updateCache)
 }
 
 // findBlockCommentClose 查找 text[from:] 中首个 "*/" 位置（无则返回 -1），
@@ -825,11 +855,29 @@ func skipExprWhitespace(text string, pos int, openFence fenceState) (next int, c
 	return p, crossedNewline, false
 }
 
+// skipExprWhitespaceCached 在 skipExprWhitespace 基础上缓存较长的共享空白后缀（如单行注释换行后的大段共享缩进），
+// 保证多个前置命中复用同一空白后缀时仍为 O(1)。
+func skipExprWhitespaceCached(text string, pos int, openFence fenceState, cache *lineSpanCache) (next int, crossedNewline bool, crossedFence bool) {
+	if cache != nil && cache.wsInit && cache.wsOpenFence == openFence && pos == cache.wsFrom {
+		return cache.wsNext, cache.wsCrossedNL, cache.wsCrossedFence
+	}
+	next, crossedNewline, crossedFence = skipExprWhitespace(text, pos, openFence)
+	if cache != nil && next-pos >= 16 && (!cache.wsInit || cache.wsOpenFence != openFence || pos >= cache.wsNext || next-pos > cache.wsNext-cache.wsFrom) {
+		cache.wsInit = true
+		cache.wsOpenFence = openFence
+		cache.wsFrom = pos
+		cache.wsNext = next
+		cache.wsCrossedNL = crossedNewline
+		cache.wsCrossedFence = crossedFence
+	}
+	return next, crossedNewline, crossedFence
+}
+
 // skipExprTrivia 统一跳过表达式间空白与代码注释（/* ... */、// ...、-- ... 与受上下文约束的 # ...）：
 //   - 围栏内部严格在闭合围栏行停步（含跨行块注释内部检查）；
 //   - 围栏外部的 Markdown 水平分隔线 `---` 与行首标题 `#` 不按注释跳过；
 //   - 当 allowBareDashDash=false 时（位于运算符之前且为完整占位符），不把 CLI 长参数（如 --header/--data）误判为 SQL 注释；
-//   - 链式注释通过 cache.triviaJumps 压缩跳转路径，确保任意对抗注释序列均为严格 O(N)。
+//   - 块注释换行检测严格限定在 closePos 以内，链式注释经 cache.triviaJumps 压缩跳转，长共享空白后缀经 skipExprWhitespaceCached 复用，确保严格 O(N)。
 func skipExprTrivia(text string, pos int, openFence fenceState, allowNewlineHashComment, allowBareDashDash, onNewLine bool, cache *lineSpanCache) (next int, crossedNewline, crossedFence, sawComment, endedWithSpace bool) {
 	p := pos
 	var visitedBuf [8]triviaJumpKey
@@ -847,7 +895,7 @@ func skipExprTrivia(text string, pos int, openFence fenceState, allowNewlineHash
 	}
 	for p < len(text) {
 		beforeWS := p
-		nextP, nl, fence := skipExprWhitespace(text, p, openFence)
+		nextP, nl, fence := skipExprWhitespaceCached(text, p, openFence, cache)
 		endedWithSpace = nextP > beforeWS
 		if nl {
 			crossedNewline = true
@@ -885,7 +933,7 @@ func skipExprTrivia(text string, pos int, openFence fenceState, allowNewlineHash
 			if closePos < 0 {
 				break
 			}
-			if skipToLineTerminator(text, p+2, cache, isFirst) < closePos {
+			if findLineTerminatorBounded(text, p+2, closePos, cache, isFirst) < closePos {
 				if openFence.char != 0 {
 					if fencePos := findClosingFenceFrom(text, p+2, openFence, cache); fencePos >= 0 && fencePos < closePos {
 						res := triviaJumpVal{next: fencePos, crossedNL: true, crossedFence: true, sawComment: true, endedWithSpace: false}
@@ -999,16 +1047,25 @@ func skipProseAfterPeriod(text string, pos int, openFence fenceState, lists *lis
 }
 
 // isCodeVarExprStart 判断 pos 处是否为合法的代码变量表达式起始（仅用于独立 'Bearer ' / "Bearer " 字面量的 '+' 拼接）：
-// 支持普通标识符（accessToken、_tok）、$ 前缀变量（$accessToken）、及零或多层括号包裹的同类变量表达式（(accessToken)、($accessToken)），
-// 同时拒绝引号/反引号字面量、空括号 ()、Bash ANSI-C 字符串 $'...' 与数字字面量。
-func isCodeVarExprStart(text string, pos int, openFence fenceState) bool {
+// 复用 skipExprTrivia 归一化前置空白与代码注释，支持普通标识符（accessToken、_tok）、$ 前缀变量（$accessToken）、
+// 及零或多层括号包裹的同类变量表达式（(accessToken)、($accessToken)、/* note */ accessToken），
+// 同时拒绝引号/反引号字面量、空括号 ()、一元 '+'、Bash ANSI-C 字符串 $'...' 与数字字面量。
+func isCodeVarExprStart(text string, pos int, openFence fenceState, allowHashComment, onNewLine bool, cache *lineSpanCache) bool {
 	p := pos
-	for p < len(text) && text[p] == '(' {
-		var fence bool
-		p, _, fence = skipExprWhitespace(text, p+1, openFence)
-		if fence {
+	for p < len(text) {
+		var crossedNL, fence bool
+		p, crossedNL, fence, _, _ = skipExprTrivia(text, p, openFence, allowHashComment, true, onNewLine, cache)
+		if fence || p >= len(text) {
 			return false
 		}
+		if crossedNL {
+			onNewLine = true
+		}
+		if text[p] == '(' {
+			p++
+			continue
+		}
+		break
 	}
 	if p >= len(text) {
 		return false
@@ -1062,7 +1119,7 @@ func isQuotedHeaderEndBoundary(text string, pos int, span codeSpan, cache *lineS
 			// 空值 Header / 独立 Bearer 字面量一律禁止 | 与 || 拼接。
 			return pos, false
 		}
-		after, afterNewline, fence := skipExprWhitespace(text, next, openFence)
+		after, afterNewline, fence := skipExprWhitespaceCached(text, next, openFence, cache)
 		if !isDouble {
 			// Markdown 表格末行以单 '|' 结束：抵 EOF、围栏闭合，或在围栏外跨行后开启顶层/列表内新围栏代码块时均放行。
 			if fence || after >= len(text) {
@@ -1091,7 +1148,7 @@ func isQuotedHeaderEndBoundary(text string, pos int, span codeSpan, cache *lineS
 			return pos, false
 		}
 		if isDouble {
-			after, afterNewline, fence := skipExprWhitespace(text, next, openFence)
+			after, afterNewline, fence := skipExprWhitespaceCached(text, next, openFence, cache)
 			if fence || after >= len(text) || startsWithQuotedLiteral(text, after, openFence, allowHashComment, afterNewline, cache) {
 				return pos, false
 			}
@@ -1103,7 +1160,7 @@ func isQuotedHeaderEndBoundary(text string, pos int, span codeSpan, cache *lineS
 			if redirEnd < len(text) && text[redirEnd] == '>' {
 				redirEnd++
 			}
-			after, afterNewline, fence := skipExprWhitespace(text, redirEnd, openFence)
+			after, afterNewline, fence := skipExprWhitespaceCached(text, redirEnd, openFence, cache)
 			if fence || after >= len(text) || startsWithQuotedLiteral(text, after, openFence, allowHashComment, afterNewline, cache) {
 				return pos, false
 			}
@@ -1111,14 +1168,14 @@ func isQuotedHeaderEndBoundary(text string, pos int, span codeSpan, cache *lineS
 		}
 		// 单个 '&'（Shell 后台分隔符，支持 ` &`、` & echo`、` &echo`、`&echo`、` & (echo ok)`、` & (2>/dev/null echo ok)`），
 		// 统一拦截直接与单/多层括号包裹的引号/反引号字面量拼接。
-		after, afterNewline, fence := skipExprWhitespace(text, next, openFence)
+		after, afterNewline, fence := skipExprWhitespaceCached(text, next, openFence, cache)
 		if !fence && after < len(text) && startsWithQuotedLiteral(text, after, openFence, allowHashComment, afterNewline, cache) {
 			return pos, false
 		}
 		return pos, true
 
 	case '+':
-		after, afterNewline, fence := skipExprWhitespace(text, p+1, openFence)
+		after, afterNewline, fence := skipExprWhitespaceCached(text, p+1, openFence, cache)
 		if fence || after >= len(text) || startsWithQuotedLiteral(text, after, openFence, allowHashComment, afterNewline, cache) {
 			return pos, false
 		}
@@ -1127,8 +1184,8 @@ func isQuotedHeaderEndBoundary(text string, pos int, span codeSpan, cache *lineS
 			// 空值 Authorization Header 无论空白/换行一律禁止 + 拼接。
 			return pos, false
 		case quotedHeaderBareBearer:
-			// 独立 'Bearer ' / "Bearer " 代码字面量仅放行合法代码变量表达式拼接（如 accessToken、$accessToken、(accessToken)）。
-			if !isCodeVarExprStart(text, after, openFence) {
+			// 独立 'Bearer ' / "Bearer " 代码字面量仅放行合法代码变量表达式拼接（支持前置注释与括号，如 /* runtime */ accessToken、$accessToken、(accessToken)）。
+			if !isCodeVarExprStart(text, after, openFence, allowHashComment, afterNewline, cache) {
 				return pos, false
 			}
 			return pos, true
@@ -1139,7 +1196,7 @@ func isQuotedHeaderEndBoundary(text string, pos int, span codeSpan, cache *lineS
 
 	case ',':
 		if kind != quotedHeaderPlaceholder {
-			after, afterNewline, fence := skipExprWhitespace(text, p+1, openFence)
+			after, afterNewline, fence := skipExprWhitespaceCached(text, p+1, openFence, cache)
 			if !fence && after < len(text) && startsWithQuotedLiteral(text, after, openFence, allowHashComment, afterNewline, cache) {
 				return pos, false
 			}
@@ -1153,7 +1210,7 @@ func isQuotedHeaderEndBoundary(text string, pos int, span codeSpan, cache *lineS
 				return pos, false
 			}
 		}
-		after, afterNewline, fence := skipExprWhitespace(text, p+1, openFence)
+		after, afterNewline, fence := skipExprWhitespaceCached(text, p+1, openFence, cache)
 		if !fence && after < len(text) && startsWithQuotedLiteral(text, after, openFence, allowHashComment, afterNewline, cache) {
 			return pos, false
 		}
@@ -1165,18 +1222,18 @@ func isQuotedHeaderEndBoundary(text string, pos int, span codeSpan, cache *lineS
 		if isDouble {
 			next++
 		}
-		// 紧贴闭合引号的单个 '.' 后接 EOF、围栏边界，或围栏外空行分段后的行内代码段落时，视为正常句末标点。
+		// 紧贴闭合引号的单个 '.' 后接 EOF、围栏边界，或围栏外空行分段后的行内代码段落时，视为正常句末标点（统一识别扩展表达式空白）。
 		if !isDouble && !hadSpace && !sawComment {
 			if next >= len(text) {
 				return next, true
 			}
-			if isHardProseTerminator(text, next) {
+			if isHardProseTerminator(text, next) || isExprWhitespaceAt(text, next) {
 				if _, endedProse := skipProseAfterPeriod(text, next, openFence, lists, kind); endedProse {
 					return next, true
 				}
 			}
 		}
-		after, afterNewline, fence := skipExprWhitespace(text, next, openFence)
+		after, afterNewline, fence := skipExprWhitespaceCached(text, next, openFence, cache)
 		if fence {
 			return pos, !isDouble && !hadSpace && !sawComment
 		}

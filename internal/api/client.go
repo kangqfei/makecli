@@ -801,6 +801,14 @@ func (c *Client) requestContext(ctx context.Context, method, target, path string
 	if json.Unmarshal(raw, &probe) == nil && probe.Code == authFailedCode {
 		return authFailedErr(probe.Code, probe.Message)
 	}
+	if agent {
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		if err := dec.Decode(result); err != nil {
+			return fmt.Errorf("无效的响应格式: %w", err)
+		}
+		return nil
+	}
 	if err := json.Unmarshal(raw, result); err != nil {
 		return fmt.Errorf("无效的响应格式: %w", err)
 	}

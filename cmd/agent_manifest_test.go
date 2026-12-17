@@ -59,6 +59,7 @@ func newManifestHarness(t *testing.T) *manifestHarness {
 		if err != nil || json.Unmarshal(data, &w.body) != nil || r.Method != http.MethodPost {
 			t.Fatalf("bad request %s", w.path)
 		}
+		w.raw = string(data)
 		h.calls = append(h.calls, w)
 		switch {
 		case strings.HasPrefix(w.path, "agent/v1/"):
@@ -1418,4 +1419,144 @@ func TestManifestRouting404RequiresListAgentsConfirmation(t *testing.T) {
 			t.Fatalf("expected listed=1 created=1, got listed=%d created=%d", listed, created)
 		}
 	})
+}
+
+func TestManifestPendingSkillValidationBeforePublish(t *testing.T) {
+	t.Run("new Skill bound as pinned without pluginVersion fails across diff, dry-run, and apply with zero publishes", func(t *testing.T) {
+		for _, mode := range []string{"diff", "dry-run", "apply"} {
+			t.Run(mode, func(t *testing.T) {
+				h := newManifestHarness(t)
+				dir := t.TempDir()
+				skillDir := filepath.Join(dir, "skills", "refund")
+				if err := os.MkdirAll(skillDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				writeTestFile(t, filepath.Join(skillDir, skillEntry), []byte("---\nname: refund-guide\ndescription: Refund guide\n---\n\n# Guide\n"))
+				path := filepath.Join(dir, "bundle.yaml")
+				writeTestFile(t, path, []byte(`type: Make.AgentSkill
+appKey: shop
+key: refund_guide
+properties:
+  path: ./skills/refund
+---
+type: Make.Agent
+appKey: shop
+key: assistant
+properties:
+  model: small
+  plugins:
+    - skillKey: refund_guide
+      versionPolicy: pinned
+`))
+				publishes := 0
+				h.reply = func(w waveRequest) any {
+					if w.path == "agent/v1/plugin" && (w.action == "CreateResource" || w.action == "UpdateResource") && w.body["dryRun"] == false {
+						publishes++
+					}
+					t.Fatalf("unexpected agent API request before pending validation: %+v", w)
+					return nil
+				}
+				var err error
+				switch mode {
+				case "diff":
+					_, err = h.run("diff", path)
+				case "dry-run":
+					_, err = h.run("apply", path, "--dry-run")
+				case "apply":
+					_, err = h.run("apply", path)
+				}
+				if err == nil || !strings.Contains(err.Error(), "pluginVersion") {
+					t.Fatalf("mode=%s: expected missing pluginVersion error, got %v", mode, err)
+				}
+				if publishes != 0 {
+					t.Fatalf("mode=%s: expected 0 Skill publications, got %d", mode, publishes)
+				}
+				lockPath := filepath.Join(dir, ".make", "agent-skills.lock.json")
+				if _, statErr := os.Stat(lockPath); !os.IsNotExist(statErr) {
+					t.Fatalf("mode=%s: lock file must not be created on preflight failure", mode)
+				}
+			})
+		}
+	})
+
+	t.Run("pending new Skill pushing Agent over 32 bindings fails across diff, dry-run, and apply with zero publishes", func(t *testing.T) {
+		for _, mode := range []string{"diff", "dry-run", "apply"} {
+			t.Run(mode, func(t *testing.T) {
+				h := newManifestHarness(t)
+				dir := t.TempDir()
+				skillDir := filepath.Join(dir, "skills", "extra")
+				if err := os.MkdirAll(skillDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				writeTestFile(t, filepath.Join(skillDir, skillEntry), []byte("---\nname: extra-skill\ndescription: Extra\n---\n\n# Extra\n"))
+				var sb strings.Builder
+				sb.WriteString("type: Make.AgentSkill\nappKey: shop\nkey: extra_skill\nproperties:\n  path: ./skills/extra\n---\n")
+				sb.WriteString("type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  model: small\n  plugins:\n")
+				for i := 0; i < 31; i++ {
+					fmt.Fprintf(&sb, "    - pluginKey: tool_%02d\n      config: {}\n", i)
+				}
+				sb.WriteString("    - skillKey: extra_skill\n      versionPolicy: latest\n")
+				path := filepath.Join(dir, "too-many.yaml")
+				writeTestFile(t, path, []byte(sb.String()))
+				publishes := 0
+				h.reply = func(w waveRequest) any {
+					if w.path == "agent/v1/plugin" && w.body["dryRun"] == false {
+						publishes++
+					}
+					t.Fatalf("unexpected agent API request when exceeding 32 bindings: %+v", w)
+					return nil
+				}
+				var err error
+				switch mode {
+				case "diff":
+					_, err = h.run("diff", path)
+				case "dry-run":
+					_, err = h.run("apply", path, "--dry-run")
+				case "apply":
+					_, err = h.run("apply", path)
+				}
+				if err == nil || !strings.Contains(err.Error(), "32") {
+					t.Fatalf("mode=%s: expected max 32 bindings error, got %v", mode, err)
+				}
+				if publishes != 0 {
+					t.Fatalf("mode=%s: expected 0 Skill publications, got %d", mode, publishes)
+				}
+			})
+		}
+	})
+}
+
+func TestManifestLargeIntegerPrecisionDiffAndApply(t *testing.T) {
+	const remoteID = "9007199254740992"
+	const localID = "9007199254740993"
+	h := newManifestHarness(t)
+	path := filepath.Join(t.TempDir(), "bigint.yaml")
+	writeTestFile(t, path, []byte("type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: crm_sync\n      config:\n        externalId: "+localID+"\n"))
+
+	var patchedRaw string
+	h.reply = func(w waveRequest) any {
+		switch {
+		case w.path == "agent/v1/agent" && w.action == "GetResource":
+			return json.RawMessage(`{"key":"assistant","appKey":"shop_beta","name":"assistant","status":"disabled","configVersion":{"id":"rev1"},"plugins":[{"id":"b1","pluginKey":"crm_sync","enabled":true,"config":{"externalId":` + remoteID + `}}]}`)
+		case w.path == "agent/v1/agent/plugin-binding" && w.action == "UpdateResource":
+			patchedRaw = w.raw
+			return json.RawMessage(`{"key":"assistant","appKey":"shop_beta","name":"assistant","status":"disabled","configVersion":{"id":"rev2"},"plugins":[{"id":"b1","pluginKey":"crm_sync","enabled":true,"config":{"externalId":` + localID + `}}]}`)
+		default:
+			t.Fatalf("unexpected request: %+v", w)
+			return nil
+		}
+	}
+
+	diffOut, diffErr := h.run("diff", path, "--output", "json")
+	if !errors.Is(diffErr, errDiffFound) {
+		t.Fatalf("diff must detect 9007199254740993 vs 9007199254740992 drift, got err=%v out=%s", diffErr, diffOut)
+	}
+	if !strings.Contains(diffOut, `"status": "changed"`) {
+		t.Fatalf("expected changed status in diff output, got: %s", diffOut)
+	}
+
+	h.apply(path)
+	if !strings.Contains(patchedRaw, `"externalId":`+localID) {
+		t.Fatalf("apply wire payload lost large integer precision: %s", patchedRaw)
+	}
 }

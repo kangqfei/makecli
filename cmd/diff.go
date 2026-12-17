@@ -8,12 +8,15 @@
 package cmd
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/qfeius/makecli/internal/api"
@@ -611,14 +614,17 @@ func fieldChanges(local localField, remote api.Field) string {
 	return ""
 }
 
-// jsonDeepEqual 通过 JSON 序列化归一化后对比，解决 YAML int vs JSON float64 的类型差异
+// canonicalNumber 保留精确 JSON 数值表示并与普通 string 类型隔离，避免大整数在 float64 归一化中丢失精度。
+type canonicalNumber string
+
+// jsonDeepEqual 通过 JSON 序列化归一化后对比，解决 YAML int vs JSON float64 的类型差异，同时保留大整数精确比较。
 func jsonDeepEqual(a, b any) bool {
 	na := normalize(a)
 	nb := normalize(b)
 	return reflect.DeepEqual(na, nb)
 }
 
-// normalize 通过 JSON 往返消除类型差异
+// normalize 通过 JSON 往返（UseNumber）消除数值类型差异并保留大整数精度。
 func normalize(v any) any {
 	if v == nil {
 		return nil
@@ -628,10 +634,50 @@ func normalize(v any) any {
 		return v
 	}
 	var out any
-	if err := json.Unmarshal(data, &out); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(&out); err != nil {
 		return v
 	}
-	return out
+	return canonicalizeJSONValue(out)
+}
+
+func canonicalizeJSONValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, item := range x {
+			x[k] = canonicalizeJSONValue(item)
+		}
+		return x
+	case []any:
+		for i, item := range x {
+			x[i] = canonicalizeJSONValue(item)
+		}
+		return x
+	case json.Number:
+		return canonicalJSONNumber(x)
+	}
+	return v
+}
+
+func canonicalJSONNumber(n json.Number) canonicalNumber {
+	s := strings.TrimSpace(n.String())
+	if !safeBigRatExponent(s) {
+		return canonicalNumber(s)
+	}
+	if r, ok := new(big.Rat).SetString(s); ok {
+		return canonicalNumber(r.RatString())
+	}
+	return canonicalNumber(s)
+}
+
+func safeBigRatExponent(s string) bool {
+	idx := strings.IndexAny(s, "eE")
+	if idx < 0 {
+		return true
+	}
+	exp, err := strconv.Atoi(s[idx+1:])
+	return err == nil && exp >= -400 && exp <= 400
 }
 
 // ---------------------------------- 表格渲染 ----------------------------------

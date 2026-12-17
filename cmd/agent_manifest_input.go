@@ -2,6 +2,7 @@
 package cmd
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -56,7 +57,12 @@ func decodeManifestObject(fields map[string]any, out any, allowed ...string) err
 		}
 	}
 	data, err := json.Marshal(fields)
-	if err != nil || json.Unmarshal(data, out) != nil {
+	if err != nil {
+		return fmt.Errorf("invalid manifest field type")
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(out); err != nil {
 		return fmt.Errorf("invalid manifest field type")
 	}
 	return nil

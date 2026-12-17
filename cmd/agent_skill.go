@@ -12,6 +12,7 @@ import (
 
 	"charm.land/huh/v2"
 	"github.com/mattn/go-isatty"
+	"github.com/olekukonko/tablewriter"
 	"github.com/qfeius/makecli/internal/api"
 	"github.com/spf13/cobra"
 )
@@ -57,7 +58,10 @@ func newAgentSkillCmd() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		return writeJSON(r)
+		if s.json() {
+			return writeJSON(r)
+		}
+		return renderSkillWriteResult(r)
 	}}
 	s.flagsWithPrecheck(status, func(_ *cobra.Command, args []string) error {
 		if !requestIDPattern.MatchString(args[0]) {
@@ -139,7 +143,11 @@ func (o *skillPush) run(path string) error {
 	}
 	if skillConflict(preview) {
 		if o.dry {
-			if err := writeJSON(preview); err != nil {
+			if o.json() {
+				if err := writeJSON(preview); err != nil {
+					return err
+				}
+			} else if err := renderSkillWriteResult(preview); err != nil {
 				return err
 			}
 		}
@@ -161,7 +169,10 @@ func (o *skillPush) run(path string) error {
 		}
 	}
 	if o.dry {
-		return writeJSON(preview)
+		if o.json() {
+			return writeJSON(preview)
+		}
+		return renderSkillWriteResult(preview)
 	}
 	if !o.yes {
 		if !isatty.IsTerminal(os.Stdin.Fd()) {
@@ -183,7 +194,10 @@ func (o *skillPush) run(path string) error {
 	if err != nil {
 		return err
 	}
-	return writeJSON(receipt)
+	if o.json() {
+		return writeJSON(receipt)
+	}
+	return renderSkillWriteResult(receipt)
 }
 
 func skillConflict(preview *api.PluginWriteResult) bool {
@@ -321,7 +335,63 @@ func skillDeleteCommand() *cobra.Command {
 		if result.Key != p.Key || result.DeletedVersion != *version {
 			return fmt.Errorf("skill deletion receipt mismatch")
 		}
-		return writeJSON(result)
+		if s.json() {
+			return writeJSON(result)
+		}
+		return renderSkillDeleteResult(result)
 	}
 	return cmd
+}
+
+func renderSkillWriteResult(r *api.PluginWriteResult) error {
+	table := tablewriter.NewTable(os.Stdout)
+	table.Header("FIELD", "VALUE")
+	rows := [][]string{
+		{"Request ID", r.RequestID},
+		{"Status", r.Status},
+		{"Dry Run", fmt.Sprint(r.DryRun)},
+		{"Source Kind", firstNonEmpty(r.SourceKind, "-")},
+	}
+	if r.Plugin != nil {
+		rows = append(rows,
+			[]string{"Plugin Key", r.Plugin.Key},
+			[]string{"Version", fmt.Sprint(r.Plugin.Version)},
+		)
+		if r.Plugin.Package != nil {
+			rows = append(rows, []string{"Manifest Digest", firstNonEmpty(r.Plugin.Package.ManifestDigest, "-")})
+		}
+	} else if r.Candidate != nil {
+		rows = append(rows,
+			[]string{"Candidate Name", firstNonEmpty(r.Candidate.Name, "-")},
+			[]string{"Manifest Digest", firstNonEmpty(r.Candidate.Package.ManifestDigest, "-")},
+			[]string{"Package Size", fmt.Sprint(r.Candidate.Size)},
+		)
+	}
+	rows = append(rows, []string{"Warnings", fmt.Sprint(len(r.Warnings))})
+	if skillConflict(r) {
+		rows = append(rows, []string{"Conflict", "yes"})
+	}
+	if err := table.Bulk(rows); err != nil {
+		return err
+	}
+	return table.Render()
+}
+
+func renderSkillDeleteResult(r *api.PluginDeleteResult) error {
+	table := tablewriter.NewTable(os.Stdout)
+	table.Header("FIELD", "VALUE")
+	unbound := "-"
+	if len(r.UnboundAgentKeys) > 0 {
+		unbound = strings.Join(r.UnboundAgentKeys, ", ")
+	}
+	rows := [][]string{
+		{"Plugin Key", r.Key},
+		{"Deleted Version", fmt.Sprint(r.DeletedVersion)},
+		{"Unbound Agents", fmt.Sprint(r.UnboundAgentCount)},
+		{"Unbound Keys", unbound},
+	}
+	if err := table.Bulk(rows); err != nil {
+		return err
+	}
+	return table.Render()
 }

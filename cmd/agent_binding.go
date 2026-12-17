@@ -3,7 +3,10 @@ package cmd
 
 import (
 	"fmt"
+	"os"
+	"strings"
 
+	"github.com/olekukonko/tablewriter"
 	"github.com/qfeius/makecli/internal/api"
 	"github.com/spf13/cobra"
 )
@@ -125,14 +128,20 @@ func bindingCommand(verb string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return writeJSON(a.Plugins)
+			if s.json() {
+				return writeJSON(a.Plugins)
+			}
+			return renderBindingList(a.Plugins)
 		}
 		if read {
 			b, err := c.ReadBinding(p.BindingTarget, verb == "verify")
 			if err != nil {
 				return err
 			}
-			return writeJSON(b)
+			if s.json() {
+				return writeJSON(b)
+			}
+			return renderBindingInfo(b)
 		}
 		p.RequestID = agentRequestID(p.RequestID)
 		if verb == "remove" {
@@ -163,4 +172,63 @@ func bindingCommand(verb string) *cobra.Command {
 		return s.show(c.PatchBinding(p))
 	}
 	return cmd
+}
+
+func renderBindingList(plugins []api.AgentPlugin) error {
+	if len(plugins) == 0 {
+		fmt.Println("No agent plugin bindings found.")
+		return nil
+	}
+	table := tablewriter.NewTable(os.Stdout)
+	table.Header("BINDING ID", "PLUGIN KEY", "ENABLED", "POLICY", "VERSION", "STATE")
+	for i := range plugins {
+		b := &plugins[i]
+		policy := firstNonEmpty(b.VersionPolicy, "-")
+		ver := "-"
+		switch {
+		case b.PluginVersion != nil:
+			ver = fmt.Sprint(*b.PluginVersion)
+		case b.ResolvedPluginVersion > 0:
+			ver = fmt.Sprint(b.ResolvedPluginVersion)
+		}
+		state := "-"
+		if b.BindingStatus != nil && b.BindingStatus.State != "" {
+			state = b.BindingStatus.State
+		}
+		if err := table.Append([]string{b.ID, b.PluginKey, fmt.Sprint(b.Enabled), policy, ver, state}); err != nil {
+			return err
+		}
+	}
+	return table.Render()
+}
+
+func renderBindingInfo(b *api.AgentPlugin) error {
+	table := tablewriter.NewTable(os.Stdout)
+	table.Header("FIELD", "VALUE")
+	ver := "-"
+	if b.PluginVersion != nil {
+		ver = fmt.Sprint(*b.PluginVersion)
+	}
+	resolved := "-"
+	if b.ResolvedPluginVersion > 0 {
+		resolved = fmt.Sprint(b.ResolvedPluginVersion)
+	}
+	rows := [][]string{
+		{"Binding ID", b.ID},
+		{"Plugin Key", b.PluginKey},
+		{"Enabled", fmt.Sprint(b.Enabled)},
+		{"Version Policy", firstNonEmpty(b.VersionPolicy, "-")},
+		{"Plugin Version", ver},
+		{"Resolved Version", resolved},
+	}
+	if b.BindingStatus != nil {
+		rows = append(rows, []string{"State", firstNonEmpty(b.BindingStatus.State, "-")})
+		if len(b.BindingStatus.Missing) > 0 {
+			rows = append(rows, []string{"Missing", strings.Join(b.BindingStatus.Missing, ", ")})
+		}
+	}
+	if err := table.Bulk(rows); err != nil {
+		return err
+	}
+	return table.Render()
 }
