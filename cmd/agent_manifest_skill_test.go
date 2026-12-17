@@ -726,6 +726,11 @@ func TestManifestLockConcurrentWritersAndCrashRecovery(t *testing.T) {
 		if merged.Stage != "skill_readback" || merged.RequestID == "" || merged.PluginKey != "skill_remote" || merged.Version != 1 || merged.ManifestDigest == "" {
 			t.Fatalf("missing readback recovery metadata (including manifestDigest): %+v", merged)
 		}
+		for _, field := range []string{merged.PluginKey, fmt.Sprintf("version=%d", merged.Version), merged.ManifestDigest, merged.RequestID} {
+			if !strings.Contains(err.Error(), field) {
+				t.Fatalf("terminal readback error missing %q: %v", field, err)
+			}
+		}
 	})
 }
 
@@ -1008,6 +1013,41 @@ func TestManifestLockGuardRejectsSymlinkAndHardlinkToDataFile(t *testing.T) {
 		err = l.remember("dev|https://example.invalid|t|beta", "second", skillLockEntry{"skill_second", 1, strings.Repeat("2", 64)})
 		if err == nil || !strings.Contains(err.Error(), "must not alias lock data file") {
 			t.Fatalf("expected hardlink alias rejection, got %v", err)
+		}
+	})
+
+	t.Run("replaceLockFileInRoot rejects swapped staging file identity and preserves original lock", func(t *testing.T) {
+		dir := t.TempDir()
+		orig := []byte(`{"version":1,"scopes":{}}`)
+		writeTestFile(t, filepath.Join(dir, "skills.lock.json"), orig)
+		pr, err := os.OpenRoot(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = pr.Close() }()
+
+		tmp, err := pr.OpenFile(".agent-skills-orig", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpInfo, err := tmp.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = tmp.Close()
+
+		// 在提交前把临时文件替换为不同 inode 对象。
+		if err := pr.Remove(".agent-skills-orig"); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(dir, ".agent-skills-orig"), []byte(`{"tampered":true}`))
+
+		if err := replaceLockFileInRoot(pr, ".agent-skills-orig", "skills.lock.json", tmpInfo); err == nil || !strings.Contains(err.Error(), "identity changed") {
+			t.Fatalf("expected staging identity mismatch error, got %v", err)
+		}
+		got, err := os.ReadFile(filepath.Join(dir, "skills.lock.json"))
+		if err != nil || !bytes.Equal(got, orig) {
+			t.Fatalf("original lock altered after rejected tampered temp file: %q %v", got, err)
 		}
 	})
 }

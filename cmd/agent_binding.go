@@ -78,46 +78,8 @@ func bindingCommand(verb string) *cobra.Command {
 		if err := validResourceKey(args[0]); err != nil {
 			return err
 		}
-		if f.Changed("config-json") {
-			var cfg map[string]any
-			if err := decodeJSONFlag("config-json", config, &cfg); err != nil {
-				return err
-			}
-			if cfg == nil {
-				return fmt.Errorf("--config-json requires an object")
-			}
-			if err := checkConfig(cfg); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	cmd.RunE = func(cmd *cobra.Command, args []string) error {
-		p.AppKey, p.AgentKey = s.app, args[0]
-		if err := validResourceKey(p.AgentKey); err != nil {
-			return err
-		}
-		c, err := newClientFromProfile()
-		if err != nil {
-			return err
-		}
-		if verb == "list" {
-			a, err := c.GetAgent(p.AgentKey, s.app)
-			if err != nil {
-				return err
-			}
-			return writeJSON(a.Plugins)
-		}
-		if read {
-			b, err := c.ReadBinding(p.BindingTarget, verb == "verify")
-			if err != nil {
-				return err
-			}
-			return writeJSON(b)
-		}
-		p.RequestID = agentRequestID(p.RequestID)
-		if verb == "remove" {
-			return s.show(c.DeleteBinding(p.BindingMutation))
+		if verb == "list" || read || verb == "remove" {
+			return nil
 		}
 		if f.Changed("config-json") {
 			var cfg map[string]any
@@ -146,6 +108,32 @@ func bindingCommand(verb string) *cobra.Command {
 		}
 		if verb == "update" && p.VersionPolicy == "" && p.Enabled == nil && p.Config == nil && p.PluginVersion == nil {
 			return fmt.Errorf("no binding changes supplied")
+		}
+		return nil
+	})
+	cmd.RunE = func(cmd *cobra.Command, args []string) error {
+		p.AppKey, p.AgentKey = s.app, args[0]
+		c, err := newClientFromProfile()
+		if err != nil {
+			return err
+		}
+		if verb == "list" {
+			a, err := c.GetAgent(p.AgentKey, s.app)
+			if err != nil {
+				return err
+			}
+			return writeJSON(a.Plugins)
+		}
+		if read {
+			b, err := c.ReadBinding(p.BindingTarget, verb == "verify")
+			if err != nil {
+				return err
+			}
+			return writeJSON(b)
+		}
+		p.RequestID = agentRequestID(p.RequestID)
+		if verb == "remove" {
+			return s.show(c.DeleteBinding(p.BindingMutation))
 		}
 		if p.PluginKey != "" {
 			a, err := c.GetAgent(p.AgentKey, s.app)

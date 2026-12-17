@@ -10,9 +10,12 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 )
+
+var transportEmbeddedURLRe = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^\s"'<>]+`)
 
 func (c *Client) doHTTP(req *http.Request) (*http.Response, error) {
 	if err := c.validateRequestURL(req.URL); err != nil {
@@ -231,10 +234,23 @@ func sanitizeRedirectErrText(err error) error {
 		return nil
 	}
 	msg := err.Error()
+	if strings.Contains(msg, "failed to parse Location header") {
+		return fmt.Errorf("refusing HTTP redirect with malformed Location header")
+	}
 	if strings.Contains(msg, "http redirect: redirects disabled to ") {
 		prefix, rawURL, ok := strings.Cut(msg, "http redirect: redirects disabled to ")
 		if ok {
 			return fmt.Errorf("%shttp redirect: redirects disabled to %s", prefix, sanitizeDebugURL(strings.TrimSpace(rawURL)))
+		}
+	}
+	if transportEmbeddedURLRe.MatchString(msg) {
+		scrubbed := transportEmbeddedURLRe.ReplaceAllStringFunc(msg, func(raw string) string {
+			trimmed := strings.TrimRight(raw, ".,;)]}")
+			suffix := raw[len(trimmed):]
+			return sanitizeDebugURL(trimmed) + suffix
+		})
+		if scrubbed != msg {
+			return fmt.Errorf("%s", scrubbed)
 		}
 	}
 	return err
@@ -280,10 +296,10 @@ func sanitizeDebugURL(raw string) string {
 }
 
 func isSensitiveQueryParam(name string) bool {
-	lower := strings.ToLower(strings.TrimSpace(name))
-	switch lower {
-	case "token", "access_token", "refresh_token", "id_token", "code", "state", "secret", "password", "passwd", "api_key", "apikey", "key", "auth", "authorization", "cookie", "signature", "sig":
+	norm := strings.NewReplacer("-", "", "_", "").Replace(strings.ToLower(strings.TrimSpace(name)))
+	switch norm {
+	case "token", "accesstoken", "refreshtoken", "idtoken", "authtoken", "apitoken", "code", "state", "secret", "clientsecret", "appsecret", "password", "passwd", "apikey", "key", "auth", "authorization", "cookie", "signature", "sig":
 		return true
 	}
-	return strings.Contains(lower, "token") || strings.Contains(lower, "secret") || strings.Contains(lower, "password")
+	return strings.Contains(norm, "token") || strings.Contains(norm, "secret") || strings.Contains(norm, "password") || strings.Contains(norm, "apikey")
 }

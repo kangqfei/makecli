@@ -128,9 +128,12 @@ func (c *Client) OCR(filename string, content io.Reader, opts OCROptions) (map[s
 		headers = append(headers, [2]string{"X-Make-App-Key", c.appKey})
 	}
 
+	if err := ValidateServerURL(c.baseURL); err != nil {
+		return nil, fmt.Errorf("请求失败: invalid server base URL: %w", err)
+	}
 	req, err := http.NewRequest(http.MethodPost, endpoint, &buf)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("请求失败: %w", SanitizeTransportError(err))
 	}
 	if err := c.validateRequestURL(req.URL); err != nil {
 		return nil, fmt.Errorf("请求失败: %w", err)

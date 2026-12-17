@@ -11,6 +11,10 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// agentAfterValidation 由 Execute 注入，在本地预检通过后才启动版本更新检查，
+// 避免本地非法参数或含明文凭据的命令提前触发任何网络请求。
+var agentAfterValidation func(string)
+
 func addAgentTarget(cmd *cobra.Command, app *string) {
 	addAgentTargetPrecheck(cmd, app, nil)
 }
@@ -20,6 +24,12 @@ func addAgentTargetPrecheck(cmd *cobra.Command, app *string, precheck func(*cobr
 	f.StringVar(app, "app", "", "actual environment app key (otherwise use apps/dsl/app.yaml)")
 	role := f.String("appRole", api.RoleBeta, "project environment beta|prod, or check the explicit --app role")
 	cmd.PreRunE = func(cmd *cobra.Command, args []string) error {
+		if err := cmd.ValidateRequiredFlags(); err != nil {
+			return err
+		}
+		if err := cmd.ValidateFlagGroups(); err != nil {
+			return err
+		}
 		if *role != api.RoleBeta && *role != api.RoleProd {
 			return fmt.Errorf("--appRole must be beta or prod")
 		}
@@ -44,11 +54,14 @@ func addAgentTargetPrecheck(cmd *cobra.Command, app *string, precheck func(*cobr
 				return err
 			}
 		}
-		// 纯本地输入/凭据/文件检查必须在任何 Meta 远端应用解析之前执行，确保违规输入零网络请求。
+		// 纯本地输入/凭据/文件检查必须在任何 Meta 远端应用解析与版本更新检查之前执行，确保违规输入零网络请求。
 		if precheck != nil {
 			if err := precheck(cmd, args); err != nil {
 				return err
 			}
+		}
+		if agentAfterValidation != nil {
+			agentAfterValidation("agent")
 		}
 		explicit := f.Changed("app")
 		if explicit {

@@ -26,49 +26,12 @@ func newAgentUpdateCmd() *cobra.Command {
 	addAgentMutationFlags(cmd, &req.ExpectedConfigVersionID, &req.RequestID, &req.DryRun)
 	cmd.MarkFlagsMutuallyExclusive("description", "clear-description")
 	cmd.MarkFlagsMutuallyExclusive("prompt", "prompt-file", "clear-prompt")
+	var preparedModelOnly bool
 	s.flagsWithPrecheck(cmd, func(cmd *cobra.Command, args []string) error {
 		if err := validResourceKey(args[0]); err != nil {
 			return err
 		}
-		changed := cmd.Flags().Changed
-		if changed("prompt-file") {
-			if _, err := readPromptFile(*file); err != nil {
-				return fmt.Errorf("--prompt-file: %w", err)
-			}
-		} else if changed("prompt") {
-			if err := validatePromptText("--prompt", *prompt); err != nil {
-				return err
-			}
-		}
-		if changed("model") {
-			if err := rejectSecretText("--model", *model); err != nil {
-				return err
-			}
-		}
-		if changed("status") && *status != "enabled" && *status != "disabled" {
-			return fmt.Errorf("--status must be enabled or disabled")
-		}
-		if changed("plugins-json") {
-			var list []api.PluginBindingWrite
-			if err := decodeJSONFlag("plugins-json", *plugins, &list); err != nil {
-				return err
-			}
-			if list == nil {
-				return fmt.Errorf("--plugins-json must be an array")
-			}
-			for i := range list {
-				if err := validatePluginInput(list[i].CreateAgentPlugin); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	})
-	cmd.RunE = func(cmd *cobra.Command, args []string) error {
-		if err := validResourceKey(args[0]); err != nil {
-			return err
-		}
-		req.AppKey, req.Key = s.app, args[0]
+		req.Key = args[0]
 		changed := cmd.Flags().Changed
 		if changed("name") {
 			req.Name = name
@@ -116,9 +79,23 @@ func newAgentUpdateCmd() *cobra.Command {
 		}
 		fields := req.Name != nil || req.Description != nil || req.Prompt != nil || req.RuntimeKey != nil || req.Status != nil || req.Plugins != nil
 		if changed("model") {
+			if err := rejectSecretText("--model", *model); err != nil {
+				return err
+			}
 			if fields {
 				return fmt.Errorf("use --model alone or agent binding update for make_model")
 			}
+			preparedModelOnly = true
+			return nil
+		}
+		if !fields {
+			return fmt.Errorf("specify at least one field to update")
+		}
+		return nil
+	})
+	cmd.RunE = func(cmd *cobra.Command, args []string) error {
+		req.AppKey, req.Key = s.app, args[0]
+		if preparedModelOnly {
 			c, a, err := s.agent(req.Key)
 			if err != nil {
 				return err
@@ -147,9 +124,6 @@ func newAgentUpdateCmd() *cobra.Command {
 				return err
 			}
 			return s.show(c.PatchBinding(patch))
-		}
-		if !fields {
-			return fmt.Errorf("specify at least one field to update")
 		}
 		client, err := newClientFromProfile()
 		if err != nil {

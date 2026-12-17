@@ -44,9 +44,6 @@ func newAgentSkillCmd() *cobra.Command {
 	}})
 	var s agentScope
 	status := &cobra.Command{Use: "status <requestId>", Short: "Read a published Skill receipt", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
-		if !requestIDPattern.MatchString(args[0]) {
-			return fmt.Errorf("invalid requestId")
-		}
 		c, err := newClientFromProfile()
 		if err != nil {
 			return err
@@ -57,24 +54,36 @@ func newAgentSkillCmd() *cobra.Command {
 		}
 		return writeJSON(r)
 	}}
-	s.flags(status)
+	s.flagsWithPrecheck(status, func(_ *cobra.Command, args []string) error {
+		if !requestIDPattern.MatchString(args[0]) {
+			return fmt.Errorf("invalid requestId")
+		}
+		return nil
+	})
 	group.AddCommand(status)
 	return group
 }
 
 type skillPush struct {
 	agentScope
-	key, id  string
-	version  int
-	dry, yes bool
+	key, id        string
+	version        int
+	dry, yes       bool
+	prepared       bool
+	preparedSource api.PluginSource
+	preparedFiles  []string
 }
 
 func skillPushCommand() *cobra.Command {
 	var o skillPush
 	cmd := &cobra.Command{Use: "push <path>", Short: "Preview then publish a directory or replace SKILL.md", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error { return o.run(args[0]) }}
 	o.flagsWithPrecheck(cmd, func(_ *cobra.Command, args []string) error {
-		_, _, err := skillSource(args[0])
-		return err
+		src, files, err := skillSource(args[0])
+		if err != nil {
+			return err
+		}
+		o.preparedSource, o.preparedFiles, o.prepared = src, files, true
+		return nil
 	})
 	f := cmd.Flags()
 	f.StringVar(&o.key, "key", "", "update this Skill instead of creating one")
@@ -89,9 +98,16 @@ func skillPushCommand() *cobra.Command {
 var digestPattern = regexp.MustCompile("^[0-9a-f]{64}$")
 
 func (o *skillPush) run(path string) error {
-	source, files, err := skillSource(path)
-	if err != nil {
-		return err
+	var source api.PluginSource
+	var files []string
+	if o.prepared {
+		source, files = o.preparedSource, o.preparedFiles
+	} else {
+		var err error
+		source, files, err = skillSource(path)
+		if err != nil {
+			return err
+		}
 	}
 	if source.Kind == "markdown_upload" {
 		fmt.Fprintln(os.Stderr, "Markdown upload replaces only SKILL.md. Other package files are preserved.")
@@ -210,7 +226,7 @@ func publishSkill(c *api.Client, req api.PluginWrite) (*api.PluginWriteResult, e
 			PluginKey:      saved.Plugin.Key,
 			Version:        saved.Plugin.Version,
 			ManifestDigest: req.Source.ExpectedManifestDigest,
-			Message:        fmt.Sprintf("publication submitted, check skill status %s", req.RequestID),
+			Message:        fmt.Sprintf("publication submitted (pluginKey=%s version=%d manifestDigest=%s requestId=%s), check skill status %s", saved.Plugin.Key, saved.Plugin.Version, req.Source.ExpectedManifestDigest, req.RequestID, req.RequestID),
 			Err:            err,
 		}
 	}
@@ -222,7 +238,7 @@ func publishSkill(c *api.Client, req api.PluginWrite) (*api.PluginWriteResult, e
 			PluginKey:      saved.Plugin.Key,
 			Version:        saved.Plugin.Version,
 			ManifestDigest: req.Source.ExpectedManifestDigest,
-			Message:        fmt.Sprintf("skill readback mismatch, check skill status %s", req.RequestID),
+			Message:        fmt.Sprintf("skill readback mismatch (pluginKey=%s version=%d manifestDigest=%s requestId=%s), check skill status %s", saved.Plugin.Key, saved.Plugin.Version, req.Source.ExpectedManifestDigest, req.RequestID, req.RequestID),
 		}
 	}
 	return receipt, nil

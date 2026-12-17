@@ -332,10 +332,25 @@ func archiveSkill(root *os.Root, lockFile string) (api.PluginSource, []string, e
 }
 
 func isExcludedSkillLockPath(name, lockEntry string) bool {
-	if name == ".make/agent-skills.lock.json" || name == ".make/agent-skills.lock.json.lock" {
+	if name == ".make/agent-skills.lock.json" || name == ".make/agent-skills.lock.json.lock" ||
+		(strings.HasPrefix(name, ".make/.agent-skills-") && !strings.Contains(strings.TrimPrefix(name, ".make/"), "/")) {
 		return true
 	}
-	return lockEntry != "" && (name == lockEntry || name == lockEntry+".lock")
+	if lockEntry == "" {
+		return false
+	}
+	if name == lockEntry || name == lockEntry+".lock" {
+		return true
+	}
+	// 自定义锁文件位于包内时，同时排除其所在目录由锁原子写入生成的临时文件 .agent-skills-*。
+	lockDir := ""
+	if idx := strings.LastIndex(lockEntry, "/"); idx >= 0 {
+		lockDir = lockEntry[:idx+1]
+	}
+	if strings.HasPrefix(name, lockDir+".agent-skills-") && !strings.Contains(strings.TrimPrefix(name, lockDir), "/") {
+		return true
+	}
+	return false
 }
 
 func writeNewFile(path string, data []byte) error {

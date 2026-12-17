@@ -740,6 +740,10 @@ func (c *Client) requestContext(ctx context.Context, method, target, path string
 	if body != nil {
 		payload = bytes.NewReader(data)
 	}
+	// 在构造 HTTP 请求前先校验基址，避免畸形或带敏感参数的基址触发 net/http 原始 URL 回显。
+	if err := ValidateServerURL(c.baseURL); err != nil {
+		return fmt.Errorf("请求失败: invalid server base URL: %w", err)
+	}
 	// Agent 以实际应用键定位，不继承 Meta 的 appRole 查询参数。
 	var fullURL string
 	if agent {
@@ -749,7 +753,7 @@ func (c *Client) requestContext(ctx context.Context, method, target, path string
 	}
 	req, err := http.NewRequestWithContext(ctx, method, fullURL, payload)
 	if err != nil {
-		return err
+		return fmt.Errorf("请求失败: %w", SanitizeTransportError(err))
 	}
 	if err := c.validateRequestURL(req.URL); err != nil {
 		return fmt.Errorf("请求失败: %w", err)

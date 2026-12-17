@@ -204,9 +204,18 @@ func (l *skillLock) remember(scope, key string, entry skillLockEntry) error {
 	if err != nil {
 		return err
 	}
+	tmpInfo, statErr := tmp.Stat()
+	if statErr != nil {
+		_ = tmp.Close()
+		_ = parentRoot.Remove(tmpName)
+		return statErr
+	}
 	removeTmp := true
 	defer func() {
-		if removeTmp {
+		if !removeTmp {
+			return
+		}
+		if cur, err := parentRoot.Lstat(tmpName); err == nil && os.SameFile(tmpInfo, cur) {
 			_ = parentRoot.Remove(tmpName)
 		}
 	}()
@@ -218,7 +227,7 @@ func (l *skillLock) remember(scope, key string, entry skillLockEntry) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	if err := replaceLockFileInRoot(parentRoot, tmpName, baseName); err != nil {
+	if err := replaceLockFileInRoot(parentRoot, tmpName, baseName, tmpInfo); err != nil {
 		return err
 	}
 	removeTmp = false
@@ -235,9 +244,9 @@ func (l *skillLock) remember(scope, key string, entry skillLockEntry) error {
 	return nil
 }
 
-// replaceLockFileInRoot 锚定在 parentRoot 上执行原子替换，避免绝对路径重解析竞态；
+// replaceLockFileInRoot 锚定在 parentRoot 上并在每次尝试前核验临时文件对象身份，再执行原子替换；
 // Windows 上若短暂命中共享冲突做有界重试。
-func replaceLockFileInRoot(parentRoot *os.Root, tmpName, targetName string) error {
+func replaceLockFileInRoot(parentRoot *os.Root, tmpName, targetName string, expectedTmpInfo os.FileInfo) error {
 	attempts := 1
 	if runtime.GOOS == "windows" {
 		attempts = 10
@@ -246,6 +255,10 @@ func replaceLockFileInRoot(parentRoot *os.Root, tmpName, targetName string) erro
 	for i := range attempts {
 		if i > 0 {
 			time.Sleep(15 * time.Millisecond)
+		}
+		curTmp, lErr := parentRoot.Lstat(tmpName)
+		if lErr != nil || !curTmp.Mode().IsRegular() || !os.SameFile(expectedTmpInfo, curTmp) {
+			return fmt.Errorf("skill lock staging file %q identity changed before commit", tmpName)
 		}
 		err = parentRoot.Rename(tmpName, targetName)
 		if err == nil {

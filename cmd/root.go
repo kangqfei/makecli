@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/qfeius/makecli/internal/config"
 	"github.com/qfeius/makecli/internal/notifier"
@@ -126,7 +127,14 @@ func Execute(version, buildDate string) error {
 	rootCmd.AddCommand(newLoginCmd())
 	rootCmd.AddCommand(newWhoamiCmd())
 	var n *notifier.Notifier
-	manifests := manifestOptions{afterValidation: func(name string) { n = notifier.Start(name) }}
+	var notifyOnce sync.Once
+	startNotifier := func(name string) {
+		notifyOnce.Do(func() { n = notifier.Start(name) })
+	}
+	manifests := manifestOptions{afterValidation: startNotifier}
+	prevAgentAfter := agentAfterValidation
+	agentAfterValidation = startNotifier
+	defer func() { agentAfterValidation = prevAgentAfter }()
 	rootCmd.AddCommand(manifests.applyCmd())
 	rootCmd.AddCommand(newAppCmd())
 	rootCmd.AddCommand(newLogsCmd())
@@ -142,8 +150,8 @@ func Execute(version, buildDate string) error {
 	rootCmd.AddCommand(newIntegrationCmd())
 	rootCmd.InitDefaultCompletionCmd(os.Args[1:]...)
 	installGroupValidation(rootCmd)
-	if name := commandName(rootCmd, os.Args[1:]); name != "apply" && name != "diff" {
-		n = notifier.Start(name)
+	if name := commandName(rootCmd, os.Args[1:]); name != "apply" && name != "diff" && name != "agent" {
+		startNotifier(name)
 	}
 	err := rootCmd.Execute()
 	reportExecuteError(os.Stderr, err)

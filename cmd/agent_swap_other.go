@@ -4,6 +4,6 @@ package cmd
 
 import "os"
 
-func swapSkillDirAt(parentRoot *os.Root, stageName, destName string) error {
-	return swapSkillDirFallbackAt(parentRoot, stageName, destName)
+func swapSkillDirAt(parentRoot *os.Root, stageName, destName string, force bool, expectedDestInfo os.FileInfo) (bool, error) {
+	return false, swapSkillDirFallbackAt(parentRoot, stageName, destName, force, expectedDestInfo)
 }

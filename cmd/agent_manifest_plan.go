@@ -78,14 +78,8 @@ func reconcileAgent(c *api.Client, lock *skillLock, target *manifestTarget, a *a
 
 func confirmAgentAbsent(c *api.Client, appKey, agentKey string) error {
 	filter := fmt.Sprintf("appKey == %s && key == %s", celString(appKey), celString(agentKey))
-	items, _, err := c.ForApp(appKey).ListAgents(1, 20, filter)
-	if err != nil {
+	if err := c.ConfirmAgentAbsent(appKey, agentKey, filter); err != nil {
 		return fmt.Errorf("cannot confirm agent %q absence in %q before creation: %w", agentKey, appKey, err)
-	}
-	for i := range items {
-		if items[i].Key == agentKey && items[i].AppKey == appKey {
-			return fmt.Errorf("agent %q exists in ListAgents despite GetAgent 404; refusing to create", agentKey)
-		}
 	}
 	return nil
 }
@@ -177,6 +171,11 @@ func createFromManifest(a *agentManifest, app string, plugins []manifestBinding)
 	}
 	if len(req.Plugins) > 32 {
 		return req, fmt.Errorf("AgentCreate supports at most 32 bindings")
+	}
+	for i := range req.Plugins {
+		if err := validatePluginInput(req.Plugins[i]); err != nil {
+			return req, err
+		}
 	}
 	return req, nil
 }

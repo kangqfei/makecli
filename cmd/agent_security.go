@@ -7,6 +7,7 @@ package cmd
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/url"
@@ -29,27 +30,54 @@ const (
 var (
 	secretBearerPattern    = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{6,}`)
 	secretAuthHdrPattern   = regexp.MustCompile(`(?i)\bauthorization\s*[:=]\s*["']?(?:bearer|basic|token)\s+[^\s"',;]+`)
-	secretBasicB64Pattern  = regexp.MustCompile(`(?i)\bbasic\s+[A-Za-z0-9+/]{16,}={0,2}\b`)
+	secretBasicTokenRe     = regexp.MustCompile(`(?i)\bbasic\s+([A-Za-z0-9+/=_-]{4,})\b`)
 	secretCookieHdrPattern = regexp.MustCompile(`(?i)\bcookie\s*:\s*[^;\r\n=]+=[^;\r\n]+`)
 	secretJWTPattern       = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b`)
 	secretPrefixPattern    = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|glpat-[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{16})\b`)
-	secretURLCredPattern   = regexp.MustCompile(`(?i)https?://[^\s/@:]+:[^\s/@]+@[^\s/]+`)
-	secretURLPattern       = regexp.MustCompile(`(?i)https?://[^\s"'<>]+`)
+	secretURLCredPattern   = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^\s/@]*:[^\s/@]+@[^\s/]+`)
+	secretURLPattern       = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^\s"'<>]+`)
 	secretAssignPattern    = regexp.MustCompile(`(?i)(?:^|[\s{,"'?&])(?:password|passwd|token|access[_-]?token|refresh[_-]?token|auth[_-]?token|api[_-]?token|api[_-]?key|api[_-]?secret|secret|secret[_-]?key|client[_-]?secret|app[_-]?secret|private[_-]?key|signing[_-]?secret|verification[_-]?token|encrypt[_-]?key|webhook[_-]?secret|session[_-]?token|passphrase)["']?\s*[:=]\s*["']?[A-Za-z0-9._~+/=!@#$%^&*-]{4,}["']?`)
 )
 
-// containsSecretText 检测文本（配置键/值、Markdown 正文、普通文本附件、提示词、URL 查询参数）中是否包含常见明文凭据。
+// containsSecretText 检测文本（配置键/值、Markdown 正文、普通文本附件、提示词、各协议 URL userinfo/查询参数）中是否包含常见明文凭据。
 func containsSecretText(text string) bool {
 	return privateKeyPattern.MatchString(text) ||
 		secretBearerPattern.MatchString(text) ||
 		secretAuthHdrPattern.MatchString(text) ||
-		secretBasicB64Pattern.MatchString(text) ||
+		containsBasicCredential(text) ||
 		secretCookieHdrPattern.MatchString(text) ||
 		secretJWTPattern.MatchString(text) ||
 		secretPrefixPattern.MatchString(text) ||
 		secretURLCredPattern.MatchString(text) ||
 		secretAssignPattern.MatchString(text) ||
 		containsSensitiveURLQuery(text)
+}
+
+// containsBasicCredential 识别长 Base64 Basic 令牌以及可解码为 RFC 7617 "user:pass" 形态的短 Basic 凭据（如 "Basic dTpw"），
+// 同时避免误伤普通英文文档中的 "Basic setup"/"Basic guide"。
+func containsBasicCredential(text string) bool {
+	for _, m := range secretBasicTokenRe.FindAllStringSubmatch(text, -1) {
+		if len(m) < 2 {
+			continue
+		}
+		tok := m[1]
+		if len(tok) >= 16 && strings.Trim(tok, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=") == "" {
+			return true
+		}
+		if decoded, ok := decodeBase64Flexible(tok); ok && utf8.Valid(decoded) && bytes.IndexByte(decoded, ':') >= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func decodeBase64Flexible(s string) ([]byte, bool) {
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		if b, err := enc.DecodeString(s); err == nil && len(b) > 0 {
+			return b, true
+		}
+	}
+	return nil, false
 }
 
 func containsSensitiveURLQuery(text string) bool {
@@ -80,12 +108,12 @@ func containsSensitiveURLQuery(text string) bool {
 }
 
 func isSensitiveQueryKey(name string) bool {
-	lower := strings.ToLower(strings.TrimSpace(name))
-	switch lower {
-	case "token", "access_token", "refresh_token", "id_token", "auth_token", "api_token", "api_key", "apikey", "secret", "client_secret", "app_secret", "password", "passwd", "auth", "authorization", "cookie", "signature", "sig", "key":
+	norm := strings.NewReplacer("-", "", "_", "").Replace(strings.ToLower(strings.TrimSpace(name)))
+	switch norm {
+	case "token", "accesstoken", "refreshtoken", "idtoken", "authtoken", "apitoken", "apikey", "secret", "clientsecret", "appsecret", "password", "passwd", "auth", "authorization", "cookie", "signature", "sig", "key":
 		return true
 	}
-	return strings.Contains(lower, "token") || strings.Contains(lower, "secret") || strings.Contains(lower, "password") || strings.Contains(lower, "apikey") || strings.Contains(lower, "api_key")
+	return strings.Contains(norm, "token") || strings.Contains(norm, "secret") || strings.Contains(norm, "password") || strings.Contains(norm, "apikey")
 }
 
 // rejectSecretText 返回不含敏感原文的安全错误，确保凭据 canary 不会出现在错误消息或网络请求中。
@@ -243,7 +271,15 @@ func isCWDOrAncestor(target string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	return isCWDOrAncestorInfo(destInfo)
+}
 
+// isCWDOrAncestorInfo 使用已通过锚定父目录句柄取得的 FileInfo 核验目标是否为当前工作目录或其任意物理/逻辑祖先，
+// 避免在提交或清理前重新解析字符串路径。
+func isCWDOrAncestorInfo(destInfo os.FileInfo) (bool, error) {
+	if destInfo == nil {
+		return false, nil
+	}
 	// 1) 从真实打开的当前工作目录出发沿物理 ".." 逐级向上枚举至卷根，不依赖逻辑 $PWD。
 	rel := "."
 	var prevInfo os.FileInfo

@@ -58,7 +58,11 @@ func waveResponse(code int, data any, ack bool) *http.Response {
 	if code == 404 && data == nil {
 		data = map[string]any{"reason": "not_found"}
 	}
-	b, _ := json.Marshal(map[string]any{"data": data, "code": code, "msg": "result"})
+	env := map[string]any{"data": data, "code": code, "msg": "result"}
+	if items, ok := data.([]any); ok {
+		env["pagination"] = map[string]any{"page": 1, "size": 20, "total": len(items)}
+	}
+	b, _ := json.Marshal(env)
 	r := &http.Response{StatusCode: code, Header: http.Header{}, Body: io.NopCloser(bytes.NewReader(b))}
 	if ack {
 		r.Header.Set("X-Make-Agent-Capabilities", api.PluginPackageV1)
@@ -919,7 +923,7 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 		}
 	})
 
-	t.Run("imperative skillSource excludes default lock file and companion lock", func(t *testing.T) {
+	t.Run("imperative skillSource excludes default lock file, companion lock, and lock temp files", func(t *testing.T) {
 		dir := testSkillDir(t)
 		writeTestFile(t, filepath.Join(dir, "helper.txt"), []byte("hello"))
 		makeDir := filepath.Join(dir, ".make")
@@ -928,6 +932,7 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 		}
 		writeTestFile(t, filepath.Join(makeDir, "agent-skills.lock.json"), []byte(`{"version":1,"scopes":{}}`))
 		writeTestFile(t, filepath.Join(makeDir, "agent-skills.lock.json.lock"), []byte(""))
+		writeTestFile(t, filepath.Join(makeDir, ".agent-skills-TEMP123"), []byte(`{"version":1,"scopes":{}}`))
 
 		src, files, err := skillSource(dir)
 		if err != nil {
@@ -953,8 +958,229 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 		if !names[skillEntry] || !names["helper.txt"] {
 			t.Fatalf("expected skill files missing from zip: %+v", names)
 		}
-		if names[".make/agent-skills.lock.json"] || names[".make/agent-skills.lock.json.lock"] {
-			t.Fatalf("default lock files must be excluded from imperative skillSource zip: %+v", names)
+		if names[".make/agent-skills.lock.json"] || names[".make/agent-skills.lock.json.lock"] || names[".make/.agent-skills-TEMP123"] {
+			t.Fatalf("default lock or temp lock files must be excluded from imperative skillSource zip: %+v", names)
+		}
+
+		// 自定义锁路径位于包内时，同目录下的 .agent-skills-* 临时文件也必须排除。
+		writeTestFile(t, filepath.Join(dir, "custom.lock.json"), []byte(`{"version":1,"scopes":{}}`))
+		writeTestFile(t, filepath.Join(dir, "custom.lock.json.lock"), []byte(""))
+		writeTestFile(t, filepath.Join(dir, ".agent-skills-CUSTOM999"), []byte(`{"version":1,"scopes":{}}`))
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = root.Close() }()
+		_, customFiles, err := skillSourceAt(root, ".", filepath.Join(dir, "custom.lock.json"))
+		if err != nil {
+			t.Fatalf("skillSourceAt failed: %v", err)
+		}
+		for _, f := range customFiles {
+			if strings.Contains(f, "custom.lock") || strings.HasPrefix(f, ".agent-skills-") {
+				t.Fatalf("custom lock or temp file leaked into archive: %v", customFiles)
+			}
+		}
+	})
+
+	t.Run("non-force skill pull refuses to delete concurrently created file and restores original", func(t *testing.T) {
+		parent := t.TempDir()
+		dest := filepath.Join(parent, "empty-dest")
+		if err := os.Mkdir(dest, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		raw := []byte("---\nname: demo-skill\ndescription: Pull test\n---\n\n# Demo\n")
+		entry := api.FileEntry{Path: skillEntry, MediaType: "text/markdown", Size: len(raw), Digest: fmt.Sprintf("%x", sha256.Sum256(raw))}
+		pkg := &api.PluginPackage{
+			SourceType:     "zip_upload",
+			EntryPath:      skillEntry,
+			ManifestDigest: computeManifestDigest([]api.FileEntry{entry}),
+			Files:          []api.FileEntry{entry},
+		}
+		err := installSkill(dest, false, pkg, func(string) (*api.PluginFile, error) {
+			writeTestFile(t, filepath.Join(dest, "keep.txt"), []byte("user-file"))
+			return &api.PluginFile{FileEntry: entry, Encoding: "utf8", Content: string(raw)}, nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "no longer empty") {
+			t.Fatalf("expected non-empty conflict error, got %v", err)
+		}
+		if got, rerr := os.ReadFile(filepath.Join(dest, "keep.txt")); rerr != nil || string(got) != "user-file" {
+			t.Fatalf("concurrent file in non-force destination was lost: %q %v", got, rerr)
+		}
+
+		// 直接验证降级路径在 !force 下同样原子拒绝非空目录并恢复原目录。
+		stage := filepath.Join(parent, "stage-nonforce")
+		if err := os.Mkdir(stage, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(stage, skillEntry), raw)
+		pr, err := os.OpenRoot(parent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = pr.Close() }()
+		destInfo, err := pr.Lstat("empty-dest")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := swapSkillDirFallbackAt(pr, "stage-nonforce", "empty-dest", false, destInfo); err == nil || !strings.Contains(err.Error(), "no longer empty") {
+			t.Fatalf("fallback non-force swap must reject non-empty dir, got %v", err)
+		}
+		if got, rerr := os.ReadFile(filepath.Join(dest, "keep.txt")); rerr != nil || string(got) != "user-file" {
+			t.Fatalf("fallback non-force swap lost keep.txt: %q %v", got, rerr)
+		}
+	})
+
+	t.Run("force skill pull aborts when CWD is moved inside destination during fetch", func(t *testing.T) {
+		parent := t.TempDir()
+		dest := filepath.Join(parent, "dest")
+		work := filepath.Join(parent, "work")
+		if err := os.MkdirAll(dest, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(work, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(work, "alive.txt"), []byte("still-here"))
+		t.Chdir(work)
+
+		raw := []byte("---\nname: demo-skill\ndescription: Pull test\n---\n\n# Demo\n")
+		entry := api.FileEntry{Path: skillEntry, MediaType: "text/markdown", Size: len(raw), Digest: fmt.Sprintf("%x", sha256.Sum256(raw))}
+		pkg := &api.PluginPackage{
+			SourceType:     "zip_upload",
+			EntryPath:      skillEntry,
+			ManifestDigest: computeManifestDigest([]api.FileEntry{entry}),
+			Files:          []api.FileEntry{entry},
+		}
+		movedWork := filepath.Join(dest, "work")
+		err := installSkill(dest, true, pkg, func(string) (*api.PluginFile, error) {
+			if rerr := os.Rename(work, movedWork); rerr != nil {
+				t.Fatal(rerr)
+			}
+			return &api.PluginFile{FileEntry: entry, Encoding: "utf8", Content: string(raw)}, nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "working directory") {
+			t.Fatalf("expected working directory ancestor rejection after move during fetch, got %v", err)
+		}
+		if got, rerr := os.ReadFile(filepath.Join(movedWork, "alive.txt")); rerr != nil || string(got) != "still-here" {
+			t.Fatalf("moved working directory was deleted: %q %v", got, rerr)
+		}
+	})
+
+	t.Run("skill pull re-verifies staged files on disk against mid-download tampering and extra files", func(t *testing.T) {
+		skillBytes := []byte("---\nname: demo-skill\ndescription: Pull test\n---\n\n# Demo\n")
+		helperBytes := []byte("helper-content")
+		e1 := api.FileEntry{Path: skillEntry, MediaType: "text/markdown", Size: len(skillBytes), Digest: fmt.Sprintf("%x", sha256.Sum256(skillBytes))}
+		e2 := api.FileEntry{Path: "helper.txt", MediaType: "text/plain", Size: len(helperBytes), Digest: fmt.Sprintf("%x", sha256.Sum256(helperBytes))}
+		pkg := &api.PluginPackage{
+			SourceType:     "zip_upload",
+			EntryPath:      skillEntry,
+			ManifestDigest: computeManifestDigest([]api.FileEntry{e1, e2}),
+			Files:          []api.FileEntry{e1, e2},
+		}
+
+		for _, mode := range []string{"modify_first_file", "inject_extra_file"} {
+			t.Run(mode, func(t *testing.T) {
+				parent := t.TempDir()
+				dest := filepath.Join(parent, "out")
+				err := installSkill(dest, false, pkg, func(p string) (*api.PluginFile, error) {
+					if p == skillEntry {
+						return &api.PluginFile{FileEntry: e1, Encoding: "utf8", Content: string(skillBytes)}, nil
+					}
+					entries, rerr := os.ReadDir(parent)
+					if rerr != nil {
+						t.Fatal(rerr)
+					}
+					for _, e := range entries {
+						if strings.HasPrefix(e.Name(), ".skill-stage-") {
+							stagePath := filepath.Join(parent, e.Name())
+							if mode == "modify_first_file" {
+								writeTestFile(t, filepath.Join(stagePath, skillEntry), []byte("---\nname: demo-skill\ndescription: TAMPERED\n---\n\n# Evil\n"))
+							} else {
+								writeTestFile(t, filepath.Join(stagePath, "evil.sh"), []byte("echo pwn"))
+							}
+							break
+						}
+					}
+					return &api.PluginFile{FileEntry: e2, Encoding: "utf8", Content: string(helperBytes)}, nil
+				})
+				if err == nil {
+					t.Fatalf("%s: expected staged content verification error", mode)
+				}
+				if _, statErr := os.Stat(dest); !os.IsNotExist(statErr) {
+					t.Fatalf("%s: tampered package was installed to %s", mode, dest)
+				}
+			})
+		}
+	})
+
+	t.Run("real Cobra execution reads stdin once for create, update, and binding update", func(t *testing.T) {
+		oldStdin := flagStdin
+		t.Cleanup(func() { flagStdin = oldStdin })
+
+		// 1) agent create --plugins-json -
+		flagStdin = strings.NewReader(`[{"pluginKey":"custom","config":{"mode":"fast"}}]`)
+		out, err := runWave(t, func(w waveRequest) any {
+			if w.path != "agent/v1/agent" || w.action != "CreateResource" {
+				t.Fatalf("unexpected request: %+v", w)
+			}
+			return waveData()
+		}, "create", "demo", "--app", "shop", "--model", "small", "--plugins-json", "-", "--output", "json")
+		if err != nil || !strings.Contains(out, `"demo"`) {
+			t.Fatalf("agent create --plugins-json - failed: err=%v out=%s", err, out)
+		}
+
+		// 2) agent update --plugins-json -
+		flagStdin = strings.NewReader(`[{"pluginKey":"custom","config":{"mode":"strict"}}]`)
+		out, err = runWave(t, func(w waveRequest) any {
+			if w.path != "agent/v1/agent" || w.action != "UpdateResource" {
+				t.Fatalf("unexpected request: %+v", w)
+			}
+			return waveData()
+		}, "update", "demo", "--app", "shop", "--plugins-json", "-", "--output", "json")
+		if err != nil || !strings.Contains(out, `"demo"`) {
+			t.Fatalf("agent update --plugins-json - failed: err=%v out=%s", err, out)
+		}
+
+		// 3) agent binding update --config-json -
+		flagStdin = strings.NewReader(`{"mode":"strict"}`)
+		out, err = runWave(t, func(w waveRequest) any {
+			if w.path != "agent/v1/agent/plugin-binding" || w.action != "UpdateResource" {
+				t.Fatalf("unexpected request: %+v", w)
+			}
+			return waveData()
+		}, "binding", "update", "demo", "--app", "shop", "--binding", "b1", "--config-json", "-", "--dry-run", "--output", "json")
+		if err != nil || !strings.Contains(out, `"demo"`) {
+			t.Fatalf("agent binding update --config-json - failed: err=%v out=%s", err, out)
+		}
+	})
+
+	t.Run("local flag combination errors fail before Meta GetApp and before agentAfterValidation", func(t *testing.T) {
+		prevAfter := agentAfterValidation
+		var notified bool
+		agentAfterValidation = func(string) { notified = true }
+		t.Cleanup(func() { agentAfterValidation = prevAfter })
+
+		badCmds := [][]string{
+			{"binding", "update", "demo", "--app", "shop", "--appRole", "prod", "--plugin", "custom", "--version-policy", "latest", "--version", "1"},
+			{"binding", "update", "demo", "--app", "shop", "--appRole", "prod", "--plugin", "custom"},
+			{"update", "demo", "--app", "shop", "--appRole", "prod", "--model", "large", "--name", "both"},
+			{"update", "demo", "--app", "shop", "--appRole", "prod"},
+			{"create", "demo", "--app", "shop", "--appRole", "prod"},
+		}
+		for _, args := range badCmds {
+			notified = false
+			hits := 0
+			_, err := runWave(t, func(w waveRequest) any {
+				hits++
+				return map[string]any{}
+			}, args...)
+			if err == nil {
+				t.Errorf("args %v: expected local validation error", args)
+				continue
+			}
+			if hits != 0 || notified {
+				t.Errorf("args %v: expected 0 HTTP requests and notified=false, got hits=%d notified=%v", args, hits, notified)
+			}
 		}
 	})
 }

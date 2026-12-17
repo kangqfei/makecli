@@ -7,25 +7,90 @@ import (
 	"path/filepath"
 )
 
-// swapSkillDirFallbackAt 在已锚定的 parentRoot 句柄上执行可回滚目录替换，避免重新解析绝对路径。
-func swapSkillDirFallbackAt(parentRoot *os.Root, stageName, destName string) error {
+// swapSkillDirFallbackAt 在已锚定的 parentRoot 句柄上执行可回滚目录替换，全程校验备份与原目录身份：
+// - 非 --force 路径绝不递归删除旧目录，仅使用原子空目录删除（parentRoot.Remove），发现非空即回滚恢复原目录；
+// - --force 路径在删除旧目录前复核备份目录、原目标身份与 CWD/祖先关系，失败时保留备份位置并显式报错。
+func swapSkillDirFallbackAt(parentRoot *os.Root, stageName, destName string, force bool, expectedDestInfo os.FileInfo) error {
 	backupName := ".skill-old-" + rand.Text()
 	if err := parentRoot.Mkdir(backupName, 0700); err != nil {
 		return err
 	}
-	oldRel := backupName + "/original"
-	if err := parentRoot.Rename(destName, oldRel); err != nil {
-		_ = parentRoot.RemoveAll(backupName)
+	backupInfo, err := parentRoot.Lstat(backupName)
+	if err != nil {
+		_ = parentRoot.Remove(backupName)
 		return err
 	}
+	oldRel := backupName + "/original"
+	if err := parentRoot.Rename(destName, oldRel); err != nil {
+		removeEmptyVerifiedDir(parentRoot, backupName, backupInfo)
+		return err
+	}
+	movedInfo, err := parentRoot.Lstat(oldRel)
+	if err != nil || (expectedDestInfo != nil && !os.SameFile(expectedDestInfo, movedInfo)) {
+		if restore := parentRoot.Rename(oldRel, destName); restore != nil {
+			return fmt.Errorf("destination changed during fallback swap, original retained at %s: %v", filepath.Join(parentRoot.Name(), oldRel), restore)
+		}
+		removeEmptyVerifiedDir(parentRoot, backupName, backupInfo)
+		return fmt.Errorf("destination changed during fallback swap")
+	}
+	blocked, ancErr := isCWDOrAncestorInfo(movedInfo)
+	if ancErr != nil || blocked {
+		if restore := parentRoot.Rename(oldRel, destName); restore != nil {
+			return fmt.Errorf("cannot replace working directory or its ancestors, original retained at %s: %v", filepath.Join(parentRoot.Name(), oldRel), restore)
+		}
+		removeEmptyVerifiedDir(parentRoot, backupName, backupInfo)
+		if ancErr != nil {
+			return ancErr
+		}
+		return fmt.Errorf("cannot replace working directory or its ancestors")
+	}
+	if !force {
+		// 非 --force 路径用单目录删除原子验证旧目录仍为空；若并发写入新文件，立即恢复原目录并报错。
+		if rmErr := parentRoot.Remove(oldRel); rmErr != nil {
+			if restore := parentRoot.Rename(oldRel, destName); restore != nil {
+				return fmt.Errorf("destination became non-empty during install, original retained at %s: %v", filepath.Join(parentRoot.Name(), oldRel), restore)
+			}
+			removeEmptyVerifiedDir(parentRoot, backupName, backupInfo)
+			return fmt.Errorf("destination no longer empty: %w", rmErr)
+		}
+		if err := parentRoot.Rename(stageName, destName); err != nil {
+			_ = parentRoot.Mkdir(destName, 0700)
+			removeEmptyVerifiedDir(parentRoot, backupName, backupInfo)
+			return err
+		}
+		removeEmptyVerifiedDir(parentRoot, backupName, backupInfo)
+		return nil
+	}
+
 	if err := parentRoot.Rename(stageName, destName); err != nil {
 		if restore := parentRoot.Rename(oldRel, destName); restore != nil {
 			return fmt.Errorf("install failed: %w, original retained at %s: %v", err, filepath.Join(parentRoot.Name(), oldRel), restore)
 		}
-		_ = parentRoot.RemoveAll(backupName)
+		removeEmptyVerifiedDir(parentRoot, backupName, backupInfo)
 		return err
 	}
-	return parentRoot.RemoveAll(backupName)
+
+	curBackup, bErr := parentRoot.Lstat(backupName)
+	curOld, oErr := parentRoot.Lstat(oldRel)
+	if bErr != nil || oErr != nil || !os.SameFile(backupInfo, curBackup) || (expectedDestInfo != nil && !os.SameFile(expectedDestInfo, curOld)) {
+		return fmt.Errorf("installed skill, but backup identity changed; previous directory retained at %s", filepath.Join(parentRoot.Name(), oldRel))
+	}
+	if blocked, ancErr := isCWDOrAncestorInfo(curOld); ancErr != nil || blocked {
+		return fmt.Errorf("installed skill, but previous directory became working directory or ancestor; retained at %s", filepath.Join(parentRoot.Name(), oldRel))
+	}
+	if err := parentRoot.RemoveAll(oldRel); err != nil {
+		return fmt.Errorf("installed skill, but failed to clean previous directory at %s: %w", filepath.Join(parentRoot.Name(), oldRel), err)
+	}
+	if err := parentRoot.Remove(backupName); err != nil {
+		return fmt.Errorf("installed skill, but failed to clean backup wrapper %s: %w", filepath.Join(parentRoot.Name(), backupName), err)
+	}
+	return nil
+}
+
+func removeEmptyVerifiedDir(parentRoot *os.Root, name string, expected os.FileInfo) {
+	if cur, err := parentRoot.Lstat(name); err == nil && (expected == nil || os.SameFile(expected, cur)) {
+		_ = parentRoot.Remove(name)
+	}
 }
 
 // swapSkillDirFallback 保留给既有单测调用的便捷包装，内部委托给锚定父目录句柄的 swapSkillDirFallbackAt。
@@ -35,5 +100,9 @@ func swapSkillDirFallback(tmp, dest string) error {
 		return err
 	}
 	defer func() { _ = parentRoot.Close() }()
-	return swapSkillDirFallbackAt(parentRoot, filepath.Base(tmp), filepath.Base(dest))
+	destInfo, err := parentRoot.Lstat(filepath.Base(dest))
+	if err != nil {
+		return err
+	}
+	return swapSkillDirFallbackAt(parentRoot, filepath.Base(tmp), filepath.Base(dest), true, destInfo)
 }

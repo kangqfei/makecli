@@ -364,4 +364,26 @@ func TestSensitiveProfileURLsAreNotEchoedInErrorsOrVerifyJSON(t *testing.T) {
 			t.Fatalf("sensitive URL canary %q leaked:\n%s", canary, combined)
 		}
 	}
+
+	// 同时覆盖无法被 url.Parse 解析的畸形基址（含 %zz 与 api-key/token 参数），确保 configure verify 不泄露原文。
+	malformedURL := "https://demo.invalid/%zz?token=" + queryCanary + "&api-key=" + userCanary
+	if err := os.WriteFile(filepath.Join(cfgDir, "config"), []byte("[default]\nmeta-server-url = "+malformedURL+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var res2 *verifyResult
+	out2 := captureStdout(t, func() {
+		res2, err = runConfigureVerify(outputJSON)
+	})
+	if err != nil || res2 == nil || res2.Valid {
+		t.Fatalf("expected invalid configure verify result for malformed URL, got res=%+v err=%v", res2, err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected 0 HTTP requests for malformed URL, got %d", hits.Load())
+	}
+	combined2 := res2.Message + "\n" + res2.MetaServerURL + "\n" + out2
+	for _, canary := range []string{userCanary, queryCanary} {
+		if strings.Contains(combined2, canary) {
+			t.Fatalf("malformed profile URL canary %q leaked:\n%s", canary, combined2)
+		}
+	}
 }

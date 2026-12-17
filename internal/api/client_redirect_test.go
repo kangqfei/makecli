@@ -40,6 +40,66 @@ func TestClientBlocksCrossOriginRedirect(t *testing.T) {
 	}
 }
 
+func TestMalformedBaseURLAndMalformedLocationDoNotLeakSecrets(t *testing.T) {
+	const (
+		baseCanary   = "BASE_CANARY_987654"
+		locCanary    = "LOC_CANARY_987654"
+		apiKeyCanary = "APIKEY_CANARY_987654"
+	)
+
+	t.Run("malformed baseURL fails before request construction in RPC and OCR without leaking canary", func(t *testing.T) {
+		var hits atomic.Int32
+		c := New("https://demo.invalid/%zz?token="+baseCanary+"&api-key="+apiKeyCanary, "tok-test")
+		c.httpClient.Transport = agentTransport(func(r *http.Request) (*http.Response, error) {
+			hits.Add(1)
+			return testResponse(200, `{"code":200,"data":[]}`), nil
+		})
+		_, _, rpcErr := c.ListAgentModels(1, 10)
+		_, ocrErr := c.OCR("doc.pdf", strings.NewReader("pdf"), OCROptions{})
+		if rpcErr == nil || ocrErr == nil {
+			t.Fatalf("expected malformed baseURL errors, got rpc=%v ocr=%v", rpcErr, ocrErr)
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("expected 0 HTTP requests, got %d", hits.Load())
+		}
+		combined := rpcErr.Error() + "\n" + ocrErr.Error()
+		for _, canary := range []string{baseCanary, apiKeyCanary} {
+			if strings.Contains(combined, canary) {
+				t.Fatalf("malformed baseURL canary %q leaked:\n%s", canary, combined)
+			}
+		}
+	})
+
+	t.Run("malformed Location header and api-key redirect query are sanitized", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			location string
+		}{
+			{"malformed Location escape", "https://evil.invalid/%zz?token=" + locCanary},
+			{"hyphenated api-key redirect query", "https://evil.invalid/cb?api-key=" + apiKeyCanary + "&access-token=" + locCanary},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Location", tc.location)
+					w.WriteHeader(http.StatusFound)
+				}))
+				defer srv.Close()
+
+				c := New(srv.URL+"/api/make", "tok-test")
+				_, _, err := c.ListAgentModels(1, 10)
+				if err == nil {
+					t.Fatal("expected redirect error")
+				}
+				for _, canary := range []string{locCanary, apiKeyCanary} {
+					if strings.Contains(err.Error(), canary) {
+						t.Fatalf("redirect error leaked %q: %v", canary, err)
+					}
+				}
+			})
+		}
+	})
+}
+
 func TestClientBlocksSameOriginCrossPathRedirect(t *testing.T) {
 	var agentHits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -22,6 +22,9 @@ type agentCreateOptions struct {
 
 func newAgentCreateCmd() *cobra.Command {
 	var o agentCreateOptions
+	var prepared api.CreateAgentRequest
+	var preparedOutput string
+	var hasPrepared bool
 	cmd := &cobra.Command{
 		Use:          "create <agentKey>",
 		Short:        "Create an agent on Make app",
@@ -32,11 +35,27 @@ func newAgentCreateCmd() *cobra.Command {
   makecli agent create expense_agent --app expense_app --model deepseek --prompt-file prompt.txt --plugins-json @plugins.json
   makecli agent create expense_agent --app expense_app --model deepseek --status enabled --output json`,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if hasPrepared {
+				prepared.AppKey = o.appKey
+				if err := validAgentAppKey(prepared.AppKey); err != nil {
+					return err
+				}
+				return submitAgentCreate(prepared, preparedOutput)
+			}
 			return runAgentCreate(args[0], o)
 		},
 	}
 	addAgentTargetPrecheck(cmd, &o.appKey, func(_ *cobra.Command, args []string) error {
-		return validateAgentCreateLocalInput(args[0], o)
+		outFmt, err := resolveOutputFormat(o.output)
+		if err != nil {
+			return err
+		}
+		req, err := prepareAgentCreateRequest(args[0], o)
+		if err != nil {
+			return err
+		}
+		prepared, preparedOutput, hasPrepared = req, outFmt, true
+		return nil
 	})
 	cmd.Flags().StringVar(&o.runtime, "runtime", "", "runtime key (default selected by server)")
 	cmd.Flags().StringVar(&o.name, "name", "", "agent display name (defaults to agentKey)")
@@ -61,6 +80,10 @@ func runAgentCreate(key string, o agentCreateOptions) error {
 	if err != nil {
 		return err
 	}
+	return submitAgentCreate(req, output)
+}
+
+func submitAgentCreate(req api.CreateAgentRequest, output string) error {
 	client, err := newClientFromProfile()
 	if err != nil {
 		return err
@@ -77,57 +100,15 @@ func runAgentCreate(key string, o agentCreateOptions) error {
 	return nil
 }
 
-// validateAgentCreateLocalInput 在任何 Meta 应用解析前执行纯本地校验（含提示词/插件明文凭据扫描）。
-func validateAgentCreateLocalInput(key string, o agentCreateOptions) error {
-	if err := validResourceKey(key); err != nil {
-		return err
-	}
-	if strings.TrimSpace(defaultName(o.name, key)) == "" || strings.TrimSpace(o.modelKey) == "" {
-		return fmt.Errorf("--name and --model must not be blank")
-	}
-	if err := rejectSecretText("--model", o.modelKey); err != nil {
-		return err
-	}
-	if o.status != "enabled" && o.status != "disabled" {
-		return fmt.Errorf("--status must be enabled or disabled")
-	}
-	if o.promptFile != "" {
-		if _, err := readPromptFile(o.promptFile); err != nil {
-			return fmt.Errorf("--prompt-file: %w", err)
-		}
-	} else if o.prompt != "" {
-		if err := validatePromptText("--prompt", o.prompt); err != nil {
-			return err
-		}
-	}
-	if o.pluginsJSON != "" {
-		var plugins []api.CreateAgentPlugin
-		if err := decodeJSONFlag("plugins-json", o.pluginsJSON, &plugins); err != nil {
-			return err
-		}
-		if plugins == nil {
-			return fmt.Errorf("--plugins-json must be a JSON array")
-		}
-		for i := range plugins {
-			if err := validatePluginInput(plugins[i]); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// agentCreateRequest 在请求前读取文件并检查基本形态，插件 Schema 与目录权限交服务端校验。
-func agentCreateRequest(key string, o agentCreateOptions) (api.CreateAgentRequest, error) {
+// prepareAgentCreateRequest 一次性读取并校验本地提示词、JSON 插件配置（支持 stdin `-`）与最终 make_model 绑定，
+// 不依赖已解析的远端 AppKey，从而在任何 Meta 网络请求前完成全部本地校验且不重复消费输入流。
+func prepareAgentCreateRequest(key string, o agentCreateOptions) (api.CreateAgentRequest, error) {
 	req := api.CreateAgentRequest{
 		Key: key, Name: defaultName(o.name, key),
 		AppKey: o.appKey, RuntimeKey: o.runtime,
 		Description: o.description, Prompt: o.prompt, Status: o.status,
 	}
 	if err := validResourceKey(key); err != nil {
-		return req, err
-	}
-	if err := validAgentAppKey(req.AppKey); err != nil {
 		return req, err
 	}
 	if strings.TrimSpace(req.Name) == "" || strings.TrimSpace(o.modelKey) == "" {
@@ -180,4 +161,15 @@ func agentCreateRequest(key string, o agentCreateOptions) (api.CreateAgentReques
 		}
 	}
 	return req, nil
+}
+
+// agentCreateRequest 在请求前读取文件并检查基本形态，插件 Schema 与目录权限交服务端校验。
+func agentCreateRequest(key string, o agentCreateOptions) (api.CreateAgentRequest, error) {
+	if err := validResourceKey(key); err != nil {
+		return api.CreateAgentRequest{}, err
+	}
+	if err := validAgentAppKey(o.appKey); err != nil {
+		return api.CreateAgentRequest{}, err
+	}
+	return prepareAgentCreateRequest(key, o)
 }

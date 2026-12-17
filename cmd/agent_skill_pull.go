@@ -3,6 +3,7 @@ package cmd
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -95,6 +96,13 @@ func installSkill(out string, force bool, pkg *api.PluginPackage, fetch func(str
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 			return fmt.Errorf("--out must be a directory, symlinks forbidden")
 		}
+		blocked, err := isCWDOrAncestorInfo(info)
+		if err != nil {
+			return err
+		}
+		if blocked {
+			return fmt.Errorf("cannot replace working directory or its ancestors")
+		}
 		empty, err := isRootDirEmpty(parentRoot, baseName)
 		if err != nil {
 			return err
@@ -111,7 +119,7 @@ func installSkill(out string, force bool, pkg *api.PluginPackage, fetch func(str
 	}
 	stageInfo, err := parentRoot.Lstat(stageName)
 	if err != nil {
-		_ = parentRoot.RemoveAll(stageName)
+		_ = parentRoot.Remove(stageName)
 		return err
 	}
 	cleanupStage := true
@@ -124,7 +132,7 @@ func installSkill(out string, force bool, pkg *api.PluginPackage, fetch func(str
 		}
 	}()
 
-	if err := stageSkillFiles(parentRoot, stageName, pkg, fetch); err != nil {
+	if err := stageSkillFiles(parentRoot, stageName, stageInfo, pkg, fetch); err != nil {
 		return err
 	}
 
@@ -148,25 +156,66 @@ func installSkill(out string, force bool, pkg *api.PluginPackage, fetch func(str
 	if err != nil || !os.SameFile(info, current) {
 		return fmt.Errorf("destination changed during download")
 	}
+	// 下载期间当前工作目录可能被移入目标目录；提交前基于已锚定的 FileInfo 再次复核祖先关系。
+	if blocked, ancErr := isCWDOrAncestorInfo(current); ancErr != nil {
+		return ancErr
+	} else if blocked {
+		return fmt.Errorf("cannot replace working directory or its ancestors")
+	}
 	if !force {
 		empty, err := isRootDirEmpty(parentRoot, baseName)
 		if err != nil || !empty {
 			return fmt.Errorf("destination no longer empty")
 		}
 	}
-	if err := swapSkillDirAt(parentRoot, stageName, baseName); err != nil {
+	oldAtStage, err := swapSkillDirAt(parentRoot, stageName, baseName, force, info)
+	if err != nil {
 		return err
 	}
-	// 目录交换成功后，原旧目录位于 stageName；仅核验身份确为原目标目录后才经本句柄清理。
 	cleanupStage = false
-	if swappedOld, statErr := parentRoot.Lstat(stageName); statErr == nil && os.SameFile(info, swappedOld) {
-		_ = parentRoot.RemoveAll(stageName)
+	if !oldAtStage {
+		return nil
+	}
+	// 原子目录交换成功后，原旧目录位于 stageName；清理前复核对象身份与 CWD/祖先关系。
+	swappedOld, statErr := parentRoot.Lstat(stageName)
+	if statErr != nil || !os.SameFile(info, swappedOld) {
+		return fmt.Errorf("installed skill, but previous directory identity changed; retained at %s", filepath.Join(resolvedParent, stageName))
+	}
+	if blocked, ancErr := isCWDOrAncestorInfo(swappedOld); ancErr != nil || blocked {
+		// 若原目录在交换窗口内变为当前工作目录或其祖先，尝试原子换回且绝不递归删除。
+		if _, restoreErr := swapSkillDirAt(parentRoot, stageName, baseName, true, stageInfo); restoreErr != nil {
+			return fmt.Errorf("previous directory became working directory or ancestor; retained at %s (restore failed: %v)", filepath.Join(resolvedParent, stageName), restoreErr)
+		}
+		if reverted, rErr := parentRoot.Lstat(stageName); rErr == nil && os.SameFile(stageInfo, reverted) {
+			_ = parentRoot.RemoveAll(stageName)
+		}
+		if ancErr != nil {
+			return ancErr
+		}
+		return fmt.Errorf("cannot replace working directory or its ancestors")
+	}
+	if !force {
+		// 非 --force 路径绝不递归清理旧目录，仅以原子空目录删除验证其仍为空；若并发写入新文件则换回原目录。
+		if rmErr := parentRoot.Remove(stageName); rmErr != nil {
+			if _, restoreErr := swapSkillDirAt(parentRoot, stageName, baseName, true, stageInfo); restoreErr != nil {
+				return fmt.Errorf("destination became non-empty during install, original retained at %s: %v", filepath.Join(resolvedParent, stageName), restoreErr)
+			}
+			if reverted, rErr := parentRoot.Lstat(stageName); rErr == nil && os.SameFile(stageInfo, reverted) {
+				_ = parentRoot.RemoveAll(stageName)
+			}
+			return fmt.Errorf("destination no longer empty: %w", rmErr)
+		}
+		return nil
+	}
+	if rmErr := parentRoot.RemoveAll(stageName); rmErr != nil {
+		return fmt.Errorf("installed skill, but failed to clean previous directory at %s: %w", filepath.Join(resolvedParent, stageName), rmErr)
 	}
 	return nil
 }
 
-// stageSkillFiles 在独立作用域打开并显式关闭 stageRoot，确保 Windows 上重命名/交换暂存目录时无未释放句柄冲突。
-func stageSkillFiles(parentRoot *os.Root, stageName string, pkg *api.PluginPackage, fetch func(string) (*api.PluginFile, error)) (retErr error) {
+// stageSkillFiles 在独立作用域打开并显式关闭 stageRoot，确保 Windows 上重命名/交换暂存目录时无未释放句柄冲突；
+// 关闭前从磁盘实际回读并核验完整文件集合、类型、大小与 SHA-256 摘要，防止下载期间暂存目录内容被篡改。
+func stageSkillFiles(parentRoot *os.Root, stageName string, expectedStageInfo os.FileInfo, pkg *api.PluginPackage, fetch func(string) (*api.PluginFile, error)) (retErr error) {
 	stageRoot, err := parentRoot.OpenRoot(stageName)
 	if err != nil {
 		return err
@@ -176,8 +225,16 @@ func stageSkillFiles(parentRoot *os.Root, stageName string, pkg *api.PluginPacka
 			retErr = closeErr
 		}
 	}()
+	dot, err := stageRoot.Open(".")
+	if err != nil {
+		return err
+	}
+	dotInfo, statErr := dot.Stat()
+	_ = dot.Close()
+	if statErr != nil || !os.SameFile(expectedStageInfo, dotInfo) {
+		return fmt.Errorf("staging directory identity mismatch")
+	}
 
-	verified := make([]api.FileEntry, 0, len(pkg.Files))
 	for _, entry := range pkg.Files {
 		file, err := fetch(entry.Path)
 		if err != nil {
@@ -201,10 +258,97 @@ func stageSkillFiles(parentRoot *os.Root, stageName string, pkg *api.PluginPacka
 		if err := writeStagedFile(stageRoot, entry.Path, data); err != nil {
 			return err
 		}
-		verified = append(verified, entry)
 	}
-	if computeManifestDigest(verified) != pkg.ManifestDigest {
-		return fmt.Errorf("downloaded Skill manifest digest mismatch")
+	return verifyStagedDirContents(stageRoot, pkg)
+}
+
+// verifyStagedDirContents 在关闭 stageRoot 前重新遍历暂存目录句柄，核对实际落盘文件集合、类型、大小、SHA-256 与整包摘要。
+func verifyStagedDirContents(stageRoot *os.Root, pkg *api.PluginPackage) error {
+	expected := make(map[string]api.FileEntry, len(pkg.Files))
+	for _, f := range pkg.Files {
+		expected[f.Path] = f
+	}
+	found := make(map[string]bool, len(pkg.Files))
+	reverified := make([]api.FileEntry, 0, len(pkg.Files))
+
+	var walk func(cur *os.Root, prefix string) error
+	walk = func(cur *os.Root, prefix string) error {
+		d, err := cur.Open(".")
+		if err != nil {
+			return err
+		}
+		entries, readErr := d.ReadDir(-1)
+		_ = d.Close()
+		if readErr != nil {
+			return readErr
+		}
+		for _, e := range entries {
+			name := e.Name()
+			rel := name
+			if prefix != "" {
+				rel = prefix + "/" + name
+			}
+			st, err := cur.Lstat(name)
+			if err != nil {
+				return err
+			}
+			if st.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("unexpected symlink %q in staging directory", rel)
+			}
+			if st.IsDir() {
+				sub, err := cur.OpenRoot(name)
+				if err != nil {
+					return err
+				}
+				walkErr := walk(sub, rel)
+				closeErr := sub.Close()
+				if walkErr != nil {
+					return walkErr
+				}
+				if closeErr != nil {
+					return closeErr
+				}
+				continue
+			}
+			if !st.Mode().IsRegular() {
+				return fmt.Errorf("unexpected non-regular file %q in staging directory", rel)
+			}
+			want, ok := expected[rel]
+			if !ok {
+				return fmt.Errorf("unexpected extra file %q in staging directory", rel)
+			}
+			data, err := readPackageInput(cur, name, maxPackageFile)
+			if err != nil {
+				return fmt.Errorf("re-read staged file %q: %w", rel, err)
+			}
+			gotDigest := fmt.Sprintf("%x", sha256.Sum256(data))
+			if len(data) != want.Size || gotDigest != want.Digest {
+				return fmt.Errorf("staged file %q modified during download", rel)
+			}
+			if rel == pkg.EntryPath {
+				if err := validateMarkdownStructure(data); err != nil {
+					return fmt.Errorf("staged %s failed validation: %w", pkg.EntryPath, err)
+				}
+			}
+			found[rel] = true
+			reverified = append(reverified, api.FileEntry{
+				Path:      rel,
+				MediaType: want.MediaType,
+				Size:      len(data),
+				Digest:    gotDigest,
+			})
+		}
+		return nil
+	}
+
+	if err := walk(stageRoot, ""); err != nil {
+		return err
+	}
+	if len(found) != len(expected) {
+		return fmt.Errorf("staged Skill files incomplete: found %d of %d", len(found), len(expected))
+	}
+	if computeManifestDigest(reverified) != pkg.ManifestDigest {
+		return fmt.Errorf("staged Skill manifest digest mismatch")
 	}
 	return nil
 }

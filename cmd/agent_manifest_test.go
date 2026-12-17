@@ -863,6 +863,9 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"note":"Bearer ` + canary + `"}}]`},
 			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"endpoint":"https://demo.invalid/callback?token=CANARY987654"}}]`},
 			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"endpoint":"https://demo.invalid/callback?access_token=CANARY987654"}}]`},
+			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"endpoint":"https://demo.invalid/callback?api-key=CANARY987654"}}]`},
+			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"dsn":"postgres://demo:CANARY987654@db.invalid/app"}}]`},
+			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"header":"Basic dTpw"}}]`},
 			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"Bearer ` + canary + `":"ok"}}]`},
 			{"create", "demo", "--app", "shop", "--model", canary},
 			{"update", "demo", "--app", "shop", "--prompt-file", secretPrompt},
@@ -891,15 +894,19 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 		}
 	})
 
-	t.Run("declarative URL query params, secret map keys, and model secrets rejected with zero network", func(t *testing.T) {
+	t.Run("declarative URL query params, postgres DSN, short Basic, secret map keys, and model secrets rejected with zero network", func(t *testing.T) {
 		yamlCases := []struct {
-			name string
-			body string
+			name    string
+			body    string
+			wantErr string
 		}{
-			{"URL ?token= query param", "type: Make.Agent\nappKey: shop\nkey: a\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        endpoint: https://demo.invalid/cb?token=CANARY987654\n"},
-			{"URL ?access_token= query param", "type: Make.Agent\nappKey: shop\nkey: a\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        endpoint: https://demo.invalid/cb?foo=1&access_token=CANARY987654\n"},
-			{"secret-bearing dynamic map key", "type: Make.Agent\nappKey: shop\nkey: a\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        \"Bearer CANARY987654\": ok\n"},
-			{"secret in properties.model", "type: Make.Agent\nappKey: shop\nkey: a\nproperties:\n  model: " + canary + "\n"},
+			{"URL ?token= query param", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        endpoint: https://demo.invalid/cb?token=CANARY987654\n", "credentials are not allowed"},
+			{"URL ?access_token= query param", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        endpoint: https://demo.invalid/cb?foo=1&access_token=CANARY987654\n", "credentials are not allowed"},
+			{"URL ?api-key= query param", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        endpoint: https://demo.invalid/cb?api-key=CANARY987654\n", "credentials are not allowed"},
+			{"postgres DSN userinfo", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        dsn: postgres://demo:CANARY987654@db.invalid/app\n", "credentials are not allowed"},
+			{"short Basic dTpw credential", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: Basic dTpw\n", "credentials are not allowed"},
+			{"secret-bearing dynamic map key", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        \"Bearer CANARY987654\": ok\n", "credentials are not allowed"},
+			{"secret in properties.model", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  model: " + canary + "\n", "plaintext credential detected"},
 		}
 		for _, tc := range yamlCases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -910,11 +917,26 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 				if err == nil || len(h.calls) != 0 {
 					t.Fatalf("%s: expected 0 requests and error, err=%v calls=%d", tc.name, err, len(h.calls))
 				}
-				if strings.Contains(err.Error(), canary) || strings.Contains(err.Error(), "CANARY987654") {
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("%s: expected error containing %q, got %v", tc.name, tc.wantErr, err)
+				}
+				if strings.Contains(err.Error(), canary) || strings.Contains(err.Error(), "CANARY987654") || strings.Contains(err.Error(), "dTpw") {
 					t.Fatalf("%s: leaked canary in error: %v", tc.name, err)
 				}
 			})
 		}
+
+		// 对照正例：移除凭据并保留普通英文 "Basic setup guide" 文本，本地解析必须通过并正常进入远端读取。
+		h := newManifestHarness(t)
+		p := filepath.Join(t.TempDir(), "clean-agent.yaml")
+		writeTestFile(t, p, []byte("type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  model: small\n  description: Basic setup guide\n  plugins:\n    - pluginKey: custom\n      config:\n        endpoint: https://demo.invalid/cb?mode=strict\n        note: Basic usage notes\n"))
+		h.reply = func(w waveRequest) any {
+			return map[string]any{"key": "assistant", "appKey": "shop_beta", "description": "Basic setup guide", "configVersion": map[string]any{"id": "r0"}, "plugins": []any{
+				map[string]any{"id": "m1", "pluginKey": "make_model", "enabled": true, "config": map[string]any{"modelKey": "small"}},
+				map[string]any{"id": "c1", "pluginKey": "custom", "enabled": true, "config": map[string]any{"endpoint": "https://demo.invalid/cb?mode=strict", "note": "Basic usage notes"}},
+			}}
+		}
+		h.compare(p, DiffSummary{Unchanged: 1})
 	})
 
 	t.Run("imperative project default app and explicit appRole run local precheck before Meta GetApp", func(t *testing.T) {
@@ -1049,6 +1071,51 @@ func TestManifestRouting404RequiresListAgentsConfirmation(t *testing.T) {
 		}
 		if listed != 0 || created != 0 {
 			t.Fatalf("expected 0 ListAgents and 0 CreateAgent calls, got listed=%d created=%d", listed, created)
+		}
+	})
+
+	t.Run("incomplete or contradictory ListAgents 200 responses refuse to trigger CreateAgent", func(t *testing.T) {
+		badListBodies := []struct {
+			name string
+			body string
+		}{
+			{"minimal code-only 200", `{"code":200}`},
+			{"null data without pagination", `{"code":200,"msg":"ok","data":null}`},
+			{"empty data with non-zero total", `{"code":200,"msg":"ok","data":[],"pagination":{"page":1,"size":20,"total":1}}`},
+			{"exact filter returned another agent", `{"code":200,"msg":"ok","data":[{"key":"other_agent","appKey":"shop_beta","name":"Other","status":"enabled"}],"pagination":{"page":1,"size":20,"total":1}}`},
+			{"missing pagination", `{"code":200,"msg":"ok","data":[]}`},
+		}
+		for _, tc := range badListBodies {
+			t.Run(tc.name, func(t *testing.T) {
+				h := newManifestHarness(t)
+				path := filepath.Join(t.TempDir(), "agent.yaml")
+				writeTestFile(t, path, []byte("type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  model: small\n"))
+				created := 0
+				h.reply = func(w waveRequest) any {
+					switch w.action {
+					case "GetResource":
+						return waveResponse(404, nil, false)
+					case "ListResources":
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(tc.body)),
+						}
+					case "CreateResource":
+						created++
+						return map[string]any{"key": "assistant", "appKey": "shop_beta"}
+					default:
+						t.Fatalf("unexpected request: %+v", w)
+						return nil
+					}
+				}
+				if _, err := h.run("apply", path); err == nil || !strings.Contains(err.Error(), "cannot confirm agent") {
+					t.Fatalf("%s: expected list confirmation failure, got %v", tc.name, err)
+				}
+				if created != 0 {
+					t.Fatalf("%s: CreateAgent called %d times on incomplete/contradictory list response", tc.name, created)
+				}
+			})
 		}
 	})
 }

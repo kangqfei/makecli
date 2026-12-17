@@ -2,6 +2,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 )
@@ -177,4 +178,50 @@ func (c *Client) ListAgents(page, size int, filter string) ([]AgentSummary, int,
 		r.Data = []AgentSummary{}
 	}
 	return r.Data, r.Pagination.Total, nil
+}
+
+// ConfirmAgentAbsent 严格核验精确过滤的 Agent 列表响应：仅当完整返回 code=200、msg、
+// 非 null 的空数组 data 以及 page=1 / size>=1 / total=0 的 pagination 时才确认目标不存在。
+// 任何残缺成功响应、非空结果（即使返回其他 Agent）或 total != 0 一律拒绝进入创建。
+func (c *Client) ConfirmAgentAbsent(appKey, agentKey, filter string) error {
+	var raw struct {
+		Code       *int            `json:"code"`
+		Msg        *string         `json:"msg"`
+		Data       json.RawMessage `json:"data"`
+		Pagination *struct {
+			Page  *int `json:"page"`
+			Size  *int `json:"size"`
+			Total *int `json:"total"`
+		} `json:"pagination"`
+	}
+	body := map[string]any{"filter": expression(filter), "pagination": map[string]int{"page": 1, "size": 20}}
+	if err := c.ForApp(appKey).do("MakeService.ListResources", "/agent/v1/agent", body, &raw); err != nil {
+		return fmt.Errorf("Agent 列表确认响应: %w", err)
+	}
+	if raw.Code == nil || *raw.Code != 200 || raw.Msg == nil {
+		return fmt.Errorf("Agent 列表确认响应不完整: 缺少 code 或 msg")
+	}
+	trimmed := bytes.TrimSpace(raw.Data)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return fmt.Errorf("Agent 列表确认响应不完整: data 必须为数组")
+	}
+	var items []AgentSummary
+	if err := json.Unmarshal(trimmed, &items); err != nil {
+		return fmt.Errorf("Agent 列表确认响应解析失败: %w", err)
+	}
+	if raw.Pagination == nil || raw.Pagination.Page == nil || raw.Pagination.Size == nil || raw.Pagination.Total == nil {
+		return fmt.Errorf("Agent 列表确认响应不完整: 缺少 pagination")
+	}
+	if *raw.Pagination.Page != 1 || *raw.Pagination.Size < 1 {
+		return fmt.Errorf("Agent 列表确认响应分页异常: page=%d size=%d", *raw.Pagination.Page, *raw.Pagination.Size)
+	}
+	if *raw.Pagination.Total != 0 || len(items) != 0 {
+		for i := range items {
+			if items[i].Key == agentKey && items[i].AppKey == appKey {
+				return fmt.Errorf("agent %q exists in ListAgents despite GetAgent 404; refusing to create", agentKey)
+			}
+		}
+		return fmt.Errorf("unexpected non-empty Agent list response (len=%d total=%d) for exact filter; refusing to create", len(items), *raw.Pagination.Total)
+	}
+	return nil
 }
