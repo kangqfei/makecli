@@ -431,6 +431,7 @@ func TestStrictErrorEnvelopeOptionalFieldsAndLengths(t *testing.T) {
 			name    string
 			details string
 		}{
+			{"exact 65536 bytes maxBytes", `{"a":"` + str32768 + `","b":"` + strings.Repeat("b", 32753) + `"}`},
 			{"256 array items", `{"x":` + arr256 + `}`},
 			{"32768 string chars", `{"x":"` + str32768 + `"}`},
 			{"depth 16 nested objects", deep16},
@@ -489,6 +490,7 @@ func TestStrictErrorEnvelopeOptionalFieldsAndLengths(t *testing.T) {
 			{"null details", []byte(`{"code":404,"msg":"missing","data":{"reason":"not_found","details":null}}`)},
 			{"msg exceeding 4096 chars", []byte(`{"code":404,"msg":"` + strings.Repeat("m", 4097) + `","data":{"reason":"not_found"}}`)},
 			{"reason exceeding 128 chars", []byte(`{"code":404,"msg":"missing","data":{"reason":"` + strings.Repeat("e", 129) + `"}}`)},
+			{"details 65537 bytes exceeds maxBytes", []byte(`{"code":404,"msg":"missing","data":{"reason":"not_found","details":{"a":"` + strings.Repeat("a", 32768) + `","b":"` + strings.Repeat("b", 32754) + `"}}}`)},
 			{"details 257 array items", []byte(`{"code":404,"msg":"missing","data":{"reason":"not_found","details":{"x":` + arr257 + `}}}`)},
 			{"details 32769 string chars", []byte(`{"code":404,"msg":"missing","data":{"reason":"not_found","details":{"x":"` + strings.Repeat("s", 32769) + `"}}}`)},
 			{"details 129-char nested key", []byte(`{"code":404,"msg":"missing","data":{"reason":"not_found","details":{"nested":{"` + strings.Repeat("k", 129) + `":1}}}}`)},

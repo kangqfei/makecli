@@ -1145,8 +1145,8 @@ func TestManifestLockGuardRejectsSymlinkAndHardlinkToDataFile(t *testing.T) {
 			t.Fatalf("existing lock state corrupted on post-commit failure: scopes=%+v baseline=%+v", lock.Scopes, lock.baseline)
 		}
 
-		// 5) 提交后回读窗口内同 inode 原地截断与同长度原地覆写：均必须拦截且不得推进内存 Scopes/baseline。
-		for _, mode := range []string{"in_place_truncate", "in_place_same_len_overwrite"} {
+		// 5) 提交后回读窗口内同 inode 原地截断、同长度原地覆写及保持 ModTime 不变的同长度原地覆写：均必须拦截且不得推进内存 Scopes/baseline。
+		for _, mode := range []string{"in_place_truncate", "in_place_same_len_overwrite", "in_place_same_len_same_mtime_overwrite"} {
 			t.Run(mode, func(t *testing.T) {
 				subLockPath := filepath.Join(dir, "remember-"+mode+".lock.json")
 				subLock, err := loadSkillLock(subLockPath)
@@ -1169,6 +1169,10 @@ func TestManifestLockGuardRejectsSymlinkAndHardlinkToDataFile(t *testing.T) {
 						}
 						return
 					}
+					origStat, serr := os.Stat(subLockPath)
+					if serr != nil {
+						t.Fatal(serr)
+					}
 					curBytes, rerr := os.ReadFile(subLockPath)
 					if rerr != nil {
 						t.Fatal(rerr)
@@ -1188,10 +1192,20 @@ func TestManifestLockGuardRejectsSymlinkAndHardlinkToDataFile(t *testing.T) {
 					if cerr := wf.Close(); cerr != nil {
 						t.Fatal(cerr)
 					}
+					if mode == "in_place_same_len_same_mtime_overwrite" {
+						// 显式恢复原 ModTime，专门验证即使 Size/SameFile/ModTime 全部一致，二次有界字节回读仍能独立拦截原地篡改。
+						if chErr := os.Chtimes(subLockPath, origStat.ModTime(), origStat.ModTime()); chErr != nil {
+							t.Fatal(chErr)
+						}
+					}
 				}
 				err = subLock.remember(scope, "k2", newEntry)
-				if err == nil || !strings.Contains(err.Error(), "post-commit verification") {
-					t.Fatalf("%s: expected post-commit modification failure, got %v", mode, err)
+				wantSubstr := "post-commit verification"
+				if mode == "in_place_same_len_same_mtime_overwrite" {
+					wantSubstr = "content modified during post-commit verification"
+				}
+				if err == nil || !strings.Contains(err.Error(), wantSubstr) {
+					t.Fatalf("%s: expected error containing %q, got %v", mode, wantSubstr, err)
 				}
 				if _, exists := subLock.Scopes[scope]["k2"]; exists {
 					t.Fatalf("%s: lock.Scopes advanced for k2 despite in-place mutation: %+v", mode, subLock.Scopes)

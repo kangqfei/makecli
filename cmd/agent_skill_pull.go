@@ -103,7 +103,9 @@ func validatePullOutputPrecheck(out string, force bool) error {
 	if err != nil {
 		return err
 	}
-	if sameAsSiblingDotGit(parentRoot, info) {
+	if isDotGit, gErr := sameAsSiblingDotGit(parentRoot, info); gErr != nil {
+		return gErr
+	} else if isDotGit {
 		return fmt.Errorf("unsafe output directory")
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
@@ -175,7 +177,9 @@ func installSkill(out string, force bool, pkg *api.PluginPackage, fetch func(str
 		return err
 	}
 	if info != nil {
-		if sameAsSiblingDotGit(parentRoot, info) {
+		if isDotGit, gErr := sameAsSiblingDotGit(parentRoot, info); gErr != nil {
+			return gErr
+		} else if isDotGit {
 			return fmt.Errorf("unsafe output directory")
 		}
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {

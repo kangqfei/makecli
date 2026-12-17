@@ -23,16 +23,13 @@ import (
 )
 
 const (
-	maxPromptBytes          = 32768 * utf8.UTFMax
-	maxSkillLockBytes       = 1 << 20
-	maxPlaceholderScanBytes = 258
+	maxPromptBytes    = 32768 * utf8.UTFMax
+	maxSkillLockBytes = 1 << 20
 )
 
 var (
 	secretBearerPrefixRe   = regexp.MustCompile(`(?i)\bbearer\s+`)
-	secretAuthHdrPrefixRe  = regexp.MustCompile(`(?i)\bauthorization\s*[:=]\s*["']?(?:bearer|basic|token)\s+`)
-	placeholderEnvRe       = regexp.MustCompile(`^\$\{[A-Za-z_][A-Za-z0-9_.-]{0,127}\}$`)
-	placeholderMustacheRe  = regexp.MustCompile(`^\{\{[ \t]*[A-Za-z_][A-Za-z0-9_.-]{0,127}[ \t]*\}\}$`)
+	secretAuthHdrPrefixRe  = regexp.MustCompile(`(?i)\bauthorization\s*[:=]\s*["']?\s*(?:bearer|basic|token)\s+`)
 	placeholderAngleRe     = regexp.MustCompile(`^<[A-Za-z][A-Za-z0-9_.-]{0,63}(?: [A-Za-z0-9_.-]{1,63}){0,3}>$`)
 	secretBasicTokenRe     = regexp.MustCompile(`(?i)\bbasic\s+([A-Za-z0-9+/=_-]{4,})`)
 	secretCookieHdrPattern = regexp.MustCompile(`(?i)\bcookie\s*:\s*[^;\r\n=]+=[^;\r\n]+`)
@@ -91,11 +88,133 @@ func containsSecretWithMode(text string, strictStructured bool) bool {
 		containsSensitiveURLQuery(text)
 }
 
-func boundedTail(s string, maxLen int) string {
-	if len(s) > maxLen {
-		return s[:maxLen]
+func isHeaderEndSeparator(b byte) bool {
+	switch b {
+	case ' ', '\t', '\r', '\n', ',', ';', ')', ']', '}':
+		return true
+	default:
+		return false
 	}
-	return s
+}
+
+func isHeaderCloseBoundary(text string, pos int) bool {
+	if pos >= len(text) {
+		return true
+	}
+	if isHeaderEndSeparator(text[pos]) {
+		return true
+	}
+	// Markdown 行内代码反引号或句子末尾句点后必须紧跟空白/标点/文本末尾，
+	// 防止 Shell 反引号命令替换（如 curl -H "Authorization: Token "`echo CANARY`）或 ".suffix" 拼接绕过。
+	if text[pos] == '.' || text[pos] == '`' {
+		if pos+1 >= len(text) || isHeaderEndSeparator(text[pos+1]) {
+			return true
+		}
+		if text[pos] == '`' && text[pos+1] == '.' {
+			return pos+2 >= len(text) || isHeaderEndSeparator(text[pos+2])
+		}
+	}
+	return false
+}
+
+func isPlaceholderBoundary(text string, pos int) bool {
+	if pos >= len(text) {
+		return true
+	}
+	switch text[pos] {
+	case ' ', '\t', '\r', '\n', ',', ';', ')', ']', '}':
+		return true
+	case '.', '`':
+		return isHeaderCloseBoundary(text, pos)
+	case '"', '\'':
+		// 闭合引号后必须紧跟真实参数/语法分隔符或文本末尾，防止 curl -H "Authorization: Bearer ${TOKEN}"CANARY987654 拼接绕过。
+		return isHeaderCloseBoundary(text, pos+1)
+	default:
+		return false
+	}
+}
+
+// matchCompletePlaceholderAt 从 text[pos:] 起始位置线性匹配完整的结构化占位符（${VAR}、{{VAR}} 或 <Label>），
+// 不设 258 字节截断窗口也不人为限制环境变量/模板变量名长度；匹配后直接核验真实原文中的后续边界字符。
+func matchCompletePlaceholderAt(text string, pos int) (int, bool) {
+	if pos >= len(text) {
+		return pos, false
+	}
+	var end int
+	switch {
+	case strings.HasPrefix(text[pos:], "${"):
+		p := pos + 2
+		if p >= len(text) || !isPlaceholderIdentStart(text[p]) {
+			return pos, false
+		}
+		p++
+		for p < len(text) && isPlaceholderIdentChar(text[p]) {
+			p++
+		}
+		if p >= len(text) || text[p] != '}' {
+			return pos, false
+		}
+		end = p + 1
+	case strings.HasPrefix(text[pos:], "{{"):
+		p := pos + 2
+		for p < len(text) && (text[p] == ' ' || text[p] == '\t') {
+			p++
+		}
+		if p >= len(text) || !isPlaceholderIdentStart(text[p]) {
+			return pos, false
+		}
+		p++
+		for p < len(text) && isPlaceholderIdentChar(text[p]) {
+			p++
+		}
+		for p < len(text) && (text[p] == ' ' || text[p] == '\t') {
+			p++
+		}
+		if p+1 >= len(text) || text[p] != '}' || text[p+1] != '}' {
+			return pos, false
+		}
+		end = p + 2
+	case text[pos] == '<':
+		// placeholderAngleRe 最长合法长度为 258 字节；仅在最多 258 字节内寻找闭合 '>'，再直接对照真实原文 text[end] 判断边界。
+		limit := min(len(text), pos+258)
+		rel := strings.IndexByte(text[pos:limit], '>')
+		if rel <= 1 {
+			return pos, false
+		}
+		cand := text[pos : pos+rel+1]
+		if !placeholderAngleRe.MatchString(cand) || strings.TrimSpace(cand[1:len(cand)-1]) == "" {
+			return pos, false
+		}
+		end = pos + rel + 1
+	default:
+		return pos, false
+	}
+	if !isPlaceholderBoundary(text, end) {
+		return pos, false
+	}
+	return end, true
+}
+
+func isPlaceholderIdentStart(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+func isPlaceholderIdentChar(b byte) bool {
+	return isPlaceholderIdentStart(b) || (b >= '0' && b <= '9') || b == '.' || b == '-'
+}
+
+func skipHorizontalSpace(text string, pos int) int {
+	for pos < len(text) && (text[pos] == ' ' || text[pos] == '\t') {
+		pos++
+	}
+	return pos
+}
+
+func skipAllWhitespace(text string, pos int) int {
+	for pos < len(text) && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\r' || text[pos] == '\n') {
+		pos++
+	}
+	return pos
 }
 
 func containsAuthHeaderCredential(text string, strictStructured bool) bool {
@@ -109,20 +228,108 @@ func containsAuthHeaderCredential(text string, strictStructured bool) bool {
 		if start > 0 && isASCIIWordChar(text[start-1]) {
 			continue
 		}
-		hasNewline := strings.ContainsAny(text[start:end], "\r\n")
-		rest := boundedTail(text[end:], maxPlaceholderScanBytes)
-		openQuote := headerOpeningQuote(text, start, end)
-		val := extractAuthHeaderCandidate(rest, openQuote)
-		if val == "" {
+		if end >= len(text) {
 			continue
 		}
+		hasNewline := strings.ContainsAny(text[start:end], "\r\n")
+		openQuote := headerOpeningQuote(text, start, end)
+
+		if openQuote != 0 {
+			// 外层或方案前已有起始引号/反引号：仅当同一行立即闭合且闭合引号后为合法结束边界时视为无凭据空值。
+			if text[end] == openQuote {
+				after := end + 1
+				if hasNewline || !isHeaderCloseBoundary(text, after) {
+					return true
+				}
+				offset = after
+				continue
+			}
+			if strictStructured || hasNewline {
+				return true
+			}
+			phEnd, ok := matchCompletePlaceholderAt(text, end)
+			if !ok {
+				return true
+			}
+			p := skipHorizontalSpace(text, phEnd)
+			if p >= len(text) || text[p] != openQuote {
+				return true
+			}
+			after := p + 1
+			if !isHeaderCloseBoundary(text, after) {
+				return true
+			}
+			offset = after
+			continue
+		}
+
+		// 无外层引号但候选值本身以单/双引号起始（如 Authorization: Token "\n  CANARY" 或 Authorization: Bearer "<JWT Token>"）。
+		if text[end] == '"' || text[end] == '\'' {
+			q := text[end]
+			p := skipHorizontalSpace(text, end+1)
+			if p < len(text) && text[p] == q {
+				after := p + 1
+				if !isHeaderCloseBoundary(text, after) {
+					return true
+				}
+				offset = after
+				continue
+			}
+			// 跨行引号值：若引号内换行后存在任何非闭合引号字符（如 "\n  CANARY987654"），一律在文本与结构化模式中拦截。
+			if p < len(text) && (text[p] == '\r' || text[p] == '\n') {
+				nextNonWS := skipAllWhitespace(text, p)
+				if nextNonWS < len(text) && text[nextNonWS] == q {
+					after := nextNonWS + 1
+					if !isHeaderCloseBoundary(text, after) {
+						return true
+					}
+					offset = after
+					continue
+				}
+				return true
+			}
+			if strictStructured || hasNewline {
+				return true
+			}
+			phEnd, ok := matchCompletePlaceholderAt(text, p)
+			if !ok {
+				return true
+			}
+			closePos := skipHorizontalSpace(text, phEnd)
+			if closePos >= len(text) || text[closePos] != q {
+				return true
+			}
+			after := closePos + 1
+			if !isHeaderCloseBoundary(text, after) {
+				return true
+			}
+			offset = after
+			continue
+		}
+
+		// 无引号独立认证值：由于前缀以贪婪 \s+ 结尾，text[end] 必然是非空白字符。
 		if strictStructured || hasNewline {
 			return true
 		}
-		if isCompletePlaceholder(val) {
-			continue
+		phEnd, ok := matchCompletePlaceholderAt(text, end)
+		if !ok {
+			return true
 		}
-		return true
+		p := skipHorizontalSpace(text, phEnd)
+		if p < len(text) {
+			switch text[p] {
+			case '\r', '\n', ',', ';', '`', ')', ']', '}':
+				// 合法 Header 结束边界
+			case '.':
+				// 仅允许句子末尾句点（后跟空白、换行或 EOF），拒绝 ".suffix" 拼接。
+				if p+1 < len(text) && !isHeaderEndSeparator(text[p+1]) {
+					return true
+				}
+			default:
+				return true
+			}
+		}
+		offset = p
 	}
 	return false
 }
@@ -144,33 +351,6 @@ func headerOpeningQuote(text string, start, end int) byte {
 	return 0
 }
 
-func extractAuthHeaderCandidate(rest string, openQuote byte) string {
-	if nl := strings.IndexAny(rest, "\r\n"); nl >= 0 {
-		rest = rest[:nl]
-	}
-	if rest == "" {
-		return ""
-	}
-	if openQuote != 0 {
-		if closeIdx := strings.IndexByte(rest, openQuote); closeIdx >= 0 {
-			rest = rest[:closeIdx]
-		}
-		return strings.TrimSpace(rest)
-	}
-	if rest[0] == '"' || rest[0] == '\'' {
-		q := rest[0]
-		inner := rest[1:]
-		if closeIdx := strings.IndexByte(inner, q); closeIdx >= 0 {
-			return strings.TrimSpace(inner[:closeIdx])
-		}
-		return strings.TrimSpace(inner)
-	}
-	if cut := strings.IndexAny(rest, ",;\x60\"'"); cut >= 0 {
-		rest = rest[:cut]
-	}
-	return strings.TrimSpace(rest)
-}
-
 func containsBearerCredential(text string, strictStructured bool) bool {
 	for offset := 0; offset < len(text); {
 		loc := secretBearerPrefixRe.FindStringIndex(text[offset:])
@@ -179,27 +359,65 @@ func containsBearerCredential(text string, strictStructured bool) bool {
 		}
 		start, end := offset+loc[0], offset+loc[1]
 		offset = end
-		// 正则使用切片 text[offset:] 搜索时，切片起点可能落在单词中间（如 "nonbearer "）；
-		// 显式核验 start 之前不是 ASCII 单词字符，保持与完整字符串上的 \b 语义完全一致。
+		// 正则使用切片 text[offset:] 搜索时，显式核验 start 之前不是 ASCII 单词字符，保持完整字符串上的 \b 语义一致。
 		if start > 0 && isASCIIWordChar(text[start-1]) {
 			continue
 		}
+		if end >= len(text) {
+			continue
+		}
 		hasNewline := strings.ContainsAny(text[start:end], "\r\n")
-		rest := boundedTail(text[end:], maxPlaceholderScanBytes)
-		if nl := strings.IndexAny(rest, "\r\n"); nl >= 0 {
-			rest = rest[:nl]
+
+		// 1) 代码字符串字面量拼接（仅当配对起始引号紧贴 "Bearer" 之前，如 'Bearer ' + accessToken，且闭合引号后为合法分隔符）不视作凭据。
+		if !strictStructured && !hasNewline && (text[end] == '\'' || text[end] == '"') {
+			if start > 0 && text[start-1] == text[end] && (end+1 >= len(text) || isHeaderEndSeparator(text[end+1])) {
+				offset = end + 1
+				continue
+			}
 		}
-		if !strictStructured && !hasNewline && startsWithCompletePlaceholder(rest) {
-			continue
+
+		// 2) 非严格、同一行场景允许完整的结构化占位符（${VAR}、{{VAR}}、<Label>），且直接核验原文后续边界。
+		if !strictStructured && !hasNewline {
+			if phEnd, ok := matchCompletePlaceholderAt(text, end); ok {
+				offset = phEnd
+				continue
+			}
 		}
-		tok := leadingBearerToken(text, start, rest)
-		if tok == "" {
-			continue
+
+		// 3) 若以引号开头（且不是上述配对闭合引号），检查是否为空引号 "" 或直接拒收引号内任意非空/跨行凭据（如 Bearer "+CANARY" / Bearer "\n  CANARY"）。
+		if text[end] == '\'' || text[end] == '"' {
+			q := text[end]
+			p := skipHorizontalSpace(text, end+1)
+			if !strictStructured && !hasNewline && p < len(text) && text[p] == q && (p+1 >= len(text) || isHeaderEndSeparator(text[p+1])) {
+				offset = p + 1
+				continue
+			}
+			return true
 		}
+
+		// 4) 其他非空白起始字符：结构化模式与跨行模式直接拒绝；自然语言模式仅放行严格限定的同一行认证术语词。
 		if strictStructured || hasNewline {
 			return true
 		}
+		tokEnd := end
+		for tokEnd < len(text) {
+			switch text[tokEnd] {
+			case ' ', '\t', '\r', '\n', '"', '\'', '`', ',', ';':
+				goto tokDone
+			}
+			tokEnd++
+			// 自然语言豁免词最长不超过 20 字符；超出即可直接判定非自然语言豁免并拒绝，避免无界回扫。
+			if tokEnd-end > 20 {
+				return true
+			}
+		}
+	tokDone:
+		tok := text[end:tokEnd]
+		if tok == "" {
+			continue
+		}
 		if isBearerProseContext(text, start, tok) {
+			offset = tokEnd
 			continue
 		}
 		return true
@@ -209,77 +427,6 @@ func containsBearerCredential(text string, strictStructured bool) bool {
 
 func isASCIIWordChar(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
-}
-
-func leadingBearerToken(text string, start int, rest string) string {
-	if rest == "" {
-		return ""
-	}
-	// 字符串字面量拼接（如 'Bearer ' + accessToken）或空值闭合引号（如 "Authorization: Bearer "）不视作明文凭据。
-	if rest[0] == '\'' || rest[0] == '"' {
-		if (start > 0 && text[start-1] == rest[0]) || len(rest) == 1 || strings.IndexByte(" \t\r\n,;)]}+", rest[1]) >= 0 {
-			return ""
-		}
-		rest = rest[1:]
-	}
-	idx := strings.IndexAny(rest, " \t\"'`,;")
-	if idx < 0 {
-		return rest
-	}
-	return rest[:idx]
-}
-
-func isCompletePlaceholder(s string) bool {
-	s = strings.TrimSpace(s)
-	s = strings.TrimRight(s, ".,;:)")
-	if placeholderEnvRe.MatchString(s) || placeholderMustacheRe.MatchString(s) {
-		return true
-	}
-	if placeholderAngleRe.MatchString(s) {
-		return strings.TrimSpace(s[1:len(s)-1]) != ""
-	}
-	return false
-}
-
-func startsWithCompletePlaceholder(rest string) bool {
-	if rest == "" {
-		return false
-	}
-	var end int
-	switch {
-	case strings.HasPrefix(rest, "<"):
-		idx := strings.IndexByte(rest, '>')
-		if idx <= 1 {
-			return false
-		}
-		if !placeholderAngleRe.MatchString(rest[:idx+1]) || strings.TrimSpace(rest[1:idx]) == "" {
-			return false
-		}
-		end = idx + 1
-	case strings.HasPrefix(rest, "${"):
-		idx := strings.IndexByte(rest, '}')
-		if idx <= 2 || !placeholderEnvRe.MatchString(rest[:idx+1]) {
-			return false
-		}
-		end = idx + 1
-	case strings.HasPrefix(rest, "{{"):
-		idx := strings.Index(rest, "}}")
-		if idx <= 2 || !placeholderMustacheRe.MatchString(rest[:idx+2]) {
-			return false
-		}
-		end = idx + 2
-	default:
-		return false
-	}
-	if end == len(rest) {
-		return true
-	}
-	switch rest[end] {
-	case ' ', '\t', '"', '\'', '`', ',', ';', '.', ')', ']', '}':
-		return true
-	default:
-		return false
-	}
 }
 
 func prevSameLineNonSpace(text string, pos int) (byte, bool) {
@@ -497,12 +644,18 @@ func isHFSDotGitPart(part string) bool {
 	return n == 4 && string(filtered[:4]) == ".git"
 }
 
-func sameAsSiblingDotGit(parentRoot *os.Root, info os.FileInfo) bool {
+func sameAsSiblingDotGit(parentRoot *os.Root, info os.FileInfo) (bool, error) {
 	if parentRoot == nil || info == nil {
-		return false
+		return false, nil
 	}
 	dotGitInfo, err := parentRoot.Lstat(".git")
-	return err == nil && os.SameFile(info, dotGitInfo)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return os.SameFile(info, dotGitInfo), nil
 }
 
 // openNoSymlinkParent 从卷根逐级检查并打开 path 的父目录为 *os.Root，拒绝任意中间符号链接。
@@ -617,8 +770,14 @@ func stepNoSymlink(cur *os.Root, resolved, part string, createMissing, rejectDot
 	if !info.IsDir() {
 		return nil, "", fmt.Errorf("expected directory in path: %q", part)
 	}
-	if rejectDotGit && sameAsSiblingDotGit(cur, info) {
-		return nil, "", fmt.Errorf("unsafe output directory")
+	if rejectDotGit {
+		isDotGit, gErr := sameAsSiblingDotGit(cur, info)
+		if gErr != nil {
+			return nil, "", gErr
+		}
+		if isDotGit {
+			return nil, "", fmt.Errorf("unsafe output directory")
+		}
 	}
 	next, err := cur.OpenRoot(part)
 	if err != nil {

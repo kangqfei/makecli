@@ -1091,11 +1091,22 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 		if _, _, err := skillSource(cleanDir); err != nil {
 			t.Fatalf("natural-language bearer documentation rejected: %v", err)
 		}
+		longVar129 := "MAKE_NAMESPACE_" + strings.Repeat("V", 114) // 129 chars
+		angle257 := "<" + strings.Repeat("a", 64) + " " + strings.Repeat("b", 63) + " " + strings.Repeat("c", 63) + " " + strings.Repeat("d", 62) + ">"
+		angle258 := "<" + strings.Repeat("a", 64) + " " + strings.Repeat("b", 63) + " " + strings.Repeat("c", 63) + " " + strings.Repeat("d", 63) + ">"
+		if len(longVar129) != 129 || len(angle257) != 257 || len(angle258) != 258 {
+			t.Fatalf("test fixture lengths wrong: var=%d a257=%d a258=%d", len(longVar129), len(angle257), len(angle258))
+		}
 		for _, okPrompt := range []string{
 			"Service already uses bearer auth and requires a bearer token.",
 			`curl -H "Authorization: Bearer ${TOKEN}"`,
 			`curl -H 'Authorization: Bearer <JWT Token>'`,
 			`curl -H "Authorization: Bearer {{TOKEN}}" -H "X-Foo: 1"`,
+			"Send `Authorization: Bearer <JWT Token>`.",
+			fmt.Sprintf(`curl -H "Authorization: Bearer ${%s}"`, longVar129),
+			fmt.Sprintf(`curl -H "Authorization: Bearer {{%s}}"`, longVar129),
+			fmt.Sprintf(`Authorization: Bearer ${%s}`, longVar129),
+			"Use Bearer " + angle258 + " for docs.",
 		} {
 			if err := validatePromptText("--prompt", okPrompt); err != nil {
 				t.Fatalf("legitimate bearer prompt %q rejected: %v", okPrompt, err)
@@ -1119,6 +1130,21 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 			`curl -H "Authorization: Bearer ${TOKEN} extra"`,
 			`curl -H "Authorization: Bearer ACCESS"`,
 			`curl -H "Authorization: Bearer token"`,
+			`curl -H "Authorization: Bearer ${TOKEN}"CANARY987654`,
+			`curl -H "Authorization: Bearer "+CANARY987654`,
+			`curl -H "Authorization: Token "CANARY987654`,
+			"curl -H \"Authorization: Token \"`echo CANARY987654`",
+			`Authorization: " Token CANARY987654"`,
+			"Authorization: Token \"\n  CANARY987654\"",
+			"Authorization: Bearer \"\n  CANARY987654\"",
+			`Bearer "+CANARY987654"`,
+			`curl -H "Authorization: Bearer ${TOKEN}` + strings.Repeat(" ", 249) + `CANARY987654"`,
+			`curl -H "Authorization: Bearer ${TOKEN}` + strings.Repeat(" ", 250) + `CANARY987654"`,
+			"Authorization: Bearer " + angle257 + "CANARY987654",
+			"Authorization: Bearer " + angle258 + "CANARY987654",
+			"Use Bearer " + angle257 + "CANARY987654",
+			"Use Bearer " + angle258 + "CANARY987654",
+			"Use Bearer <JWT Token>.CANARY987654",
 			"Authorization: Bearer\n  CANARY987654",
 			"Bearer\r\n  CANARY987654",
 			"Bearer \nCANARY987654",
@@ -1149,6 +1175,11 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 			"Bearer \nCANARY987654",
 			"Authorization: Token\n  CANARY987654",
 			`curl -H "Authorization: Bearer ${TOKEN}"`,
+			`Authorization: " Token CANARY987654"`,
+			"Authorization: Token \"\n  CANARY987654\"",
+			"Authorization: Bearer \"\n  CANARY987654\"",
+			`Bearer "+CANARY987654"`,
+			`curl -H "Authorization: Token "CANARY987654`,
 		} {
 			if err := checkConfig(map[string]any{"authHeader": badCfg}); err == nil {
 				t.Errorf("structured config authHeader=%q must be rejected", badCfg)
@@ -1261,11 +1292,24 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 			t.Fatal(err)
 		}
 		defer func() { _ = aliasRoot.Close() }()
-		if dotGitInfo, err := aliasRoot.Lstat(".git"); err != nil || !sameAsSiblingDotGit(aliasRoot, dotGitInfo) {
-			t.Fatalf("sameAsSiblingDotGit did not match sibling .git: err=%v", err)
+		if dotGitInfo, err := aliasRoot.Lstat(".git"); err != nil {
+			t.Fatal(err)
+		} else if matched, gerr := sameAsSiblingDotGit(aliasRoot, dotGitInfo); gerr != nil || !matched {
+			t.Fatalf("sameAsSiblingDotGit did not match sibling .git: matched=%v err=%v", matched, gerr)
 		}
-		if regInfo, err := aliasRoot.Lstat("regular"); err != nil || sameAsSiblingDotGit(aliasRoot, regInfo) {
-			t.Fatalf("sameAsSiblingDotGit falsely matched regular directory: err=%v", err)
+		if regInfo, err := aliasRoot.Lstat("regular"); err != nil {
+			t.Fatal(err)
+		} else if matched, gerr := sameAsSiblingDotGit(aliasRoot, regInfo); gerr != nil || matched {
+			t.Fatalf("sameAsSiblingDotGit falsely matched regular directory: matched=%v err=%v", matched, gerr)
+		}
+		// 关闭后的 *os.Root 触发非 ErrNotExist 的 Lstat 异常，必须 fail-closed 返回错误。
+		closedInfo, err := aliasRoot.Lstat("regular")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = aliasRoot.Close()
+		if _, gerr := sameAsSiblingDotGit(aliasRoot, closedInfo); gerr == nil {
+			t.Fatal("sameAsSiblingDotGit must fail closed on non-ErrNotExist Lstat errors")
 		}
 
 		// 对照正例：.github 目录不误判为 .git。
