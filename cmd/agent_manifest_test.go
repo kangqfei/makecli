@@ -831,12 +831,11 @@ properties:
 
 func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 	const canary = "sk-CANARY9876543210secret"
-	allCanaries := []string{canary, "CANARY987654", "ClIeNt", "dTpw", "dTo/", "dTo+", "dTo=", "OmE=", "abcde"}
-	assertNoSecretLeak := func(t *testing.T, label, stdout, stderr string, err error) {
+	assertNoSecretLeak := func(t *testing.T, label, stdout, stderr string, err error, forbidden ...string) {
 		t.Helper()
 		allOut := stdout + "\n" + stderr + "\n" + err.Error()
-		for _, tok := range allCanaries {
-			if strings.Contains(allOut, tok) {
+		for _, tok := range forbidden {
+			if tok != "" && strings.Contains(allOut, tok) {
 				t.Fatalf("%s: leaked secret token %q in stdout/stderr/error: stdout=%q stderr=%q err=%v", label, tok, stdout, stderr, err)
 			}
 		}
@@ -856,7 +855,7 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 		if err == nil || len(h.calls) != 0 {
 			t.Fatalf("expected local rejection with 0 requests, err=%v calls=%d", err, len(h.calls))
 		}
-		assertNoSecretLeak(t, "manifest promptFile", stdout, stderr, err)
+		assertNoSecretLeak(t, "manifest promptFile", stdout, stderr, err, canary)
 	})
 
 	t.Run("imperative create/update/binding reject secret values and oversized/non-UTF8 prompt files with zero network", func(t *testing.T) {
@@ -881,78 +880,95 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 		oversizedPrompt := filepath.Join(dir, "huge.txt")
 		writeTestFile(t, oversizedPrompt, bytes.Repeat([]byte("a"), 32769))
 
-		cases := [][]string{
-			{"create", "demo", "--app", "shop", "--model", "m", "--prompt-file", secretPrompt},
-			{"create", "demo", "--app", "shop", "--model", "m", "--prompt-file", multilinePrompt},
-			{"skill", "push", multilineSkill, "--app", "shop", "--dry-run"},
-			{"create", "demo", "--app", "shop", "--model", "m", "--prompt-file", nonUTF8Prompt},
-			{"create", "demo", "--app", "shop", "--model", "m", "--prompt-file", oversizedPrompt},
-			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"note":"Bearer ` + canary + `"}}]`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"endpoint":"https://demo.invalid/callback?token=CANARY987654"}}]`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"endpoint":"https://demo.invalid/callback?access_token=CANARY987654"}}]`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"endpoint":"https://demo.invalid/callback?api-key=CANARY987654"}}]`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"dsn":"postgres://demo:CANARY987654@db.invalid/app"}}]`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"header":"Basic dTpw"}}]`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"header":"Basic dTo/"}}]`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"header":"Basic dTo+"}}]`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"header":"Basic dTo="}}]`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"header":"Basic OmE="}}]`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"header":"Bearer abcde"}}]`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Bearer ClIeNt"}}]`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Bearer SERVER"}}]`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Bearer ACCESS"}}]`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Bearer\n  CANARY987654"}}]`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Bearer\r\n  CANARY987654"}}]`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Bearer \nCANARY987654"}}]`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Authorization: Bearer\n  CANARY987654"}}]`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Authorization: Token\n  CANARY987654"}}]`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Authorization: \" Token CANARY987654\""}}]`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Authorization: Token \"\n  CANARY987654\""}}]`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Authorization: Bearer \"\n  CANARY987654\""}}]`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Bearer \"+CANARY987654\""}}]`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"curl -H \"Authorization: Token \"CANARY987654"}}]`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"curl -H \"Authorization: Token \"` + "` echo CANARY987654`" + `"}}]`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"curl -H \"Authorization: Bearer ${TOKEN}\"` + "` echo CANARY987654`" + `"}}]`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Use Bearer ` + "`CANARY987654`" + `"}}]`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"expr":"SELECT 'Authorization: Basic '||'dTpw'"}}]`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"expr":"=\"Authorization: Basic \"&\"dTpw\""}}]`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Run ```curl -H \"Authorization: Token \"` echo CANARY987654` \"$url\"``` now."},
-			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Run ```curl -H \"Authorization: Bearer ${TOKEN}\"` echo CANARY987654` \"$url\"``` now."},
-			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Use ``Bearer ` CANARY987654 ` ``."},
-			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `Authorization: Token ${TOKEN}）CANARY987654`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `Use Bearer ${TOKEN}:CANARY987654`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `SELECT 'Authorization: Basic '||'dTpw'`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `="Authorization: Basic "&"dTpw"`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `Authorization: " Token CANARY987654"`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Authorization: Token \"\n  CANARY987654\""},
-			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Authorization: Bearer \"\n  CANARY987654\""},
-			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `Bearer "+CANARY987654"`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `curl -H "Authorization: Token "CANARY987654`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `curl -H "Authorization: Bearer "+CANARY987654`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `curl -H "Authorization: Bearer ${TOKEN}"CANARY987654`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "curl -H \"Authorization: Token \"` echo CANARY987654`"},
-			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "curl -H \"Authorization: Bearer ${TOKEN}\"` echo CANARY987654`"},
-			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `Authorization: Token ${TOKEN}]CANARY987654`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `Authorization: Token ${TOKEN})CANARY987654`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `Authorization: Token ${TOKEN}}CANARY987654`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Use Bearer `CANARY987654`"},
-			{"update", "demo", "--app", "shop", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Bearer ClIeNt"}}]`},
-			{"binding", "update", "demo", "--app", "shop", "--binding", "b1", "--config-json", `{"authHeader":"Bearer ClIeNt"}`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Authorization: Bearer $CANARY987654"},
-			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Authorization: Bearer <CANARY987654"},
-			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Authorization: Bearer {CANARY987654"},
-			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Authorization: Bearer <tok>CANARY987654"},
-			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"note":"password=123"}}]`},
-			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"Bearer ` + canary + `":"ok"}}]`},
-			{"create", "demo", "--app", "shop", "--model", canary},
-			{"update", "demo", "--app", "shop", "--prompt-file", secretPrompt},
-			{"update", "demo", "--app", "shop", "--model", canary},
-			{"update", "demo", "--app", "shop", "--plugins-json", `[{"pluginKey":"custom","config":{"custom_auth":"` + canary + `"}}]`},
-			{"binding", "update", "demo", "--app", "shop", "--binding", "b1", "--config-json", `{"endpoint":"https://u:` + canary + `@example.com"}`},
-			{"binding", "update", "demo", "--app", "shop", "--binding", "b1", "--config-json", `{"endpoint":"https://demo.invalid/cb?access_token=CANARY987654"}`},
-			{"binding", "update", "demo", "--app", "shop", "--binding", "b1", "--config-json", `{"token":null}`},
+		cases := []struct {
+			args      []string
+			forbidden []string
+		}{
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt-file", secretPrompt}, []string{canary}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt-file", multilinePrompt}, []string{"CANARY987654"}},
+			{[]string{"skill", "push", multilineSkill, "--app", "shop", "--dry-run"}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt-file", nonUTF8Prompt}, nil},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt-file", oversizedPrompt}, nil},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"note":"Bearer ` + canary + `"}}]`}, []string{canary}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"endpoint":"https://demo.invalid/callback?token=CANARY987654"}}]`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"endpoint":"https://demo.invalid/callback?access_token=CANARY987654"}}]`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"endpoint":"https://demo.invalid/callback?api-key=CANARY987654"}}]`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"dsn":"postgres://demo:CANARY987654@db.invalid/app"}}]`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"header":"Basic dTpw"}}]`}, []string{"dTpw"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"header":"Basic dTo/"}}]`}, []string{"dTo/"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"header":"Basic dTo+"}}]`}, []string{"dTo+"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"header":"Basic dTo="}}]`}, []string{"dTo="}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"header":"Basic OmE="}}]`}, []string{"OmE="}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"header":"Bearer abcde"}}]`}, []string{"abcde"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Bearer ClIeNt"}}]`}, []string{"ClIeNt"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Bearer SERVER"}}]`}, []string{"SERVER"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Bearer ACCESS"}}]`}, []string{"ACCESS"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Bearer\n  CANARY987654"}}]`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Bearer\r\n  CANARY987654"}}]`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Bearer \nCANARY987654"}}]`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Authorization: Bearer\n  CANARY987654"}}]`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Authorization: Token\n  CANARY987654"}}]`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Authorization: \" Token CANARY987654\""}}]`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Authorization: Token \"\n  CANARY987654\""}}]`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Authorization: Bearer \"\n  CANARY987654\""}}]`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Bearer \"+CANARY987654\""}}]`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"curl -H \"Authorization: Token \"CANARY987654"}}]`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"curl -H \"Authorization: Token \"` + "` echo CANARY987654`" + `"}}]`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"curl -H \"Authorization: Bearer ${TOKEN}\"` + "` echo CANARY987654`" + `"}}]`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Use Bearer ` + "`CANARY987654`" + `"}}]`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"expr":"SELECT 'Authorization: Basic '||'dTpw'"}}]`}, []string{"dTpw"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"expr":"SELECT 'Authorization: Basic ' || 'dTpw'"}}]`}, []string{"dTpw"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"expr":"SELECT 'Authorization: Basic '\n || 'dTpw'"}}]`}, []string{"dTpw"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"expr":"=\"Authorization: Basic \"&\"dTpw\""}}]`}, []string{"dTpw"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"expr":"=\"Authorization: Basic \" & \"dTpw\""}}]`}, []string{"dTpw"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"expr":"\"Authorization: Basic \" + \"dTpw\""}}]`}, []string{"dTpw"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"expr":"SELECT CONCAT('Authorization: Basic ', 'dTpw')"}}]`}, []string{"dTpw"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"expr":"SELECT 'Authorization: Basic ';"}}]`}, []string{"Authorization: Basic"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"expr":"'Bearer ' + 'CANARY987654'"}}]`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Run ```curl -H \"Authorization: Token \"` echo CANARY987654` \"$url\"``` now."}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Run ```curl -H \"Authorization: Bearer ${TOKEN}\"` echo CANARY987654` \"$url\"``` now."}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Use ``Bearer ` CANARY987654 ` ``."}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `Authorization: Token ${TOKEN}）CANARY987654`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `Use Bearer ${TOKEN}:CANARY987654`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `SELECT 'Authorization: Basic '||'dTpw'`}, []string{"dTpw"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `SELECT 'Authorization: Basic ' || 'dTpw'`}, []string{"dTpw"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "SELECT 'Authorization: Basic '\n || 'dTpw'"}, []string{"dTpw"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `="Authorization: Basic "&"dTpw"`}, []string{"dTpw"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `="Authorization: Basic " & "dTpw"`}, []string{"dTpw"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `"Authorization: Basic " + "dTpw"`}, []string{"dTpw"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `SELECT CONCAT('Authorization: Basic ', 'dTpw')`}, []string{"dTpw"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `'Bearer ' + 'CANARY987654'`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `curl "$url" -H "Authorization: Bearer ${TOKEN}";"CANARY987654"`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `Authorization: " Token CANARY987654"`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Authorization: Token \"\n  CANARY987654\""}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Authorization: Bearer \"\n  CANARY987654\""}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `Bearer "+CANARY987654"`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `curl -H "Authorization: Token "CANARY987654`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `curl -H "Authorization: Bearer "+CANARY987654`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `curl -H "Authorization: Bearer ${TOKEN}"CANARY987654`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "curl -H \"Authorization: Token \"` echo CANARY987654`"}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "curl -H \"Authorization: Bearer ${TOKEN}\"` echo CANARY987654`"}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `Authorization: Token ${TOKEN}]CANARY987654`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `Authorization: Token ${TOKEN})CANARY987654`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", `Authorization: Token ${TOKEN}}CANARY987654`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Use Bearer `CANARY987654`"}, []string{"CANARY987654"}},
+			{[]string{"update", "demo", "--app", "shop", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Bearer ClIeNt"}}]`}, []string{"ClIeNt"}},
+			{[]string{"binding", "update", "demo", "--app", "shop", "--binding", "b1", "--config-json", `{"authHeader":"Bearer ClIeNt"}`}, []string{"ClIeNt"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Authorization: Bearer $CANARY987654"}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Authorization: Bearer <CANARY987654"}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Authorization: Bearer {CANARY987654"}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Authorization: Bearer <tok>CANARY987654"}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"note":"password=123"}}]`}, []string{"password=123"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"Bearer ` + canary + `":"ok"}}]`}, []string{canary}},
+			{[]string{"create", "demo", "--app", "shop", "--model", canary}, []string{canary}},
+			{[]string{"update", "demo", "--app", "shop", "--prompt-file", secretPrompt}, []string{canary}},
+			{[]string{"update", "demo", "--app", "shop", "--model", canary}, []string{canary}},
+			{[]string{"update", "demo", "--app", "shop", "--plugins-json", `[{"pluginKey":"custom","config":{"custom_auth":"` + canary + `"}}]`}, []string{canary}},
+			{[]string{"binding", "update", "demo", "--app", "shop", "--binding", "b1", "--config-json", `{"endpoint":"https://u:` + canary + `@example.com"}`}, []string{canary}},
+			{[]string{"binding", "update", "demo", "--app", "shop", "--binding", "b1", "--config-json", `{"endpoint":"https://demo.invalid/cb?access_token=CANARY987654"}`}, []string{"CANARY987654"}},
+			{[]string{"binding", "update", "demo", "--app", "shop", "--binding", "b1", "--config-json", `{"token":null}`}, []string{"token"}},
 		}
-		for _, args := range cases {
+		for _, tc := range cases {
 			notifyCount = 0
 			hits := 0
 			var stdout string
@@ -961,51 +977,61 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 				stdout, err = runWave(t, func(w waveRequest) any {
 					hits++
 					return waveData()
-				}, args...)
+				}, tc.args...)
 			})
 			if err == nil {
-				t.Errorf("args %v: expected local rejection", args)
+				t.Errorf("args %v: expected local rejection", tc.args)
 				continue
 			}
 			if hits != 0 || notifyCount != 0 {
-				t.Errorf("args %v: expected 0 network requests and notifyCount=0, got hits=%d notifyCount=%d", args, hits, notifyCount)
+				t.Errorf("args %v: expected 0 network requests and notifyCount=0, got hits=%d notifyCount=%d", tc.args, hits, notifyCount)
 			}
-			assertNoSecretLeak(t, fmt.Sprintf("args %v", args), stdout, stderr, err)
+			assertNoSecretLeak(t, fmt.Sprintf("args %v", tc.args), stdout, stderr, err, tc.forbidden...)
 		}
 	})
 
 	t.Run("declarative URL query params, postgres DSN, short Basic, secret map keys, and model secrets rejected with zero network", func(t *testing.T) {
 		yamlCases := []struct {
-			name    string
-			body    string
-			wantErr string
+			name      string
+			body      string
+			wantErr   string
+			forbidden []string
 		}{
-			{"URL ?token= query param", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        endpoint: https://demo.invalid/cb?token=CANARY987654\n", "credentials are not allowed"},
-			{"URL ?access_token= query param", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        endpoint: https://demo.invalid/cb?foo=1&access_token=CANARY987654\n", "credentials are not allowed"},
-			{"URL ?api-key= query param", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        endpoint: https://demo.invalid/cb?api-key=CANARY987654\n", "credentials are not allowed"},
-			{"postgres DSN userinfo", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        dsn: postgres://demo:CANARY987654@db.invalid/app\n", "credentials are not allowed"},
-			{"short Basic dTpw credential", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: Basic dTpw\n", "credentials are not allowed"},
-			{"short Basic dTo/ trailing slash", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: \"Basic dTo/\"\n", "credentials are not allowed"},
-			{"short Basic dTo+ trailing plus", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: \"Basic dTo+\"\n", "credentials are not allowed"},
-			{"short Basic dTo= trailing eq", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: \"Basic dTo=\"\n", "credentials are not allowed"},
-			{"short Basic OmE= leading colon", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: \"Basic OmE=\"\n", "credentials are not allowed"},
-			{"short Bearer abcde", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: \"Bearer abcde\"\n", "credentials are not allowed"},
-			{"structured Bearer ClIeNt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: \"Bearer ClIeNt\"\n", "credentials are not allowed"},
-			{"structured Bearer SERVER", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: \"Bearer SERVER\"\n", "credentials are not allowed"},
-			{"structured Bearer ACCESS", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: \"Bearer ACCESS\"\n", "credentials are not allowed"},
-			{"multiline YAML Bearer credential in config", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: |\n          Bearer\n          CANARY987654\n", "credentials are not allowed"},
-			{"multiline YAML Authorization Token in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: |\n    Authorization: Token\n      CANARY987654\n", "plaintext credential detected"},
-			{"partial placeholder dollar secret in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: \"Authorization: Bearer $CANARY987654\"\n", "plaintext credential detected"},
-			{"unclosed angle placeholder in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: \"Authorization: Bearer <CANARY987654\"\n", "plaintext credential detected"},
-			{"unclosed brace placeholder in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: \"Authorization: Bearer {CANARY987654\"\n", "plaintext credential detected"},
-			{"triple-backtick shell backtick in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: |\n    Run ```curl -H \"Authorization: Token \"` echo CANARY987654` \"$url\"``` now.\n", "plaintext credential detected"},
-			{"double-backtick standalone Bearer in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: |\n    Use ``Bearer ` CANARY987654 ` ``.\n", "plaintext credential detected"},
-			{"unpaired CJK bracket suffix in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: \"Authorization: Token ${TOKEN}）CANARY987654\"\n", "plaintext credential detected"},
-			{"SQL concat Basic in config", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        expr: \"SELECT 'Authorization: Basic '||'dTpw'\"\n", "credentials are not allowed"},
-			{"formula concat Basic in config", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        expr: '=\"Authorization: Basic \"&\"dTpw\"'\n", "credentials are not allowed"},
-			{"short password=123", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        note: \"password=123\"\n", "credentials are not allowed"},
-			{"secret-bearing dynamic map key", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        \"Bearer CANARY987654\": ok\n", "credentials are not allowed"},
-			{"secret in properties.model", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  model: " + canary + "\n", "plaintext credential detected"},
+			{"URL ?token= query param", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        endpoint: https://demo.invalid/cb?token=CANARY987654\n", "credentials are not allowed", []string{"CANARY987654"}},
+			{"URL ?access_token= query param", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        endpoint: https://demo.invalid/cb?foo=1&access_token=CANARY987654\n", "credentials are not allowed", []string{"CANARY987654"}},
+			{"URL ?api-key= query param", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        endpoint: https://demo.invalid/cb?api-key=CANARY987654\n", "credentials are not allowed", []string{"CANARY987654"}},
+			{"postgres DSN userinfo", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        dsn: postgres://demo:CANARY987654@db.invalid/app\n", "credentials are not allowed", []string{"CANARY987654"}},
+			{"short Basic dTpw credential", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: Basic dTpw\n", "credentials are not allowed", []string{"dTpw"}},
+			{"short Basic dTo/ trailing slash", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: \"Basic dTo/\"\n", "credentials are not allowed", []string{"dTo/"}},
+			{"short Basic dTo+ trailing plus", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: \"Basic dTo+\"\n", "credentials are not allowed", []string{"dTo+"}},
+			{"short Basic dTo= trailing eq", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: \"Basic dTo=\"\n", "credentials are not allowed", []string{"dTo="}},
+			{"short Basic OmE= leading colon", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: \"Basic OmE=\"\n", "credentials are not allowed", []string{"OmE="}},
+			{"short Bearer abcde", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: \"Bearer abcde\"\n", "credentials are not allowed", []string{"abcde"}},
+			{"structured Bearer ClIeNt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: \"Bearer ClIeNt\"\n", "credentials are not allowed", []string{"ClIeNt"}},
+			{"structured Bearer SERVER", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: \"Bearer SERVER\"\n", "credentials are not allowed", []string{"SERVER"}},
+			{"structured Bearer ACCESS", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: \"Bearer ACCESS\"\n", "credentials are not allowed", []string{"ACCESS"}},
+			{"multiline YAML Bearer credential in config", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: |\n          Bearer\n          CANARY987654\n", "credentials are not allowed", []string{"CANARY987654"}},
+			{"multiline YAML Authorization Token in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: |\n    Authorization: Token\n      CANARY987654\n", "plaintext credential detected", []string{"CANARY987654"}},
+			{"partial placeholder dollar secret in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: \"Authorization: Bearer $CANARY987654\"\n", "plaintext credential detected", []string{"CANARY987654"}},
+			{"unclosed angle placeholder in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: \"Authorization: Bearer <CANARY987654\"\n", "plaintext credential detected", []string{"CANARY987654"}},
+			{"unclosed brace placeholder in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: \"Authorization: Bearer {CANARY987654\"\n", "plaintext credential detected", []string{"CANARY987654"}},
+			{"triple-backtick shell backtick in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: |\n    Run ```curl -H \"Authorization: Token \"` echo CANARY987654` \"$url\"``` now.\n", "plaintext credential detected", []string{"CANARY987654"}},
+			{"double-backtick standalone Bearer in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: |\n    Use ``Bearer ` CANARY987654 ` ``.\n", "plaintext credential detected", []string{"CANARY987654"}},
+			{"unpaired CJK bracket suffix in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: \"Authorization: Token ${TOKEN}）CANARY987654\"\n", "plaintext credential detected", []string{"CANARY987654"}},
+			{"SQL concat Basic in config", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        expr: \"SELECT 'Authorization: Basic '||'dTpw'\"\n", "credentials are not allowed", []string{"dTpw"}},
+			{"spaced SQL concat Basic in config", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        expr: \"SELECT 'Authorization: Basic ' || 'dTpw'\"\n", "credentials are not allowed", []string{"dTpw"}},
+			{"spaced SQL concat Basic in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: \"SELECT 'Authorization: Basic ' || 'dTpw'\"\n", "plaintext credential detected", []string{"dTpw"}},
+			{"multiline SQL concat Basic in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: |\n    SELECT 'Authorization: Basic '\n      || 'dTpw'\n", "plaintext credential detected", []string{"dTpw"}},
+			{"formula concat Basic in config", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        expr: '=\"Authorization: Basic \"&\"dTpw\"'\n", "credentials are not allowed", []string{"dTpw"}},
+			{"spaced formula concat Basic in config", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        expr: '=\"Authorization: Basic \" & \"dTpw\"'\n", "credentials are not allowed", []string{"dTpw"}},
+			{"spaced formula concat Basic in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: '=\"Authorization: Basic \" & \"dTpw\"'\n", "plaintext credential detected", []string{"dTpw"}},
+			{"plus concat Basic in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: '\"Authorization: Basic \" + \"dTpw\"'\n", "plaintext credential detected", []string{"dTpw"}},
+			{"SQL CONCAT Basic in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: \"SELECT CONCAT('Authorization: Basic ', 'dTpw')\"\n", "plaintext credential detected", []string{"dTpw"}},
+			{"Bearer literal plus concat in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: \"'Bearer ' + 'CANARY987654'\"\n", "plaintext credential detected", []string{"CANARY987654"}},
+			{"semicolon Basic statement in config", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        expr: \"SELECT 'Authorization: Basic ';\"\n", "credentials are not allowed", []string{"Authorization: Basic"}},
+			{"short password=123", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        note: \"password=123\"\n", "credentials are not allowed", []string{"password=123"}},
+			{"secret-bearing dynamic map key", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        \"Bearer CANARY987654\": ok\n", "credentials are not allowed", []string{"CANARY987654"}},
+			{"secret in properties.model", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  model: " + canary + "\n", "plaintext credential detected", []string{canary}},
 		}
 		for _, tc := range yamlCases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1023,16 +1049,17 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 				if !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("%s: expected error containing %q, got %v", tc.name, tc.wantErr, err)
 				}
-				assertNoSecretLeak(t, tc.name, stdout, stderr, err)
+				assertNoSecretLeak(t, tc.name, stdout, stderr, err, tc.forbidden...)
 			})
 		}
 
-		// 对照正例：移除凭据并保留普通英文 "Basic setup guide" 与 "requires a bearer token / already uses bearer auth" 文本。
+		// 对照正例：移除凭据并保留普通英文、CommonMark 未配对反引号及紧凑 Shell 命令，确认零误报。
 		h := newManifestHarness(t)
 		p := filepath.Join(t.TempDir(), "clean-agent.yaml")
-		writeTestFile(t, p, []byte("type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  model: small\n  description: Basic setup guide for bearer auth\n  prompt: Service already uses bearer auth and requires a bearer token.\n  plugins:\n    - pluginKey: custom\n      config:\n        endpoint: https://demo.invalid/cb?mode=strict\n        note: Basic usage notes\n"))
+		cleanPrompt := "Service already uses bearer auth and requires a bearer token. Write `` literally, then use `Authorization: Bearer ${TOKEN}`. Run `curl \"$url\" -H \"Authorization: Bearer ${TOKEN}\"&&echo ok`."
+		writeTestFile(t, p, []byte("type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  model: small\n  description: Basic setup guide for bearer auth\n  prompt: |\n    "+cleanPrompt+"\n  plugins:\n    - pluginKey: custom\n      config:\n        endpoint: https://demo.invalid/cb?mode=strict\n        note: Basic usage notes\n"))
 		h.reply = func(w waveRequest) any {
-			return map[string]any{"key": "assistant", "appKey": "shop_beta", "description": "Basic setup guide for bearer auth", "prompt": "Service already uses bearer auth and requires a bearer token.", "configVersion": map[string]any{"id": "r0"}, "plugins": []any{
+			return map[string]any{"key": "assistant", "appKey": "shop_beta", "description": "Basic setup guide for bearer auth", "prompt": cleanPrompt + "\n", "configVersion": map[string]any{"id": "r0"}, "plugins": []any{
 				map[string]any{"id": "m1", "pluginKey": "make_model", "enabled": true, "config": map[string]any{"modelKey": "small"}},
 				map[string]any{"id": "c1", "pluginKey": "custom", "enabled": true, "config": map[string]any{"endpoint": "https://demo.invalid/cb?mode=strict", "note": "Basic usage notes"}},
 			}}
@@ -1078,7 +1105,7 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 			if hits != 0 {
 				t.Errorf("args %v: made %d HTTP requests (Meta GetApp must not run before local precheck)", args, hits)
 			}
-			assertNoSecretLeak(t, fmt.Sprintf("default-app args %v", args), stdout, stderr, err)
+			assertNoSecretLeak(t, fmt.Sprintf("default-app args %v", args), stdout, stderr, err, "CANARY987654")
 		}
 	})
 }

@@ -88,50 +88,148 @@ func containsSecretWithMode(text string, strictStructured bool) bool {
 		containsSensitiveURLQuery(text)
 }
 
-type codeSpanTracker struct {
-	pos     int
-	openLen int // 0 表示不在 Markdown 行内代码段内；>0 表示当前开启定界符的连续反引号长度
+type codeSpan struct {
+	openStart  int
+	openEnd    int
+	closeStart int
+	closeEnd   int
+	tickLen    int
 }
 
-// advanceTo 单向推进至 target，按 CommonMark §6.1 定界符长度规则追踪行内代码反引号配对；
-// 换行时重置，代码段外忽略反斜杠转义（\\ 与 \`），保证严格 O(N) 线性时间。
-func (t *codeSpanTracker) advanceTo(text string, target int) int {
-	for t.pos < target && t.pos < len(text) {
-		switch text[t.pos] {
-		case '\r', '\n':
-			t.openLen = 0
-			t.pos++
-		case '\\':
-			if t.openLen == 0 && t.pos+1 < len(text) && (text[t.pos+1] == '\\' || text[t.pos+1] == '`') {
-				t.pos += 2
-				continue
-			}
-			t.pos++
-		case '`':
-			runStart := t.pos
-			for t.pos < len(text) && text[t.pos] == '`' {
-				t.pos++
-			}
-			runLen := t.pos - runStart
-			switch t.openLen {
-			case 0:
-				t.openLen = runLen
-			case runLen:
-				t.openLen = 0
-			}
-		default:
-			t.pos++
+type lineSpanCache struct {
+	lineStart int
+	lineEnd   int
+	loaded    bool
+	spans     []codeSpan
+	spanIdx   int
+}
+
+// spanContaining 按 CommonMark §6.1 规则懒加载并缓存 pos 所在单行的已确认配对行内代码段：
+// - 同一行只做一次线性扫描收集所有反引号游程并记录前导反斜杠奇偶性（反斜杠仅在代码段外转义单个反引号，代码段内按字面量处理）；
+// - 按长度配对确认闭合（未闭合反引号视为普通文本，支持 Example 349）；
+// - 行内按单向推进的 spanIdx 定位包含 pos 的代码段，零历史回扫，总体严格 O(N)。
+func (c *lineSpanCache) spanContaining(text string, pos int) *codeSpan {
+	if !c.loaded || pos < c.lineStart || pos >= c.lineEnd {
+		c.loadLine(text, pos)
+	}
+	for c.spanIdx < len(c.spans) && c.spans[c.spanIdx].closeStart <= pos {
+		c.spanIdx++
+	}
+	if c.spanIdx < len(c.spans) {
+		sp := &c.spans[c.spanIdx]
+		if sp.openEnd <= pos && pos < sp.closeStart {
+			return sp
 		}
 	}
-	return t.openLen
+	return nil
 }
 
-func backtickRunLen(text string, pos int) int {
-	n := 0
-	for pos+n < len(text) && text[pos+n] == '`' {
-		n++
+// spanStartingAt O(1) 定位起点恰好为 pos 的已确认配对行内代码段（支持任意长度反引号定界符）。
+func (c *lineSpanCache) spanStartingAt(text string, pos int) *codeSpan {
+	if pos >= len(text) {
+		return nil
 	}
-	return n
+	if !c.loaded || pos < c.lineStart || pos >= c.lineEnd {
+		c.loadLine(text, pos)
+	}
+	for c.spanIdx < len(c.spans) && c.spans[c.spanIdx].openStart < pos {
+		c.spanIdx++
+	}
+	if c.spanIdx < len(c.spans) && c.spans[c.spanIdx].openStart == pos {
+		return &c.spans[c.spanIdx]
+	}
+	return nil
+}
+
+func (c *lineSpanCache) loadLine(text string, pos int) {
+	ls := pos
+	for ls > 0 && text[ls-1] != '\n' && text[ls-1] != '\r' {
+		ls--
+	}
+	le := pos
+	for le < len(text) && text[le] != '\n' && text[le] != '\r' {
+		le++
+	}
+	c.lineStart = ls
+	c.lineEnd = le
+	c.loaded = true
+	c.spanIdx = 0
+	c.spans = parseLineCodeSpans(text, ls, le)
+}
+
+func parseLineCodeSpans(text string, lineStart, lineEnd int) []codeSpan {
+	if strings.IndexByte(text[lineStart:lineEnd], '`') < 0 {
+		return nil
+	}
+	type tickRun struct {
+		pos          int
+		length       int
+		escapedFirst bool
+	}
+	var runs []tickRun
+	bsCount := 0
+	for i := lineStart; i < lineEnd; {
+		switch text[i] {
+		case '\\':
+			bsCount++
+			i++
+		case '`':
+			escapedFirst := bsCount%2 == 1
+			bsCount = 0
+			start := i
+			for i < lineEnd && text[i] == '`' {
+				i++
+			}
+			runs = append(runs, tickRun{pos: start, length: i - start, escapedFirst: escapedFirst})
+		default:
+			bsCount = 0
+			i++
+		}
+	}
+	if len(runs) < 2 {
+		return nil
+	}
+	// 代码段内部反斜杠不转义闭合反引号，因此任意闭合游程始终按原始完整长度匹配。
+	byRawLen := make(map[int][]int, len(runs))
+	for idx, r := range runs {
+		byRawLen[r.length] = append(byRawLen[r.length], idx)
+	}
+	cursor := make(map[int]int, len(byRawLen))
+	var spans []codeSpan
+	for i := 0; i < len(runs); {
+		openPos := runs[i].pos
+		k := runs[i].length
+		if runs[i].escapedFirst {
+			// 代码段外奇数个反斜杠仅转义游程中的第一个反引号。
+			if k == 1 {
+				i++
+				continue
+			}
+			openPos++
+			k--
+		}
+		list := byRawLen[k]
+		cur := cursor[k]
+		for cur < len(list) && list[cur] <= i {
+			cur++
+		}
+		cursor[k] = cur
+		if cur >= len(list) {
+			// 未配对的反引号游程按 CommonMark 规范作为普通文本跳过，不影响后续合法代码段。
+			i++
+			continue
+		}
+		j := list[cur]
+		spans = append(spans, codeSpan{
+			openStart:  openPos,
+			openEnd:    openPos + k,
+			closeStart: runs[j].pos,
+			closeEnd:   runs[j].pos + k,
+			tickLen:    k,
+		})
+		i = j + 1
+	}
+	return spans
 }
 
 func isASCIIWhitespace(b byte) bool {
@@ -202,10 +300,10 @@ func isHardProseTerminator(text string, pos int) bool {
 }
 
 // isValidCompoundProseEnd 单向校验合法文本结束序列：允许零或多个闭合括号（处理嵌套 JSON `}}` / `]}` 与括号包裹 `(...).`），
-// 若位于已开启的 Markdown 行内代码段内且紧接等长闭合反引号，则消耗该闭合定界符并继续校验其后的普通文本边界；
+// 若位于已确认的 Markdown 行内代码段内且位置正好抵达该代码段的真实闭合位置 span.closeStart，则消耗闭合定界符并继续校验其后边界；
 // 最终必须落于强文本结束边界或仅跟强结束边界的句末标点（'.' / ':' / '!' / '?'）；
 // 若刚刚闭合中文括号（如 `（Authorization: Token ${TOKEN}）然后继续。`），也允许直接衔接中文正文，绝不放行 ASCII 凭据拼接。
-func isValidCompoundProseEnd(text string, pos, openBackticks int, afterCJKClose bool) (int, bool) {
+func isValidCompoundProseEnd(text string, pos int, span *codeSpan, afterCJKClose bool) (int, bool) {
 	p := pos
 	sawCJKClose := afterCJKClose
 	for p < len(text) {
@@ -224,8 +322,8 @@ func isValidCompoundProseEnd(text string, pos, openBackticks int, afterCJKClose 
 		}
 		break
 	}
-	if p < len(text) && text[p] == '`' && openBackticks > 0 && backtickRunLen(text, p) == openBackticks {
-		return isValidCompoundProseEnd(text, p+openBackticks, 0, false)
+	if span != nil && p == span.closeStart {
+		return isValidCompoundProseEnd(text, span.closeEnd, nil, false)
 	}
 	if isHardProseTerminator(text, p) {
 		return p, true
@@ -246,61 +344,144 @@ func isValidCompoundProseEnd(text string, pos, openBackticks int, afterCJKClose 
 	return pos, false
 }
 
-// isQuotedHeaderEndBoundary 校验带引号 Header 闭合引号后的合法边界：
-// - 结构化模式与空值引号（allowShellPipe=false）严禁放行 Shell 管道/连接符（拦截 SQL `||` 与公式 `&` 拼接）与 Markdown 反引号；
-// - 文本模式完整占位符（allowShellPipe=true）支持真实 Shell 管道/命令连接符、等长 Markdown 闭合反引号、嵌套 JSON 与中文句读。
-func isQuotedHeaderEndBoundary(text string, pos, openBackticks int, strictStructured, allowShellPipe bool) (int, bool) {
+func isQuoteOrBacktick(b byte) bool {
+	return b == '\'' || b == '"' || b == '`'
+}
+
+// hasStringConcatFollowing 检查从 pos 跳过空白（含换行）后是否紧跟字符串拼接表达式：
+//   - 对于空值引号（emptyValue=true）：拦截 ||、|、&、紧邻引号/反引号、点号拼接（./.. 后接引号）、分号接非空白/引号及 + 拼接
+//     （仅当 allowIdentPlus=true，即独立 'Bearer ' / "Bearer " 代码字面量时放行变量拼接如 'Bearer ' + accessToken）；
+//   - 对于非空占位符 Header（emptyValue=false）：拦截 ||、|、&、&&、+、./..、; 后（跳过空白）紧跟引号/反引号字面量。
+func hasStringConcatFollowing(text string, pos int, emptyValue, allowIdentPlus bool) bool {
+	p := skipAllWhitespace(text, pos)
+	if p >= len(text) {
+		return false
+	}
+	switch text[p] {
+	case '|':
+		if p+1 < len(text) && text[p+1] == '|' {
+			if emptyValue {
+				return true
+			}
+			after := skipAllWhitespace(text, p+2)
+			return after < len(text) && isQuoteOrBacktick(text[after])
+		}
+		if emptyValue {
+			return true
+		}
+		after := skipHorizontalSpace(text, p+1)
+		return after < len(text) && isQuoteOrBacktick(text[after])
+	case '&':
+		if emptyValue {
+			return true
+		}
+		next := p + 1
+		if next < len(text) && text[next] == '&' {
+			next++
+		}
+		after := skipAllWhitespace(text, next)
+		return after < len(text) && isQuoteOrBacktick(text[after])
+	case '+':
+		after := skipAllWhitespace(text, p+1)
+		if after >= len(text) || isQuoteOrBacktick(text[after]) {
+			return true
+		}
+		if emptyValue {
+			if !allowIdentPlus {
+				return true
+			}
+			// 仅独立 'Bearer ' / "Bearer " 字面量放行代码变量拼接（如 'Bearer ' + accessToken）。
+			return !isPlaceholderIdentStart(text[after])
+		}
+		return false
+	case '.':
+		next := p + 1
+		if next < len(text) && text[next] == '.' {
+			next++
+		}
+		after := skipAllWhitespace(text, next)
+		return after < len(text) && isQuoteOrBacktick(text[after])
+	case ';':
+		if emptyValue && p+1 < len(text) && !isASCIIWhitespace(text[p+1]) {
+			return true
+		}
+		after := skipAllWhitespace(text, p+1)
+		return after < len(text) && isQuoteOrBacktick(text[after])
+	case '\'', '"', '`':
+		// 空值引号后紧跟另一引号/反引号字面量（Python/C/Shell 隐式字符串拼接）。
+		return emptyValue
+	}
+	return false
+}
+
+// isQuotedHeaderEndBoundary 校验文本模式下带引号 Header / Bearer 闭合引号后的合法边界：
+//   - 空值引号（allowShellOps=false）禁止任何 Shell 管道/连接符、逗号接引号（如 CONCAT(..., 'dTpw')）以及空白/跨行分隔的表达式拼接；
+//   - 完整占位符（allowShellOps=true）支持真实紧凑与带空格 Shell 管道及命令连接符（|jq、&&echo、||echo、;echo）、
+//     已确认配对的 Markdown 代码段闭合、嵌套 JSON 与中文句读，同时拦截 || / & / + / ; / ./.. 引导的引号字面量拼接。
+func isQuotedHeaderEndBoundary(text string, pos int, span *codeSpan, allowShellOps, allowIdentPlus bool) (int, bool) {
 	if pos >= len(text) {
 		return pos, true
 	}
 	b := text[pos]
 	if isASCIIWhitespace(b) {
+		if hasStringConcatFollowing(text, pos, !allowShellOps, allowIdentPlus) {
+			return pos, false
+		}
 		return pos, true
 	}
 	if b == ',' {
+		if !allowShellOps {
+			after := skipAllWhitespace(text, pos+1)
+			if after < len(text) && isQuoteOrBacktick(text[after]) {
+				return pos, false
+			}
+		}
 		return pos, true
 	}
 	if b == ';' {
-		if pos+1 >= len(text) || isASCIIWhitespace(text[pos+1]) {
+		if !allowShellOps {
+			// 空值引号后仅放行语句结尾分号（后跟空白/换行/EOF 且不接引号/反引号），拒绝紧凑拼写与字面量拼接。
+			if pos+1 < len(text) && !isASCIIWhitespace(text[pos+1]) {
+				return pos, false
+			}
+			after := skipAllWhitespace(text, pos+1)
+			if after < len(text) && isQuoteOrBacktick(text[after]) {
+				return pos, false
+			}
 			return pos, true
 		}
-		return pos, false
-	}
-	if strictStructured {
-		return pos, false
-	}
-	if allowShellPipe {
-		// 仅放行真实 Shell 管道与命令连接符：单 '|' 后不接引号（拒绝 |'x' / ||'x'），'||' 与 '&&' 后须跟空白且不接引号字面量，单 '&' 后须跟空白或 EOF（拒绝 &"x"）。
-		if b == '|' {
-			if pos+1 < len(text) && text[pos+1] == '|' {
-				if pos+2 < len(text) && isASCIIWhitespace(text[pos+2]) {
-					afterWS := skipHorizontalSpace(text, pos+2)
-					if afterWS < len(text) && (text[afterWS] == '\'' || text[afterWS] == '"') {
-						return pos, false
-					}
-					return pos, true
-				}
-				return pos, false
-			}
-			if pos+1 >= len(text) || (text[pos+1] != '\'' && text[pos+1] != '"') {
-				return pos, true
-			}
+		after := skipAllWhitespace(text, pos+1)
+		if after < len(text) && isQuoteOrBacktick(text[after]) {
 			return pos, false
 		}
-		if b == '&' {
-			if pos+1 < len(text) && text[pos+1] == '&' {
-				if pos+2 < len(text) && isASCIIWhitespace(text[pos+2]) {
-					afterWS := skipHorizontalSpace(text, pos+2)
-					if afterWS < len(text) && (text[afterWS] == '\'' || text[afterWS] == '"') {
-						return pos, false
-					}
-					return pos, true
-				}
+		return pos, true
+	}
+	if allowShellOps {
+		if b == '|' {
+			next := pos + 1
+			if next < len(text) && text[next] == '|' {
+				next++
+			}
+			after := skipAllWhitespace(text, next)
+			if after >= len(text) || isQuoteOrBacktick(text[after]) {
 				return pos, false
 			}
-			if pos+1 >= len(text) || isASCIIWhitespace(text[pos+1]) {
-				afterWS := skipHorizontalSpace(text, pos+1)
-				if afterWS < len(text) && (text[afterWS] == '\'' || text[afterWS] == '"') {
+			return pos, true
+		}
+		if b == '&' {
+			next := pos + 1
+			if next < len(text) && text[next] == '&' {
+				next++
+				after := skipAllWhitespace(text, next)
+				if after >= len(text) || isQuoteOrBacktick(text[after]) {
+					return pos, false
+				}
+				return pos, true
+			}
+			// 单个 '&'（非 '&&'）仅在作为后台作业符（后跟空白/换行/EOF 且不接引号/反引号）时放行，拦截公式 &"dTpw"。
+			if next >= len(text) || isASCIIWhitespace(text[next]) {
+				after := skipAllWhitespace(text, next)
+				if after < len(text) && isQuoteOrBacktick(text[after]) {
 					return pos, false
 				}
 				return pos, true
@@ -308,38 +489,38 @@ func isQuotedHeaderEndBoundary(text string, pos, openBackticks int, strictStruct
 			return pos, false
 		}
 	}
-	if b == '`' {
-		if openBackticks == 0 || backtickRunLen(text, pos) != openBackticks {
-			return pos, false
-		}
-		return isValidCompoundProseEnd(text, pos+openBackticks, 0, false)
+	if span != nil && pos == span.closeStart {
+		return isValidCompoundProseEnd(text, span.closeEnd, nil, false)
 	}
-	return isValidCompoundProseEnd(text, pos, openBackticks, false)
+	if b == '`' {
+		return pos, false
+	}
+	return isValidCompoundProseEnd(text, pos, span, false)
 }
 
-func isPlaceholderBoundary(text string, pos, openBackticks int) bool {
+func isPlaceholderBoundary(text string, pos int, span *codeSpan) bool {
 	if pos >= len(text) {
 		return true
 	}
 	b := text[pos]
 	if b == '"' || b == '\'' {
-		_, ok := isQuotedHeaderEndBoundary(text, pos+1, openBackticks, false, true)
+		_, ok := isQuotedHeaderEndBoundary(text, pos+1, span, true, false)
+		return ok
+	}
+	if span != nil && pos == span.closeStart {
+		_, ok := isValidCompoundProseEnd(text, span.closeEnd, nil, false)
 		return ok
 	}
 	if b == '`' {
-		if openBackticks == 0 || backtickRunLen(text, pos) != openBackticks {
-			return false
-		}
-		_, ok := isValidCompoundProseEnd(text, pos+openBackticks, 0, false)
-		return ok
+		return false
 	}
-	_, ok := isValidCompoundProseEnd(text, pos, openBackticks, false)
+	_, ok := isValidCompoundProseEnd(text, pos, span, false)
 	return ok
 }
 
 // matchCompletePlaceholderAt 从 text[pos:] 起始位置线性匹配完整的结构化占位符（${VAR}、{{VAR}} 或 <Label>），
 // 不设 258 字节截断窗口也不人为限制环境变量/模板变量名长度；匹配后直接核验真实原文中的后续边界字符。
-func matchCompletePlaceholderAt(text string, pos, openBackticks int) (int, bool) {
+func matchCompletePlaceholderAt(text string, pos int, span *codeSpan) (int, bool) {
 	if pos >= len(text) {
 		return pos, false
 	}
@@ -392,7 +573,7 @@ func matchCompletePlaceholderAt(text string, pos, openBackticks int) (int, bool)
 	default:
 		return pos, false
 	}
-	if !isPlaceholderBoundary(text, end, openBackticks) {
+	if !isPlaceholderBoundary(text, end, span) {
 		return pos, false
 	}
 	return end, true
@@ -421,7 +602,7 @@ func skipAllWhitespace(text string, pos int) int {
 }
 
 func containsAuthHeaderCredential(text string, strictStructured bool) bool {
-	var codeTracker codeSpanTracker
+	var spanCache lineSpanCache
 	for offset := 0; offset < len(text); {
 		loc := secretAuthHdrPrefixRe.FindStringIndex(text[offset:])
 		if loc == nil {
@@ -435,54 +616,55 @@ func containsAuthHeaderCredential(text string, strictStructured bool) bool {
 		if end >= len(text) {
 			continue
 		}
-		openBackticks := 0
-		if !strictStructured {
-			openBackticks = codeTracker.advanceTo(text, start)
+		// 结构化配置值中禁止任何带值的 Authorization: Bearer/Basic/Token（与 containsBearerCredential 保持对称，零豁免）。
+		if strictStructured {
+			return true
 		}
+		span := spanCache.spanContaining(text, start)
 		hasNewline := strings.ContainsAny(text[start:end], "\r\n")
-		openQuote := headerOpeningQuote(text, start, end, openBackticks)
+		openQuote := headerOpeningQuote(text, start, end, span)
 
 		if openQuote != 0 {
 			if openQuote == '`' {
-				if strictStructured || hasNewline || openBackticks == 0 {
+				if hasNewline || span == nil {
 					return true
 				}
-				if backtickRunLen(text, end) == openBackticks {
-					nextOff, ok := isValidCompoundProseEnd(text, end+openBackticks, 0, false)
+				if end == span.closeStart {
+					nextOff, ok := isValidCompoundProseEnd(text, span.closeEnd, nil, false)
 					if !ok {
 						return true
 					}
 					offset = nextOff
 					continue
 				}
-				phEnd, ok := matchCompletePlaceholderAt(text, end, openBackticks)
+				phEnd, ok := matchCompletePlaceholderAt(text, end, span)
 				if !ok {
 					return true
 				}
 				p := skipHorizontalSpace(text, phEnd)
-				if backtickRunLen(text, p) != openBackticks {
+				if p != span.closeStart {
 					return true
 				}
-				nextOff, ok := isValidCompoundProseEnd(text, p+openBackticks, 0, false)
+				nextOff, ok := isValidCompoundProseEnd(text, span.closeEnd, nil, false)
 				if !ok {
 					return true
 				}
 				offset = nextOff
 				continue
 			}
-			// 外层或方案前已有单/双引号：空值严禁放行 Shell 管道/连接符（防 SQL `||` 与公式 `&` 拼接）。
+			// 外层或方案前已有单/双引号：空值严禁放行 Shell 管道/连接符与任意空白/跨行/逗号分隔拼接。
 			if text[end] == openQuote {
-				nextOff, ok := isQuotedHeaderEndBoundary(text, end+1, openBackticks, strictStructured, false)
+				nextOff, ok := isQuotedHeaderEndBoundary(text, end+1, span, false, false)
 				if hasNewline || !ok {
 					return true
 				}
 				offset = nextOff
 				continue
 			}
-			if strictStructured || hasNewline {
+			if hasNewline {
 				return true
 			}
-			phEnd, ok := matchCompletePlaceholderAt(text, end, openBackticks)
+			phEnd, ok := matchCompletePlaceholderAt(text, end, span)
 			if !ok {
 				return true
 			}
@@ -490,7 +672,7 @@ func containsAuthHeaderCredential(text string, strictStructured bool) bool {
 			if p >= len(text) || text[p] != openQuote {
 				return true
 			}
-			nextOff, ok := isQuotedHeaderEndBoundary(text, p+1, openBackticks, false, true)
+			nextOff, ok := isQuotedHeaderEndBoundary(text, p+1, span, true, false)
 			if !ok {
 				return true
 			}
@@ -503,7 +685,7 @@ func containsAuthHeaderCredential(text string, strictStructured bool) bool {
 			q := text[end]
 			p := skipHorizontalSpace(text, end+1)
 			if p < len(text) && text[p] == q {
-				nextOff, ok := isQuotedHeaderEndBoundary(text, p+1, openBackticks, strictStructured, false)
+				nextOff, ok := isQuotedHeaderEndBoundary(text, p+1, span, false, false)
 				if hasNewline || !ok {
 					return true
 				}
@@ -514,7 +696,7 @@ func containsAuthHeaderCredential(text string, strictStructured bool) bool {
 			if p < len(text) && (text[p] == '\r' || text[p] == '\n') {
 				nextNonWS := skipAllWhitespace(text, p)
 				if nextNonWS < len(text) && text[nextNonWS] == q {
-					nextOff, ok := isQuotedHeaderEndBoundary(text, nextNonWS+1, openBackticks, strictStructured, false)
+					nextOff, ok := isQuotedHeaderEndBoundary(text, nextNonWS+1, span, false, false)
 					if !ok {
 						return true
 					}
@@ -523,10 +705,10 @@ func containsAuthHeaderCredential(text string, strictStructured bool) bool {
 				}
 				return true
 			}
-			if strictStructured || hasNewline {
+			if hasNewline {
 				return true
 			}
-			phEnd, ok := matchCompletePlaceholderAt(text, p, openBackticks)
+			phEnd, ok := matchCompletePlaceholderAt(text, p, span)
 			if !ok {
 				return true
 			}
@@ -534,7 +716,7 @@ func containsAuthHeaderCredential(text string, strictStructured bool) bool {
 			if closePos >= len(text) || text[closePos] != q {
 				return true
 			}
-			nextOff, ok := isQuotedHeaderEndBoundary(text, closePos+1, openBackticks, false, true)
+			nextOff, ok := isQuotedHeaderEndBoundary(text, closePos+1, span, true, false)
 			if !ok {
 				return true
 			}
@@ -543,10 +725,10 @@ func containsAuthHeaderCredential(text string, strictStructured bool) bool {
 		}
 
 		// 无引号独立认证值：由于前缀以贪婪 \s+ 结尾，text[end] 必然是非空白字符。
-		if strictStructured || hasNewline {
+		if hasNewline {
 			return true
 		}
-		phEnd, ok := matchCompletePlaceholderAt(text, end, openBackticks)
+		phEnd, ok := matchCompletePlaceholderAt(text, end, span)
 		if !ok {
 			return true
 		}
@@ -556,16 +738,16 @@ func containsAuthHeaderCredential(text string, strictStructured bool) bool {
 				offset = p
 				continue
 			}
-			if text[p] == '`' {
-				if openBackticks == 0 || backtickRunLen(text, p) != openBackticks {
-					return true
-				}
-				nextOff, ok := isValidCompoundProseEnd(text, p+openBackticks, 0, false)
+			if span != nil && p == span.closeStart {
+				nextOff, ok := isValidCompoundProseEnd(text, span.closeEnd, nil, false)
 				if !ok {
 					return true
 				}
 				offset = nextOff
 				continue
+			}
+			if text[p] == '`' {
+				return true
 			}
 			if text[p] == '.' || text[p] == ':' || text[p] == '!' || text[p] == '?' {
 				if !isHardProseTerminator(text, p+1) {
@@ -584,7 +766,7 @@ func containsAuthHeaderCredential(text string, strictStructured bool) bool {
 			if start == 0 || prevRune != wantOpen {
 				return true
 			}
-			nextOff, ok := isValidCompoundProseEnd(text, p+closeSize, openBackticks, isCJKClosingBracket(closeRune))
+			nextOff, ok := isValidCompoundProseEnd(text, p+closeSize, span, isCJKClosingBracket(closeRune))
 			if !ok {
 				return true
 			}
@@ -596,7 +778,7 @@ func containsAuthHeaderCredential(text string, strictStructured bool) bool {
 	return false
 }
 
-func headerOpeningQuote(text string, start, end, openBackticks int) byte {
+func headerOpeningQuote(text string, start, end int, span *codeSpan) byte {
 	prefix := text[start:end]
 	if sep := strings.IndexAny(prefix, ":="); sep >= 0 {
 		afterSep := strings.TrimLeft(prefix[sep+1:], " \t\r\n")
@@ -609,7 +791,8 @@ func headerOpeningQuote(text string, start, end, openBackticks int) byte {
 		case '"', '\'':
 			return text[start-1]
 		case '`':
-			if openBackticks > 0 && start >= openBackticks && backtickRunLen(text, start-openBackticks) == openBackticks {
+			// 直接按已确认代码段起止坐标 O(1) 判断是否紧邻开启反引号，绝不向历史位置重复回扫。
+			if span != nil && span.openEnd == start {
 				return '`'
 			}
 		}
@@ -618,7 +801,7 @@ func headerOpeningQuote(text string, start, end, openBackticks int) byte {
 }
 
 func containsBearerCredential(text string, strictStructured bool) bool {
-	var codeTracker codeSpanTracker
+	var spanCache lineSpanCache
 	for offset := 0; offset < len(text); {
 		loc := secretBearerPrefixRe.FindStringIndex(text[offset:])
 		if loc == nil {
@@ -633,45 +816,44 @@ func containsBearerCredential(text string, strictStructured bool) bool {
 		if end >= len(text) {
 			continue
 		}
-		openBackticks := 0
-		if !strictStructured {
-			openBackticks = codeTracker.advanceTo(text, start)
+		// 结构化配置值中禁止任何带值的 Bearer（与 containsAuthHeaderCredential 保持对称，零豁免）。
+		if strictStructured {
+			return true
 		}
+		span := spanCache.spanContaining(text, start)
 		hasNewline := strings.ContainsAny(text[start:end], "\r\n")
 
-		// 1) 代码字符串字面量拼接（仅当配对起始引号或等长开启反引号紧贴 "Bearer" 之前，且闭合后为合法边界）不视作凭据。
-		if !strictStructured && !hasNewline {
+		// 1) 代码字符串字面量拼接（仅当配对起始引号或已确认的等长开启反引号紧贴 "Bearer" 之前，且闭合后无非法拼接）不视作凭据。
+		if !hasNewline {
 			if (text[end] == '\'' || text[end] == '"') && start > 0 && text[start-1] == text[end] {
-				if nextOff, ok := isQuotedHeaderEndBoundary(text, end+1, openBackticks, false, false); ok {
+				if nextOff, ok := isQuotedHeaderEndBoundary(text, end+1, span, false, true); ok {
 					offset = nextOff
 					continue
 				}
 			}
-			if text[end] == '`' && openBackticks > 0 && start >= openBackticks &&
-				backtickRunLen(text, start-openBackticks) == openBackticks &&
-				backtickRunLen(text, end) == openBackticks {
-				if nextOff, ok := isValidCompoundProseEnd(text, end+openBackticks, 0, false); ok {
+			if span != nil && span.openEnd == start && end == span.closeStart {
+				if nextOff, ok := isValidCompoundProseEnd(text, span.closeEnd, nil, false); ok {
 					offset = nextOff
 					continue
 				}
 			}
 		}
 
-		// 2) 非严格、同一行场景允许完整的结构化占位符（${VAR}、{{VAR}}、<Label>），且直接核验原文后续边界。
-		if !strictStructured && !hasNewline {
-			if phEnd, ok := matchCompletePlaceholderAt(text, end, openBackticks); ok {
+		// 2) 同一行文本允许完整的结构化占位符（${VAR}、{{VAR}}、<Label>），且直接核验原文后续边界。
+		if !hasNewline {
+			if phEnd, ok := matchCompletePlaceholderAt(text, end, span); ok {
 				offset = phEnd
 				continue
 			}
 		}
 
-		// 3) 候选值以单/双引号或反引号起始：非严格同一行仅放行包裹完整占位符的反引号（如 Use Bearer `<JWT Token>`）或空引号，
+		// 3) 候选值以单/双引号或反引号起始：同一行仅放行包裹完整占位符的已确认反引号代码段（如 Use Bearer `<JWT Token>`）或空引号，
 		// 其余非空明文（如 Bearer "+CANARY"、Use Bearer `CANARY987654`、Use ``Bearer ` CANARY ` ``）一律拦截。
 		if text[end] == '\'' || text[end] == '"' {
 			q := text[end]
 			p := skipHorizontalSpace(text, end+1)
-			if !strictStructured && !hasNewline && p < len(text) && text[p] == q {
-				if nextOff, ok := isQuotedHeaderEndBoundary(text, p+1, openBackticks, false, false); ok {
+			if !hasNewline && p < len(text) && text[p] == q {
+				if nextOff, ok := isQuotedHeaderEndBoundary(text, p+1, span, false, false); ok {
 					offset = nextOff
 					continue
 				}
@@ -679,20 +861,24 @@ func containsBearerCredential(text string, strictStructured bool) bool {
 			return true
 		}
 		if text[end] == '`' {
-			if strictStructured || hasNewline || openBackticks > 0 {
+			if hasNewline || span != nil {
 				return true
 			}
-			tickLen := backtickRunLen(text, end)
-			p := skipHorizontalSpace(text, end+tickLen)
-			phEnd, ok := matchCompletePlaceholderAt(text, p, tickLen)
+			// 使用同一套 lineSpanCache 确认 text[end:] 处反引号是否开启了真实配对的代码段（支持单/多反引号）。
+			innerSpan := spanCache.spanStartingAt(text, end)
+			if innerSpan == nil {
+				return true
+			}
+			p := skipHorizontalSpace(text, innerSpan.openEnd)
+			phEnd, ok := matchCompletePlaceholderAt(text, p, innerSpan)
 			if !ok {
 				return true
 			}
 			closePos := skipHorizontalSpace(text, phEnd)
-			if backtickRunLen(text, closePos) != tickLen {
+			if closePos != innerSpan.closeStart {
 				return true
 			}
-			nextOff, ok := isValidCompoundProseEnd(text, closePos+tickLen, 0, false)
+			nextOff, ok := isValidCompoundProseEnd(text, innerSpan.closeEnd, nil, false)
 			if !ok {
 				return true
 			}
@@ -700,8 +886,8 @@ func containsBearerCredential(text string, strictStructured bool) bool {
 			continue
 		}
 
-		// 4) 其他非空白起始字符：结构化模式与跨行模式直接拒绝；自然语言模式仅放行严格限定的同一行认证术语词。
-		if strictStructured || hasNewline {
+		// 4) 其他非空白起始字符：跨行模式直接拒绝；自然语言模式仅放行严格限定的同一行认证术语词。
+		if hasNewline {
 			return true
 		}
 		tokEnd := end

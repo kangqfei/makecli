@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1097,7 +1098,7 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 		if len(longVar129) != 129 || len(angle257) != 257 || len(angle258) != 258 {
 			t.Fatalf("test fixture lengths wrong: var=%d a257=%d a258=%d", len(longVar129), len(angle257), len(angle258))
 		}
-		for _, okPrompt := range []string{
+		okPrompts := []string{
 			"Service already uses bearer auth and requires a bearer token.",
 			`curl -H "Authorization: Bearer ${TOKEN}"`,
 			`curl -H 'Authorization: Bearer <JWT Token>'`,
@@ -1113,24 +1114,42 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 			`{"headers":["Authorization: Bearer ${TOKEN}"]}`,
 			"`{\"headers\":{\"Authorization\":\"Bearer ${TOKEN}\"}}`。",
 			`curl "$url" -H "Authorization: Bearer ${TOKEN}"|jq .`,
+			`curl "$url" -H "Authorization: Bearer ${TOKEN}" | jq .`,
 			`curl "$url" -H "Authorization: Bearer ${TOKEN}"&& echo ok`,
+			`curl "$url" -H "Authorization: Bearer ${TOKEN}"&&echo ok`,
+			`curl "$url" -H "Authorization: Bearer ${TOKEN}" && echo ok`,
 			`curl "$url" -H "Authorization: Bearer ${TOKEN}"|| echo fail`,
+			`curl "$url" -H "Authorization: Bearer ${TOKEN}"||echo fail`,
+			`curl "$url" -H "Authorization: Bearer ${TOKEN}" || echo fail`,
 			`curl "$url" -H "Authorization: Bearer ${TOKEN}"; echo ok`,
+			`curl "$url" -H "Authorization: Bearer ${TOKEN}";echo ok`,
+			`curl "$url" -H "Authorization: Bearer ${TOKEN}" &`,
 			"`curl \"$url\" -H \"Authorization: Bearer ${TOKEN}\"|jq .`",
+			"`curl \"$url\" -H \"Authorization: Bearer ${TOKEN}\"&&echo ok`",
+			"`curl \"$url\" -H \"Authorization: Bearer ${TOKEN}\"||echo fail`",
+			"`curl \"$url\" -H \"Authorization: Bearer ${TOKEN}\";echo ok`",
 			"Run ``curl -H \"Authorization: Bearer ${TOKEN}\"`` now.",
 			"Run ```curl -H \"Authorization: Bearer ${TOKEN}\"``` now.",
+			"Write `` literally, then use `Authorization: Bearer ${TOKEN}`.",
+			"Write ``` literally, then use `Authorization: Bearer <JWT Token>`.",
+			"Use `foo\\` and `Authorization: Bearer ${TOKEN}`.",
+			"\\\\`Authorization: Bearer ${TOKEN}`",
 			"Use Bearer `<JWT Token>`",
+			"Use Bearer ``<JWT Token>`` in docs.",
+			"headers.set('authorization', 'Bearer ' + accessToken);",
+			"const prefix = 'Bearer ';",
 			"(Authorization: Bearer ${TOKEN})",
 			fmt.Sprintf(`curl -H "Authorization: Bearer ${%s}"`, longVar129),
 			fmt.Sprintf(`curl -H "Authorization: Bearer {{%s}}"`, longVar129),
 			fmt.Sprintf(`Authorization: Bearer ${%s}`, longVar129),
 			"Use Bearer " + angle258 + " for docs.",
-		} {
+		}
+		for _, okPrompt := range okPrompts {
 			if err := validatePromptText("--prompt", okPrompt); err != nil {
 				t.Fatalf("legitimate bearer prompt %q rejected: %v", okPrompt, err)
 			}
 		}
-		for _, bad := range []string{
+		badPrompts := []string{
 			"Use Bearer abcde now",
 			"Use Bearer ClIeNt now",
 			"Use Bearer SERVER now",
@@ -1150,7 +1169,9 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 			`curl -H "Authorization: Bearer token"`,
 			`curl -H "Authorization: Bearer ${TOKEN}"CANARY987654`,
 			`curl -H "Authorization: Bearer "+CANARY987654`,
+			`curl -H "Authorization: Bearer " + CANARY987654`,
 			`curl -H "Authorization: Token "CANARY987654`,
+			`curl -H "Authorization: Token ";echo CANARY987654`,
 			"curl -H \"Authorization: Token \"`echo CANARY987654`",
 			"curl -H \"Authorization: Token \"` echo CANARY987654`",
 			"curl -H \"Authorization: Bearer ${TOKEN}\"` echo CANARY987654`",
@@ -1176,9 +1197,35 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 			`Use Bearer ${TOKEN}?CANARY987654`,
 			`Use Bearer ${TOKEN}!CANARY987654`,
 			`SELECT 'Authorization: Basic '||'dTpw'`,
+			`SELECT 'Authorization: Basic ' || 'dTpw'`,
+			"SELECT 'Authorization: Basic '\n  || 'dTpw'",
 			`="Authorization: Basic "&"dTpw"`,
+			`="Authorization: Basic " & "dTpw"`,
+			"=\"Authorization: Basic \"\n  & \"dTpw\"",
+			`"Authorization: Basic " + "dTpw"`,
+			"\"Authorization: Basic \"\n  + \"dTpw\"",
+			`SELECT CONCAT('Authorization: Basic ', 'dTpw')`,
+			`['Authorization: Basic ', 'dTpw']`,
+			`"Authorization: Basic " "dTpw"`,
+			"\"Authorization: Basic \"\n\"dTpw\"",
+			`'Authorization: Basic ' . 'dTpw'`,
+			`'Authorization: Basic ' .. 'dTpw'`,
+			`SELECT 'Authorization: Basic '; 'dTpw'`,
+			`'Bearer ' + 'CANARY987654'`,
+			`'Bearer ' + "CANARY987654"`,
 			`SELECT 'Authorization: Bearer ${TOKEN}'||'CANARY987654'`,
+			`SELECT 'Authorization: Bearer ${TOKEN}' || 'CANARY987654'`,
+			"SELECT 'Authorization: Bearer ${TOKEN}'\n  || 'CANARY987654'",
 			`="Authorization: Bearer ${TOKEN}"&"CANARY987654"`,
+			`="Authorization: Bearer ${TOKEN}" & "CANARY987654"`,
+			`"Authorization: Bearer ${TOKEN}" + "CANARY987654"`,
+			`curl "$url" -H "Authorization: Bearer ${TOKEN}"&&"CANARY987654"`,
+			`curl "$url" -H "Authorization: Bearer ${TOKEN}"||"CANARY987654"`,
+			`curl "$url" -H "Authorization: Bearer ${TOKEN}";"CANARY987654"`,
+			`curl "$url" -H "Authorization: Bearer ${TOKEN}"; "CANARY987654"`,
+			`curl "$url" -H "Authorization: Bearer ${TOKEN}"|"CANARY987654"`,
+			`curl "$url" -H "Authorization: Bearer ${TOKEN}" | "CANARY987654"`,
+			`curl "$url" -H "Authorization: Bearer ${TOKEN}"& "CANARY987654"`,
 			"Use Bearer `CANARY987654`",
 			"Use Bearer `<JWT Token>`CANARY987654",
 			`Authorization: " Token CANARY987654"`,
@@ -1198,7 +1245,8 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 			"Authorization: Token\n  CANARY987654",
 			"Authorization: Basic\n  dTpw",
 			"Use Bearer xyz now",
-		} {
+		}
+		for _, bad := range badPrompts {
 			if err := validatePromptText("--prompt", bad); err == nil {
 				t.Errorf("prompt %q must be rejected", bad)
 			}
@@ -1209,36 +1257,33 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 		if _, _, err := skillSource(badAttachDir); err == nil || strings.Contains(err.Error(), "CANARY987654") {
 			t.Fatalf("expected non-leaking rejection for multiline Bearer in Skill attachment, got %v", err)
 		}
-		for _, badCfg := range []string{
+		// 双模式持久化回归矩阵：结构化配置严格模式必须拒绝全部文本正例、全部文本负例以及额外结构化边界样例。
+		extraStructuredBad := []string{
 			"Bearer ClIeNt",
 			"Bearer SERVER",
 			"Bearer ACCESS",
 			"Bearer token",
 			"Bearer auth",
 			"Bearer <JWT Token>",
-			"Authorization: Bearer $real_secret",
-			"Authorization: Bearer\n  CANARY987654",
-			"Bearer\r\n  CANARY987654",
-			"Bearer \nCANARY987654",
-			"Authorization: Token\n  CANARY987654",
-			`curl -H "Authorization: Bearer ${TOKEN}"`,
-			`Authorization: " Token CANARY987654"`,
-			"Authorization: Token \"\n  CANARY987654\"",
-			"Authorization: Bearer \"\n  CANARY987654\"",
-			`Bearer "+CANARY987654"`,
-			`curl -H "Authorization: Token "CANARY987654`,
-			"curl -H \"Authorization: Token \"` echo CANARY987654`",
-			"curl -H \"Authorization: Bearer ${TOKEN}\"` echo CANARY987654`",
-			"Use Bearer `CANARY987654`",
-			`SELECT 'Authorization: Basic '||'dTpw'`,
-			`="Authorization: Basic "&"dTpw"`,
-			`{"headers":{"Authorization":"Bearer ${TOKEN}"}}`,
-		} {
+			`SELECT 'Authorization: Basic ';`,
+			`SELECT 'Authorization: Basic '`,
+			`"Authorization: Basic ";`,
+		}
+		for _, badCfg := range slices.Concat(okPrompts, badPrompts, extraStructuredBad) {
 			if err := checkConfig(map[string]any{"authHeader": badCfg}); err == nil {
 				t.Errorf("structured config authHeader=%q must be rejected", badCfg)
 			}
 		}
 
+		// 验证长定界符内含大量内部短反引号与多 Header，以及大量未配对前置反引号均无误报（线性性能由下方两个 Benchmark 度量）。
+		longBacktickSpan := "````" + strings.Repeat(" `Authorization: Bearer ${TOKEN}, ", 256) + "````"
+		if containsSecretText(longBacktickSpan) {
+			t.Fatal("long backtick code span with multiple valid headers falsely rejected")
+		}
+		unpairedBackticks := strings.Repeat("`` ", 256) + "`Authorization: Bearer ${TOKEN}`."
+		if containsSecretText(unpairedBackticks) {
+			t.Fatal("unpaired opening backticks before valid code span falsely rejected")
+		}
 		// 验证无换行的超长合法 Bearer 说明文本不误报（线性扩展性能由 BenchmarkContainsSecretTextLongSingleLine 单独度量）。
 		longProse := strings.Repeat("a bearer token ", 36000) // ~540 KiB single line, 36,000 matches
 		if containsSecretText(longProse) {
@@ -1795,6 +1840,22 @@ func BenchmarkContainsSecretTextLongSingleLine(b *testing.B) {
 		b.Run(fmt.Sprintf("%dKiB", kb), func(b *testing.B) {
 			unit := "a bearer token "
 			text := strings.Repeat(unit, (kb*1024)/len(unit))
+			b.SetBytes(int64(len(text)))
+			b.ResetTimer()
+			for range b.N {
+				if containsSecretText(text) {
+					b.Fatal("unexpected false positive")
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkContainsSecretTextLongBacktickHeaders(b *testing.B) {
+	for _, n := range []int{64, 128, 256, 512} {
+		b.Run(fmt.Sprintf("%dHeaders", n), func(b *testing.B) {
+			unit := " `Authorization: Bearer ${TOKEN}, " + strings.Repeat("x", 64) + " "
+			text := "````" + strings.Repeat(unit, n) + "````"
 			b.SetBytes(int64(len(text)))
 			b.ResetTimer()
 			for range b.N {
