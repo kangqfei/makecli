@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
+	"strings"
 )
 
 type CreateAgentRequest struct {
@@ -180,48 +182,132 @@ func (c *Client) ListAgents(page, size int, filter string) ([]AgentSummary, int,
 	return r.Data, r.Pagination.Total, nil
 }
 
-// ConfirmAgentAbsent 严格核验精确过滤的 Agent 列表响应：仅当完整返回 code=200、msg、
-// 非 null 的空数组 data 以及 page=1 / size>=1 / total=0 的 pagination 时才确认目标不存在。
-// 任何残缺成功响应、非空结果（即使返回其他 Agent）或 total != 0 一律拒绝进入创建。
+// ConfirmAgentAbsent 严格核验精确过滤的 Agent 列表响应：仅当 HTTP 200 且响应完整返回
+// 精确大小写、无重复/未知键的 code=200、string 类型 msg、非 null 空数组 data 及
+// page=1 / size>=1 / total=0 的 pagination 时才确认目标不存在。
+// 任何非 200 状态、残缺/重复/大小写冲突字段、非空结果或 total != 0 一律拒绝进入创建。
 func (c *Client) ConfirmAgentAbsent(appKey, agentKey, filter string) error {
-	var raw struct {
-		Code       *int            `json:"code"`
-		Msg        *string         `json:"msg"`
-		Data       json.RawMessage `json:"data"`
-		Pagination *struct {
-			Page  *int `json:"page"`
-			Size  *int `json:"size"`
-			Total *int `json:"total"`
-		} `json:"pagination"`
-	}
+	var raw json.RawMessage
 	body := map[string]any{"filter": expression(filter), "pagination": map[string]int{"page": 1, "size": 20}}
 	if err := c.ForApp(appKey).do("MakeService.ListResources", "/agent/v1/agent", body, &raw); err != nil {
 		return fmt.Errorf("Agent 列表确认响应: %w", err)
 	}
-	if raw.Code == nil || *raw.Code != 200 || raw.Msg == nil {
-		return fmt.Errorf("Agent 列表确认响应不完整: 缺少 code 或 msg")
+	fields, err := decodeStrictJSONObject(raw, []string{"code", "msg", "data", "pagination"})
+	if err != nil {
+		return fmt.Errorf("Agent 列表确认响应不合法: %w", err)
 	}
-	trimmed := bytes.TrimSpace(raw.Data)
-	if len(trimmed) == 0 || trimmed[0] != '[' {
+	code, err := decodeExactInt(fields["code"])
+	if err != nil || code != 200 {
+		return fmt.Errorf("Agent 列表确认响应不完整: code 必须为 200")
+	}
+	var msg string
+	if err := json.Unmarshal(fields["msg"], &msg); err != nil || bytes.Equal(bytes.TrimSpace(fields["msg"]), []byte("null")) {
+		return fmt.Errorf("Agent 列表确认响应不完整: msg 必须为字符串")
+	}
+	trimmedData := bytes.TrimSpace(fields["data"])
+	if len(trimmedData) == 0 || trimmedData[0] != '[' {
 		return fmt.Errorf("Agent 列表确认响应不完整: data 必须为数组")
 	}
 	var items []AgentSummary
-	if err := json.Unmarshal(trimmed, &items); err != nil {
+	if err := json.Unmarshal(trimmedData, &items); err != nil {
 		return fmt.Errorf("Agent 列表确认响应解析失败: %w", err)
 	}
-	if raw.Pagination == nil || raw.Pagination.Page == nil || raw.Pagination.Size == nil || raw.Pagination.Total == nil {
-		return fmt.Errorf("Agent 列表确认响应不完整: 缺少 pagination")
+	pageFields, err := decodeStrictJSONObject(fields["pagination"], []string{"page", "size", "total"})
+	if err != nil {
+		return fmt.Errorf("Agent 列表确认响应 pagination 不合法: %w", err)
 	}
-	if *raw.Pagination.Page != 1 || *raw.Pagination.Size < 1 {
-		return fmt.Errorf("Agent 列表确认响应分页异常: page=%d size=%d", *raw.Pagination.Page, *raw.Pagination.Size)
+	page, err := decodeExactInt(pageFields["page"])
+	if err != nil {
+		return fmt.Errorf("Agent 列表确认响应 pagination.page 非法: %w", err)
 	}
-	if *raw.Pagination.Total != 0 || len(items) != 0 {
+	size, err := decodeExactInt(pageFields["size"])
+	if err != nil {
+		return fmt.Errorf("Agent 列表确认响应 pagination.size 非法: %w", err)
+	}
+	total, err := decodeExactInt(pageFields["total"])
+	if err != nil {
+		return fmt.Errorf("Agent 列表确认响应 pagination.total 非法: %w", err)
+	}
+	if page != 1 || size < 1 {
+		return fmt.Errorf("Agent 列表确认响应分页异常: page=%d size=%d", page, size)
+	}
+	if total != 0 || len(items) != 0 {
 		for i := range items {
 			if items[i].Key == agentKey && items[i].AppKey == appKey {
 				return fmt.Errorf("agent %q exists in ListAgents despite GetAgent 404; refusing to create", agentKey)
 			}
 		}
-		return fmt.Errorf("unexpected non-empty Agent list response (len=%d total=%d) for exact filter; refusing to create", len(items), *raw.Pagination.Total)
+		return fmt.Errorf("unexpected non-empty Agent list response (len=%d total=%d) for exact filter; refusing to create", len(items), total)
 	}
 	return nil
+}
+
+// decodeStrictJSONObject 按精确大小写解析 JSON 对象，拒绝重复键、大小写冲突键、未知键、缺失必填键与尾随垃圾数据。
+func decodeStrictJSONObject(raw []byte, required []string) (map[string]json.RawMessage, error) {
+	allowed := make(map[string]bool, len(required))
+	for _, k := range required {
+		allowed[k] = true
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return nil, fmt.Errorf("expected JSON object")
+	}
+	out := make(map[string]json.RawMessage, len(required))
+	seenLower := make(map[string]string, len(required))
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, fmt.Errorf("expected string key")
+		}
+		lower := strings.ToLower(key)
+		if prev, dup := seenLower[lower]; dup {
+			return nil, fmt.Errorf("duplicate or case-conflicting field %q (conflicts with %q)", key, prev)
+		}
+		seenLower[lower] = key
+		if !allowed[key] {
+			return nil, fmt.Errorf("unexpected field %q", key)
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return nil, err
+		}
+		out[key] = val
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if d, ok := endTok.(json.Delim); !ok || d != '}' {
+		return nil, fmt.Errorf("expected closing brace")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, fmt.Errorf("unexpected trailing token")
+	}
+	for _, k := range required {
+		if _, present := out[k]; !present {
+			return nil, fmt.Errorf("missing required field %q", k)
+		}
+	}
+	return out, nil
+}
+
+func decodeExactInt(raw json.RawMessage) (int, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return 0, fmt.Errorf("missing integer value")
+	}
+	var n int
+	if err := json.Unmarshal(trimmed, &n); err != nil {
+		return 0, err
+	}
+	return n, nil
 }

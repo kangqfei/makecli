@@ -15,7 +15,10 @@ import (
 	"strings"
 )
 
-var transportEmbeddedURLRe = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^\s"'<>]+`)
+var (
+	transportEmbeddedURLRe = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^\s"'<>]+`)
+	transportOpaqueCredRe  = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*:[^\s"'<>/@]+@[^\s"'<>]+`)
+)
 
 func (c *Client) doHTTP(req *http.Request) (*http.Response, error) {
 	if err := c.validateRequestURL(req.URL); err != nil {
@@ -243,15 +246,19 @@ func sanitizeRedirectErrText(err error) error {
 			return fmt.Errorf("%shttp redirect: redirects disabled to %s", prefix, sanitizeDebugURL(strings.TrimSpace(rawURL)))
 		}
 	}
-	if transportEmbeddedURLRe.MatchString(msg) {
-		scrubbed := transportEmbeddedURLRe.ReplaceAllStringFunc(msg, func(raw string) string {
+	scrubbed := msg
+	if transportEmbeddedURLRe.MatchString(scrubbed) {
+		scrubbed = transportEmbeddedURLRe.ReplaceAllStringFunc(scrubbed, func(raw string) string {
 			trimmed := strings.TrimRight(raw, ".,;)]}")
 			suffix := raw[len(trimmed):]
 			return sanitizeDebugURL(trimmed) + suffix
 		})
-		if scrubbed != msg {
-			return fmt.Errorf("%s", scrubbed)
-		}
+	}
+	if transportOpaqueCredRe.MatchString(scrubbed) {
+		scrubbed = transportOpaqueCredRe.ReplaceAllString(scrubbed, "[REDACTED_URL]")
+	}
+	if scrubbed != msg {
+		return fmt.Errorf("%s", scrubbed)
 	}
 	return err
 }
@@ -261,6 +268,14 @@ func sanitizeURL(u *url.URL) string {
 		return ""
 	}
 	cp := *u
+	// 非空 Opaque（如 https:demo:secret@host）、带 scheme 但无 host（如 http:///... 或 file:///...）
+	// 或无 scheme 却含 @（userinfo 片段）均统一返回占位符，避免回显畸形凭据地址。
+	if cp.Opaque != "" {
+		return "[REDACTED_URL]"
+	}
+	if cp.Scheme != "" && cp.Host == "" {
+		return "[REDACTED_URL]"
+	}
 	if cp.Scheme == "" && strings.Contains(cp.Path, "@") {
 		return "[REDACTED_URL]"
 	}

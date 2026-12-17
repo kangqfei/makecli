@@ -34,7 +34,6 @@ func checkExpand(expand []string) error {
 func pluginListCommand(skill bool) *cobra.Command {
 	var s agentScope
 	cmd := &cobra.Command{Use: "list", Short: "List available plugins in an app", Args: cobra.NoArgs}
-	s.flags(cmd)
 	f := cmd.Flags()
 	page := f.Int("page", 1, "page number")
 	size := f.Int("size", 20, "page size (1–100)")
@@ -44,6 +43,15 @@ func pluginListCommand(skill bool) *cobra.Command {
 	}
 	owner := f.String("owner-scope", "", "platform|app")
 	expand := f.StringSlice("expand", nil, "usage,files")
+	s.flagsWithPrecheck(cmd, func(_ *cobra.Command, _ []string) error {
+		if *owner != "" && *owner != "app" && *owner != "platform" {
+			return fmt.Errorf("--owner-scope must be platform or app")
+		}
+		if *page < 1 || *size < 1 || *size > 100 {
+			return fmt.Errorf("invalid --page or --size")
+		}
+		return checkExpand(*expand)
+	})
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
 		if *owner != "" && *owner != "app" && *owner != "platform" {
 			return fmt.Errorf("--owner-scope must be platform or app")
@@ -115,12 +123,14 @@ func pluginInfoCommand(skill, usage bool) *cobra.Command {
 		verb = "usage"
 	}
 	cmd := &cobra.Command{Use: verb + " <pluginKey>", Short: "Read plugin " + verb + " at an optional version", Args: cobra.ExactArgs(1)}
-	s.flags(cmd)
 	version := cmd.Flags().Int("version", 0, "specific version")
 	expand := []string{"usage"}
 	if !usage {
 		cmd.Flags().StringSliceVar(&expand, "expand", nil, "usage,files")
 	}
+	s.flagsWithPrecheck(cmd, func(_ *cobra.Command, _ []string) error {
+		return checkExpand(expand)
+	})
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
 		if err := checkExpand(expand); err != nil {
 			return err
@@ -150,7 +160,9 @@ func pluginInfoCommand(skill, usage bool) *cobra.Command {
 func pluginFileCommand() *cobra.Command {
 	var app string
 	cmd := &cobra.Command{Use: "file <pluginKey> <path>", Short: "Download and verify a plugin file", Args: cobra.ExactArgs(2)}
-	addAgentTarget(cmd, &app)
+	addAgentTargetPrecheck(cmd, &app, func(_ *cobra.Command, args []string) error {
+		return safePackagePath(args[1])
+	})
 	version := cmd.Flags().Int("version", 0, "specific version")
 	out := cmd.Flags().String("out", "", "write to a new file instead of stdout")
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {

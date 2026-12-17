@@ -16,8 +16,13 @@ import (
 func newAgentExportCmd() *cobra.Command {
 	var s agentScope
 	cmd := &cobra.Command{Use: "export <agentKey>", Short: "Export portable configuration without binding IDs or secrets", Args: cobra.ExactArgs(1)}
-	addAgentTarget(cmd, &s.app)
 	format := cmd.Flags().String("output", "yaml", "yaml|json")
+	addAgentTargetPrecheck(cmd, &s.app, func(_ *cobra.Command, args []string) error {
+		if *format != "yaml" && *format != "json" {
+			return fmt.Errorf("choose --output yaml or json")
+		}
+		return validResourceKey(args[0])
+	})
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
 		if *format != "yaml" && *format != "json" {
 			return fmt.Errorf("choose --output yaml or json")
@@ -90,7 +95,9 @@ type agentCheck struct {
 func newAgentDoctorCmd() *cobra.Command {
 	var s agentScope
 	cmd := &cobra.Command{Use: "doctor <agentKey>", Short: "Check model, runtime, skills and channels without verification or writes", Args: cobra.ExactArgs(1)}
-	s.flags(cmd)
+	s.flagsWithPrecheck(cmd, func(_ *cobra.Command, args []string) error {
+		return validResourceKey(args[0])
+	})
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
 		c, a, err := s.agent(args[0])
 		if err != nil {

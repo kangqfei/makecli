@@ -71,7 +71,6 @@ func newAgentChannelCmd() *cobra.Command {
 		var s agentScope
 		var name, id string
 		cmd := &cobra.Command{Use: verb + " <agentKey>", Short: verb + " agent channel", Args: cobra.ExactArgs(1)}
-		s.flags(cmd)
 		if verb != "list" {
 			cmd.Flags().StringVar(&name, "channel", "", "webchat|feishu (only webchat can be toggled)")
 		}
@@ -86,6 +85,12 @@ func newAgentChannelCmd() *cobra.Command {
 			_ = cmd.MarkFlagRequired("channel")
 			addAgentMutationFlags(cmd, &mutation.ExpectedConfigVersionID, &mutation.RequestID, &mutation.DryRun)
 		}
+		s.flagsWithPrecheck(cmd, func(_ *cobra.Command, args []string) error {
+			if toggle && name != "webchat" || name != "" && name != "webchat" && name != "feishu" {
+				return fmt.Errorf("unsupported --channel for %s", verb)
+			}
+			return validResourceKey(args[0])
+		})
 		cmd.RunE = func(cmd *cobra.Command, args []string) error {
 			if toggle && name != "webchat" || name != "" && name != "webchat" && name != "feishu" {
 				return fmt.Errorf("unsupported --channel for %s", verb)

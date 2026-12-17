@@ -77,6 +77,7 @@ func TestMalformedBaseURLAndMalformedLocationDoNotLeakSecrets(t *testing.T) {
 		}{
 			{"malformed Location escape", "https://evil.invalid/%zz?token=" + locCanary},
 			{"hyphenated api-key redirect query", "https://evil.invalid/cb?api-key=" + apiKeyCanary + "&access-token=" + locCanary},
+			{"opaque credential URL Location", "https:demo:" + locCanary + "@demo.invalid"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

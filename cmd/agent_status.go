@@ -28,7 +28,12 @@ func newAgentStatusCmd(action, status string) *cobra.Command {
 			return runAgentStatus(req, output)
 		},
 	}
-	addAgentTarget(cmd, &req.AppKey)
+	addAgentTargetPrecheck(cmd, &req.AppKey, func(_ *cobra.Command, args []string) error {
+		if _, err := resolveOutputFormat(output); err != nil {
+			return err
+		}
+		return validResourceKey(args[0])
+	})
 	addAgentMutationFlags(cmd, &req.ExpectedConfigVersionID, &req.RequestID, &req.DryRun)
 	addOutputFlag(cmd, &output)
 	return cmd

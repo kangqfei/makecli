@@ -55,6 +55,7 @@ func runAgent(cmd *cobra.Command, o agentRunOptions) error {
 		}
 		gatewayURL = resolved
 	}
+	notifyAgentValidated()
 	ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	if o.chatOnly {

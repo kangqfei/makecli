@@ -41,7 +41,7 @@ func skillPullCommand() *cobra.Command {
 	return cmd
 }
 
-func installSkill(out string, force bool, pkg *api.PluginPackage, fetch func(string) (*api.PluginFile, error)) error {
+func installSkill(out string, force bool, pkg *api.PluginPackage, fetch func(string) (*api.PluginFile, error)) (retErr error) {
 	if pkg == nil || !digestPattern.MatchString(pkg.ManifestDigest) {
 		return fmt.Errorf("missing or invalid Skill package manifest digest")
 	}
@@ -127,8 +127,26 @@ func installSkill(out string, force bool, pkg *api.PluginPackage, fetch func(str
 		if !cleanupStage {
 			return
 		}
-		if cur, statErr := parentRoot.Lstat(stageName); statErr == nil && os.SameFile(stageInfo, cur) {
-			_ = parentRoot.RemoveAll(stageName)
+		cur, statErr := parentRoot.Lstat(stageName)
+		if statErr != nil || !os.SameFile(stageInfo, cur) {
+			return
+		}
+		// 任何递归清理前均必须复核 CWD/祖先关系，并传播清理异常而不吞掉错误。
+		if blocked, ancErr := isCWDOrAncestorInfo(cur); ancErr != nil || blocked {
+			msg := fmt.Sprintf("staging directory retained at %s because it became working directory or ancestor", filepath.Join(resolvedParent, stageName))
+			if retErr == nil {
+				retErr = errors.New(msg)
+			} else {
+				retErr = fmt.Errorf("%w (%s)", retErr, msg)
+			}
+			return
+		}
+		if rmErr := parentRoot.RemoveAll(stageName); rmErr != nil {
+			if retErr == nil {
+				retErr = fmt.Errorf("failed to clean staging directory %s: %w", filepath.Join(resolvedParent, stageName), rmErr)
+			} else {
+				retErr = fmt.Errorf("%w (failed to clean staging directory %s: %v)", retErr, filepath.Join(resolvedParent, stageName), rmErr)
+			}
 		}
 	}()
 
@@ -167,8 +185,15 @@ func installSkill(out string, force bool, pkg *api.PluginPackage, fetch func(str
 		if err != nil || !empty {
 			return fmt.Errorf("destination no longer empty")
 		}
+		// 非 --force 路径在 Unix 上直接经 POSIX renameat 原子替换空目录（内核拒绝非空目标），
+		// 避免先交换暴露再回滚引发的任何误删风险。
+		if err := replaceEmptySkillDirAt(parentRoot, stageName, baseName, info); err != nil {
+			return err
+		}
+		cleanupStage = false
+		return nil
 	}
-	oldAtStage, err := swapSkillDirAt(parentRoot, stageName, baseName, force, info)
+	oldAtStage, err := swapSkillDirAt(parentRoot, stageName, baseName, true, info)
 	if err != nil {
 		return err
 	}
@@ -182,30 +207,15 @@ func installSkill(out string, force bool, pkg *api.PluginPackage, fetch func(str
 		return fmt.Errorf("installed skill, but previous directory identity changed; retained at %s", filepath.Join(resolvedParent, stageName))
 	}
 	if blocked, ancErr := isCWDOrAncestorInfo(swappedOld); ancErr != nil || blocked {
-		// 若原目录在交换窗口内变为当前工作目录或其祖先，尝试原子换回且绝不递归删除。
+		// 若原目录在交换窗口内变为当前工作目录或其祖先，尝试原子换回；
+		// 绝不对原目录或已暴露给用户的目录执行递归删除，仅保留并报告路径。
 		if _, restoreErr := swapSkillDirAt(parentRoot, stageName, baseName, true, stageInfo); restoreErr != nil {
 			return fmt.Errorf("previous directory became working directory or ancestor; retained at %s (restore failed: %v)", filepath.Join(resolvedParent, stageName), restoreErr)
 		}
-		if reverted, rErr := parentRoot.Lstat(stageName); rErr == nil && os.SameFile(stageInfo, reverted) {
-			_ = parentRoot.RemoveAll(stageName)
-		}
 		if ancErr != nil {
-			return ancErr
+			return fmt.Errorf("cannot replace working directory or its ancestors (%w); staging directory retained at %s", ancErr, filepath.Join(resolvedParent, stageName))
 		}
-		return fmt.Errorf("cannot replace working directory or its ancestors")
-	}
-	if !force {
-		// 非 --force 路径绝不递归清理旧目录，仅以原子空目录删除验证其仍为空；若并发写入新文件则换回原目录。
-		if rmErr := parentRoot.Remove(stageName); rmErr != nil {
-			if _, restoreErr := swapSkillDirAt(parentRoot, stageName, baseName, true, stageInfo); restoreErr != nil {
-				return fmt.Errorf("destination became non-empty during install, original retained at %s: %v", filepath.Join(resolvedParent, stageName), restoreErr)
-			}
-			if reverted, rErr := parentRoot.Lstat(stageName); rErr == nil && os.SameFile(stageInfo, reverted) {
-				_ = parentRoot.RemoveAll(stageName)
-			}
-			return fmt.Errorf("destination no longer empty: %w", rmErr)
-		}
-		return nil
+		return fmt.Errorf("cannot replace working directory or its ancestors; staging directory retained at %s", filepath.Join(resolvedParent, stageName))
 	}
 	if rmErr := parentRoot.RemoveAll(stageName); rmErr != nil {
 		return fmt.Errorf("installed skill, but failed to clean previous directory at %s: %w", filepath.Join(resolvedParent, stageName), rmErr)

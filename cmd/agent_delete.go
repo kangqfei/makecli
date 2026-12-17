@@ -31,7 +31,12 @@ func newAgentDeleteCmd() *cobra.Command {
 			return runAgentDelete(args[0], appKey, output, yes, expected)
 		},
 	}
-	addAgentTarget(cmd, &appKey)
+	addAgentTargetPrecheck(cmd, &appKey, func(_ *cobra.Command, args []string) error {
+		if _, err := resolveOutputFormat(output); err != nil {
+			return err
+		}
+		return validResourceKey(args[0])
+	})
 	cmd.Flags().StringVar(&expected, "expected-version-id", "", "require this configVersion.id")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "skip the deletion confirmation prompt")
 	addOutputFlag(cmd, &output)

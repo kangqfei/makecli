@@ -866,6 +866,12 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"endpoint":"https://demo.invalid/callback?api-key=CANARY987654"}}]`},
 			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"dsn":"postgres://demo:CANARY987654@db.invalid/app"}}]`},
 			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"header":"Basic dTpw"}}]`},
+			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"header":"Basic dTo/"}}]`},
+			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"header":"Basic dTo+"}}]`},
+			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"header":"Basic dTo="}}]`},
+			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"header":"Basic OmE="}}]`},
+			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"header":"Bearer abcde"}}]`},
+			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"note":"password=123"}}]`},
 			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"Bearer ` + canary + `":"ok"}}]`},
 			{"create", "demo", "--app", "shop", "--model", canary},
 			{"update", "demo", "--app", "shop", "--prompt-file", secretPrompt},
@@ -905,6 +911,12 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 			{"URL ?api-key= query param", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        endpoint: https://demo.invalid/cb?api-key=CANARY987654\n", "credentials are not allowed"},
 			{"postgres DSN userinfo", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        dsn: postgres://demo:CANARY987654@db.invalid/app\n", "credentials are not allowed"},
 			{"short Basic dTpw credential", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: Basic dTpw\n", "credentials are not allowed"},
+			{"short Basic dTo/ trailing slash", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: \"Basic dTo/\"\n", "credentials are not allowed"},
+			{"short Basic dTo+ trailing plus", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: \"Basic dTo+\"\n", "credentials are not allowed"},
+			{"short Basic dTo= trailing eq", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: \"Basic dTo=\"\n", "credentials are not allowed"},
+			{"short Basic OmE= leading colon", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: \"Basic OmE=\"\n", "credentials are not allowed"},
+			{"short Bearer abcde", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: \"Bearer abcde\"\n", "credentials are not allowed"},
+			{"short password=123", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        note: \"password=123\"\n", "credentials are not allowed"},
 			{"secret-bearing dynamic map key", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        \"Bearer CANARY987654\": ok\n", "credentials are not allowed"},
 			{"secret in properties.model", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  model: " + canary + "\n", "plaintext credential detected"},
 		}
@@ -1074,18 +1086,23 @@ func TestManifestRouting404RequiresListAgentsConfirmation(t *testing.T) {
 		}
 	})
 
-	t.Run("incomplete or contradictory ListAgents 200 responses refuse to trigger CreateAgent", func(t *testing.T) {
-		badListBodies := []struct {
-			name string
-			body string
+	t.Run("incomplete, non-200, or duplicate-key ListAgents responses refuse to trigger CreateAgent", func(t *testing.T) {
+		badListResponses := []struct {
+			name   string
+			status int
+			body   string
 		}{
-			{"minimal code-only 200", `{"code":200}`},
-			{"null data without pagination", `{"code":200,"msg":"ok","data":null}`},
-			{"empty data with non-zero total", `{"code":200,"msg":"ok","data":[],"pagination":{"page":1,"size":20,"total":1}}`},
-			{"exact filter returned another agent", `{"code":200,"msg":"ok","data":[{"key":"other_agent","appKey":"shop_beta","name":"Other","status":"enabled"}],"pagination":{"page":1,"size":20,"total":1}}`},
-			{"missing pagination", `{"code":200,"msg":"ok","data":[]}`},
+			{"minimal code-only 200", http.StatusOK, `{"code":200}`},
+			{"null data without pagination", http.StatusOK, `{"code":200,"msg":"ok","data":null}`},
+			{"empty data with non-zero total", http.StatusOK, `{"code":200,"msg":"ok","data":[],"pagination":{"page":1,"size":20,"total":1}}`},
+			{"exact filter returned another agent", http.StatusOK, `{"code":200,"msg":"ok","data":[{"key":"other_agent","appKey":"shop_beta","name":"Other","status":"enabled"}],"pagination":{"page":1,"size":20,"total":1}}`},
+			{"missing pagination", http.StatusOK, `{"code":200,"msg":"ok","data":[]}`},
+			{"HTTP 202 Accepted with code 200", http.StatusAccepted, `{"code":200,"msg":"ok","data":[],"pagination":{"page":1,"size":20,"total":0}}`},
+			{"HTTP 206 Partial Content with code 200", http.StatusPartialContent, `{"code":200,"msg":"ok","data":[],"pagination":{"page":1,"size":20,"total":0}}`},
+			{"case-conflicting duplicate data/Data and total/Total fields", http.StatusOK, `{"code":200,"msg":"ok","data":[{"key":"assistant","appKey":"shop_beta"}],"Data":[],"pagination":{"page":1,"size":20,"total":1,"Total":0}}`},
+			{"unexpected extra top-level field", http.StatusOK, `{"code":200,"msg":"ok","data":[],"pagination":{"page":1,"size":20,"total":0},"extra":true}`},
 		}
-		for _, tc := range badListBodies {
+		for _, tc := range badListResponses {
 			t.Run(tc.name, func(t *testing.T) {
 				h := newManifestHarness(t)
 				path := filepath.Join(t.TempDir(), "agent.yaml")
@@ -1097,7 +1114,7 @@ func TestManifestRouting404RequiresListAgentsConfirmation(t *testing.T) {
 						return waveResponse(404, nil, false)
 					case "ListResources":
 						return &http.Response{
-							StatusCode: http.StatusOK,
+							StatusCode: tc.status,
 							Header:     http.Header{"Content-Type": []string{"application/json"}},
 							Body:       io.NopCloser(strings.NewReader(tc.body)),
 						}

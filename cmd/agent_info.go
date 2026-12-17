@@ -29,7 +29,12 @@ func newAgentInfoCmd() *cobra.Command {
 			return runAgentInfo(args[0], appKey, output)
 		},
 	}
-	addAgentTarget(cmd, &appKey)
+	addAgentTargetPrecheck(cmd, &appKey, func(_ *cobra.Command, args []string) error {
+		if _, err := resolveOutputFormat(output); err != nil {
+			return err
+		}
+		return validResourceKey(args[0])
+	})
 	addOutputFlag(cmd, &output)
 	return cmd
 }

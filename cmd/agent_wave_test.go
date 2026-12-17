@@ -962,7 +962,34 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 			t.Fatalf("default lock or temp lock files must be excluded from imperative skillSource zip: %+v", names)
 		}
 
-		// 自定义锁路径位于包内时，同目录下的 .agent-skills-* 临时文件也必须排除。
+		// 同时覆盖大小写不敏感文件系统上的目录别名（如 .Make/）及自定义锁实际 ZIP 条目断言。
+		upperDir := testSkillDir(t)
+		upperMake := filepath.Join(upperDir, ".Make")
+		if err := os.MkdirAll(upperMake, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(upperMake, "agent-skills.lock.json"), []byte(`{"version":1,"scopes":{}}`))
+		writeTestFile(t, filepath.Join(upperMake, "agent-skills.lock.json.lock"), []byte(""))
+		writeTestFile(t, filepath.Join(upperMake, ".agent-skills-CASE123"), []byte(`{"version":1,"scopes":{}}`))
+		upperSrc, _, err := skillSource(upperDir)
+		if err != nil {
+			t.Fatalf("skillSource(.Make) failed: %v", err)
+		}
+		upperZip, err := base64.StdEncoding.DecodeString(upperSrc.Archive)
+		if err != nil {
+			t.Fatal(err)
+		}
+		uzr, err := zip.NewReader(bytes.NewReader(upperZip), int64(len(upperZip)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range uzr.File {
+			if strings.Contains(strings.ToLower(f.Name), ".make/") {
+				t.Fatalf("case-variant .Make lock file leaked into zip: %s", f.Name)
+			}
+		}
+
+		// 自定义锁路径位于包内时，同目录下的 .agent-skills-* 临时文件也必须排除，并直接解码实际 ZIP 断言。
 		writeTestFile(t, filepath.Join(dir, "custom.lock.json"), []byte(`{"version":1,"scopes":{}}`))
 		writeTestFile(t, filepath.Join(dir, "custom.lock.json.lock"), []byte(""))
 		writeTestFile(t, filepath.Join(dir, ".agent-skills-CUSTOM999"), []byte(`{"version":1,"scopes":{}}`))
@@ -971,13 +998,26 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 			t.Fatal(err)
 		}
 		defer func() { _ = root.Close() }()
-		_, customFiles, err := skillSourceAt(root, ".", filepath.Join(dir, "custom.lock.json"))
+		customSrc, customFiles, err := skillSourceAt(root, ".", filepath.Join(dir, "custom.lock.json"))
 		if err != nil {
 			t.Fatalf("skillSourceAt failed: %v", err)
 		}
 		for _, f := range customFiles {
 			if strings.Contains(f, "custom.lock") || strings.HasPrefix(f, ".agent-skills-") {
-				t.Fatalf("custom lock or temp file leaked into archive: %v", customFiles)
+				t.Fatalf("custom lock or temp file leaked into file list: %v", customFiles)
+			}
+		}
+		customZip, err := base64.StdEncoding.DecodeString(customSrc.Archive)
+		if err != nil {
+			t.Fatal(err)
+		}
+		czr, err := zip.NewReader(bytes.NewReader(customZip), int64(len(customZip)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range czr.File {
+			if strings.Contains(f.Name, "custom.lock") || strings.HasPrefix(f.Name, ".agent-skills-") {
+				t.Fatalf("custom lock or temp file leaked into zip: %s", f.Name)
 			}
 		}
 	})
@@ -1007,7 +1047,7 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 			t.Fatalf("concurrent file in non-force destination was lost: %q %v", got, rerr)
 		}
 
-		// 直接验证降级路径在 !force 下同样原子拒绝非空目录并恢复原目录。
+		// 直接验证原子非强制空目录替换原语与降级路径：并发非空目标被拒绝且两侧文件均不丢失。
 		stage := filepath.Join(parent, "stage-nonforce")
 		if err := os.Mkdir(stage, 0o700); err != nil {
 			t.Fatal(err)
@@ -1022,11 +1062,89 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
+		if err := replaceEmptySkillDirAt(pr, "stage-nonforce", "empty-dest", destInfo); err == nil || !strings.Contains(err.Error(), "no longer empty") {
+			t.Fatalf("replaceEmptySkillDirAt must reject non-empty dir without swapping, got %v", err)
+		}
+		if got, rerr := os.ReadFile(filepath.Join(dest, "keep.txt")); rerr != nil || string(got) != "user-file" {
+			t.Fatalf("replaceEmptySkillDirAt lost keep.txt: %q %v", got, rerr)
+		}
+		if got, rerr := os.ReadFile(filepath.Join(stage, skillEntry)); rerr != nil || !bytes.Equal(got, raw) {
+			t.Fatalf("replaceEmptySkillDirAt damaged staging dir: %q %v", got, rerr)
+		}
 		if err := swapSkillDirFallbackAt(pr, "stage-nonforce", "empty-dest", false, destInfo); err == nil || !strings.Contains(err.Error(), "no longer empty") {
 			t.Fatalf("fallback non-force swap must reject non-empty dir, got %v", err)
 		}
 		if got, rerr := os.ReadFile(filepath.Join(dest, "keep.txt")); rerr != nil || string(got) != "user-file" {
 			t.Fatalf("fallback non-force swap lost keep.txt: %q %v", got, rerr)
+		}
+
+		// 验证降级非强制路径在安装失败时完整回滚原空目录（保留原目录对象身份与 0755 权限，不销毁重建）。
+		emptyPermDest := filepath.Join(parent, "empty-0755")
+		if err := os.Mkdir(emptyPermDest, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(emptyPermDest, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		origInfo, err := pr.Lstat("empty-0755")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := swapSkillDirFallbackAt(pr, "missing-stage", "empty-0755", false, origInfo); err == nil {
+			t.Fatal("expected fallback swap error on missing stage")
+		}
+		restoredInfo, err := pr.Lstat("empty-0755")
+		if err != nil {
+			t.Fatalf("original empty directory missing after fallback rollback: %v", err)
+		}
+		if !os.SameFile(origInfo, restoredInfo) || restoredInfo.Mode().Perm() != origInfo.Mode().Perm() {
+			t.Fatalf("fallback rollback did not preserve original directory identity/mode: orig=%v restored=%v", origInfo.Mode().Perm(), restoredInfo.Mode().Perm())
+		}
+	})
+
+	t.Run("failed download defer cleanup preserves staging directory if CWD moved into it", func(t *testing.T) {
+		parent := t.TempDir()
+		dest := filepath.Join(parent, "dest-new")
+		work := filepath.Join(parent, "work-move")
+		if err := os.MkdirAll(work, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(work, "alive.txt"), []byte("keep-cwd"))
+		t.Chdir(work)
+
+		raw := []byte("---\nname: demo-skill\ndescription: Pull test\n---\n\n# Demo\n")
+		entry := api.FileEntry{Path: skillEntry, MediaType: "text/markdown", Size: len(raw), Digest: fmt.Sprintf("%x", sha256.Sum256(raw))}
+		pkg := &api.PluginPackage{
+			SourceType:     "zip_upload",
+			EntryPath:      skillEntry,
+			ManifestDigest: computeManifestDigest([]api.FileEntry{entry}),
+			Files:          []api.FileEntry{entry},
+		}
+		var movedWork string
+		err := installSkill(dest, false, pkg, func(string) (*api.PluginFile, error) {
+			entries, rerr := os.ReadDir(parent)
+			if rerr != nil {
+				t.Fatal(rerr)
+			}
+			for _, e := range entries {
+				if strings.HasPrefix(e.Name(), ".skill-stage-") {
+					movedWork = filepath.Join(parent, e.Name(), "work-inside")
+					if merr := os.Rename(work, movedWork); merr != nil {
+						t.Fatal(merr)
+					}
+					break
+				}
+			}
+			return nil, fmt.Errorf("simulated fetch failure")
+		})
+		if err == nil || !strings.Contains(err.Error(), "working directory or ancestor") {
+			t.Fatalf("expected staging CWD retention notice on failed download, got %v", err)
+		}
+		if movedWork == "" {
+			t.Fatal("failed to locate staging dir during fetch")
+		}
+		if got, rerr := os.ReadFile(filepath.Join(movedWork, "alive.txt")); rerr != nil || string(got) != "keep-cwd" {
+			t.Fatalf("defer cleanup deleted CWD inside staging directory: %q %v", got, rerr)
 		}
 	})
 
@@ -1156,19 +1274,28 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 
 	t.Run("local flag combination errors fail before Meta GetApp and before agentAfterValidation", func(t *testing.T) {
 		prevAfter := agentAfterValidation
-		var notified bool
-		agentAfterValidation = func(string) { notified = true }
+		var notifyCount int
+		agentAfterValidation = func(string) { notifyCount++ }
 		t.Cleanup(func() { agentAfterValidation = prevAfter })
 
 		badCmds := [][]string{
 			{"binding", "update", "demo", "--app", "shop", "--appRole", "prod", "--plugin", "custom", "--version-policy", "latest", "--version", "1"},
+			{"binding", "add", "demo", "--app", "shop", "--appRole", "prod", "--plugin", "custom", "--version-policy", "pinned"},
 			{"binding", "update", "demo", "--app", "shop", "--appRole", "prod", "--plugin", "custom"},
 			{"update", "demo", "--app", "shop", "--appRole", "prod", "--model", "large", "--name", "both"},
 			{"update", "demo", "--app", "shop", "--appRole", "prod"},
 			{"create", "demo", "--app", "shop", "--appRole", "prod"},
+			{"list", "--app", "shop", "--appRole", "prod", "--page", "0"},
+			{"list", "--app", strings.Repeat("a", 129), "--appRole", "prod"},
+			{"plugin", "list", "--app", "shop", "--appRole", "prod", "--owner-scope", "bad"},
+			{"export", "demo", "--app", "shop", "--appRole", "prod", "--output", "bad"},
+			{"channel", "enable", "demo", "--app", "shop", "--appRole", "prod", "--channel", "feishu"},
+			{"delete", "a", "--app", "shop", "--appRole", "prod"},
+			{"model", "list", "--page", "0"},
+			{"runtime", "list", "--size", "101"},
 		}
 		for _, args := range badCmds {
-			notified = false
+			notifyCount = 0
 			hits := 0
 			_, err := runWave(t, func(w waveRequest) any {
 				hits++
@@ -1178,8 +1305,33 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 				t.Errorf("args %v: expected local validation error", args)
 				continue
 			}
-			if hits != 0 || notified {
-				t.Errorf("args %v: expected 0 HTTP requests and notified=false, got hits=%d notified=%v", args, hits, notified)
+			if hits != 0 || notifyCount != 0 {
+				t.Errorf("args %v: expected 0 HTTP requests and notifyCount=0, got hits=%d notifyCount=%d", args, hits, notifyCount)
+			}
+		}
+
+		// 验证合法命令（包含不依赖 --app 的 model/runtime/skill validate）在校验通过后准确触发一次 notifier。
+		skillDir := testSkillDir(t)
+		validCmds := []struct {
+			args  []string
+			reply any
+		}{
+			{[]string{"model", "list", "--output", "json"}, []any{}},
+			{[]string{"runtime", "list", "--output", "json"}, []any{}},
+			{[]string{"list", "--app", "shop", "--output", "json"}, []any{}},
+			{[]string{"skill", "validate", skillDir}, nil},
+		}
+		for _, tc := range validCmds {
+			notifyCount = 0
+			_, err := runWave(t, func(w waveRequest) any {
+				return tc.reply
+			}, tc.args...)
+			if err != nil {
+				t.Errorf("valid args %v failed: %v", tc.args, err)
+				continue
+			}
+			if notifyCount != 1 {
+				t.Errorf("valid args %v: expected notifyCount=1, got %d", tc.args, notifyCount)
 			}
 		}
 	})

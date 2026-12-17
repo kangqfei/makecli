@@ -26,7 +26,15 @@ func newAgentListCmd() *cobra.Command {
 			return runAgentList(appKey, page, size, output)
 		},
 	}
-	addAgentTarget(cmd, &appKey)
+	addAgentTargetPrecheck(cmd, &appKey, func(_ *cobra.Command, _ []string) error {
+		if _, err := resolveOutputFormat(output); err != nil {
+			return err
+		}
+		if page < 1 || size < 1 || size > 100 {
+			return fmt.Errorf("--page must be at least 1 and --size must be between 1 and 100")
+		}
+		return nil
+	})
 	cmd.Flags().IntVar(&page, "page", 1, "page number to fetch (starts from 1)")
 	cmd.Flags().IntVar(&size, "size", 20, "number of agents per page (1–100)")
 	addOutputFlag(cmd, &output)

@@ -1016,9 +1016,10 @@ func TestManifestLockGuardRejectsSymlinkAndHardlinkToDataFile(t *testing.T) {
 		}
 	})
 
-	t.Run("replaceLockFileInRoot rejects swapped staging file identity and preserves original lock", func(t *testing.T) {
+	t.Run("replaceLockFileInRoot rejects swapped inode and in-place tampered content while preserving original lock", func(t *testing.T) {
 		dir := t.TempDir()
 		orig := []byte(`{"version":1,"scopes":{}}`)
+		expectedPayload := []byte(`{"version":1,"scopes":{"s":{"k":{"pluginKey":"p","version":1,"manifestDigest":"` + strings.Repeat("a", 64) + `"}}}}`)
 		writeTestFile(t, filepath.Join(dir, "skills.lock.json"), orig)
 		pr, err := os.OpenRoot(dir)
 		if err != nil {
@@ -1026,23 +1027,53 @@ func TestManifestLockGuardRejectsSymlinkAndHardlinkToDataFile(t *testing.T) {
 		}
 		defer func() { _ = pr.Close() }()
 
-		tmp, err := pr.OpenFile(".agent-skills-orig", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		// 1) 同 inode 原地篡改：保留文件对象不变，直接截断并覆写不同内容，必须因内容不一致被拒绝。
+		tmpSame, err := pr.OpenFile(".agent-skills-inplace", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err != nil {
 			t.Fatal(err)
 		}
-		tmpInfo, err := tmp.Stat()
+		if _, err := tmpSame.Write(expectedPayload); err != nil {
+			t.Fatal(err)
+		}
+		sameInfo, err := tmpSame.Stat()
 		if err != nil {
 			t.Fatal(err)
 		}
-		_ = tmp.Close()
+		_ = tmpSame.Close()
 
-		// 在提交前把临时文件替换为不同 inode 对象。
-		if err := pr.Remove(".agent-skills-orig"); err != nil {
+		overwrite, err := pr.OpenFile(".agent-skills-inplace", os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
 			t.Fatal(err)
 		}
-		writeTestFile(t, filepath.Join(dir, ".agent-skills-orig"), []byte(`{"tampered":true}`))
+		if _, err := overwrite.WriteString(`{"tampered":true}`); err != nil {
+			t.Fatal(err)
+		}
+		_ = overwrite.Close()
 
-		if err := replaceLockFileInRoot(pr, ".agent-skills-orig", "skills.lock.json", tmpInfo); err == nil || !strings.Contains(err.Error(), "identity changed") {
+		if err := replaceLockFileInRoot(pr, ".agent-skills-inplace", "skills.lock.json", sameInfo, expectedPayload); err == nil || !strings.Contains(err.Error(), "content modified") {
+			t.Fatalf("expected in-place content modification rejection, got %v", err)
+		}
+
+		// 2) 替换 inode 对象：先重命名保留原对象（避免 Linux ext4/tmpfs 释放并复用同一 inode 编号），再创建新对象。
+		tmpSwap, err := pr.OpenFile(".agent-skills-orig", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tmpSwap.Write(expectedPayload); err != nil {
+			t.Fatal(err)
+		}
+		swapInfo, err := tmpSwap.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = tmpSwap.Close()
+
+		if err := pr.Rename(".agent-skills-orig", ".agent-skills-kept"); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(dir, ".agent-skills-orig"), expectedPayload)
+
+		if err := replaceLockFileInRoot(pr, ".agent-skills-orig", "skills.lock.json", swapInfo, expectedPayload); err == nil || !strings.Contains(err.Error(), "identity changed") {
 			t.Fatalf("expected staging identity mismatch error, got %v", err)
 		}
 		got, err := os.ReadFile(filepath.Join(dir, "skills.lock.json"))

@@ -15,6 +15,12 @@ import (
 // 避免本地非法参数或含明文凭据的命令提前触发任何网络请求。
 var agentAfterValidation func(string)
 
+func notifyAgentValidated() {
+	if agentAfterValidation != nil {
+		agentAfterValidation("agent")
+	}
+}
+
 func addAgentTarget(cmd *cobra.Command, app *string) {
 	addAgentTargetPrecheck(cmd, app, nil)
 }
@@ -60,14 +66,12 @@ func addAgentTargetPrecheck(cmd *cobra.Command, app *string, precheck func(*cobr
 				return err
 			}
 		}
-		if agentAfterValidation != nil {
-			agentAfterValidation("agent")
-		}
 		explicit := f.Changed("app")
 		if explicit {
 			if err := validAgentAppKey(*app); err != nil {
 				return err
 			}
+			notifyAgentValidated()
 			if !f.Changed("appRole") {
 				return nil
 			}
@@ -77,6 +81,7 @@ func addAgentTargetPrecheck(cmd *cobra.Command, app *string, precheck func(*cobr
 				return fmt.Errorf("specify --app or run from a Make app project: %w", err)
 			}
 			*app = key
+			notifyAgentValidated()
 		}
 		client, err := newClientFromProfile()
 		if err != nil {

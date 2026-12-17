@@ -125,7 +125,7 @@ func checkAgentResponse(status int, raw []byte, headers [][2]string) error {
 		}
 		return fmt.Errorf("无效的 Agent 响应: 缺少 code")
 	}
-	if status >= 200 && status < 300 && head.Code != nil && *head.Code == 200 {
+	if status == 200 && head.Code != nil && *head.Code == 200 {
 		return nil
 	}
 	clean := func(value string) string {

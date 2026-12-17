@@ -103,7 +103,7 @@ func bindingCommand(verb string) *cobra.Command {
 		if version != 0 {
 			p.PluginVersion = &version
 		}
-		if p.VersionPolicy != "" && p.VersionPolicy != "pinned" && p.VersionPolicy != "latest" || p.VersionPolicy == "latest" && version != 0 {
+		if p.VersionPolicy != "" && p.VersionPolicy != "pinned" && p.VersionPolicy != "latest" || p.VersionPolicy == "latest" && version != 0 || verb == "add" && p.VersionPolicy == "pinned" && version == 0 {
 			return fmt.Errorf("use pinned with --version, or latest without --version")
 		}
 		if verb == "update" && p.VersionPolicy == "" && p.Enabled == nil && p.Config == nil && p.PluginVersion == nil {

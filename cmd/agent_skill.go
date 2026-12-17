@@ -33,13 +33,18 @@ func newAgentSkillCmd() *cobra.Command {
 			return err
 		}
 		defer func() { _ = root.Close() }()
-		return writeNewFileAt(root, skillEntry, []byte(fmt.Sprintf("---\nname: %s\ndescription: Describe when to use this skill.\n---\n\n# %s\n\nDescribe the steps and expected result.\n", name, name)))
+		if err := writeNewFileAt(root, skillEntry, []byte(fmt.Sprintf("---\nname: %s\ndescription: Describe when to use this skill.\n---\n\n# %s\n\nDescribe the steps and expected result.\n", name, name))); err != nil {
+			return err
+		}
+		notifyAgentValidated()
+		return nil
 	}})
 	group.AddCommand(&cobra.Command{Use: "validate <dir>", Short: "Check local package format, paths and upload limits", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		source, files, err := skillSource(args[0])
 		if err != nil {
 			return err
 		}
+		notifyAgentValidated()
 		return writeJSON(map[string]any{"files": files, "count": len(files), "sourceKind": source.Kind, "base64Length": len(source.Archive)})
 	}})
 	var s agentScope

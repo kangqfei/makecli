@@ -331,23 +331,29 @@ func archiveSkill(root *os.Root, lockFile string) (api.PluginSource, []string, e
 	return api.PluginSource{Kind: "zip_upload", FileName: "skill.zip", Archive: base64.StdEncoding.EncodeToString(buf.Bytes())}, names, nil
 }
 
+func foldPackagePath(s string) string {
+	return cases.Fold().String(norm.NFC.String(s))
+}
+
 func isExcludedSkillLockPath(name, lockEntry string) bool {
-	if name == ".make/agent-skills.lock.json" || name == ".make/agent-skills.lock.json.lock" ||
-		(strings.HasPrefix(name, ".make/.agent-skills-") && !strings.Contains(strings.TrimPrefix(name, ".make/"), "/")) {
+	folded := foldPackagePath(name)
+	if folded == ".make/agent-skills.lock.json" || folded == ".make/agent-skills.lock.json.lock" ||
+		(strings.HasPrefix(folded, ".make/.agent-skills-") && !strings.Contains(strings.TrimPrefix(folded, ".make/"), "/")) {
 		return true
 	}
 	if lockEntry == "" {
 		return false
 	}
-	if name == lockEntry || name == lockEntry+".lock" {
+	foldedLock := foldPackagePath(lockEntry)
+	if folded == foldedLock || folded == foldedLock+".lock" {
 		return true
 	}
-	// 自定义锁文件位于包内时，同时排除其所在目录由锁原子写入生成的临时文件 .agent-skills-*。
+	// 自定义锁文件位于包内时，同时排除其所在目录（含大小写不敏感卷上的目录别名）由锁原子写入生成的临时文件 .agent-skills-*。
 	lockDir := ""
-	if idx := strings.LastIndex(lockEntry, "/"); idx >= 0 {
-		lockDir = lockEntry[:idx+1]
+	if idx := strings.LastIndex(foldedLock, "/"); idx >= 0 {
+		lockDir = foldedLock[:idx+1]
 	}
-	if strings.HasPrefix(name, lockDir+".agent-skills-") && !strings.Contains(strings.TrimPrefix(name, lockDir), "/") {
+	if strings.HasPrefix(folded, lockDir+".agent-skills-") && !strings.Contains(strings.TrimPrefix(folded, lockDir), "/") {
 		return true
 	}
 	return false
