@@ -128,7 +128,10 @@ func pluginInfoCommand(skill, usage bool) *cobra.Command {
 	if !usage {
 		cmd.Flags().StringSliceVar(&expand, "expand", nil, "usage,files")
 	}
-	s.flagsWithPrecheck(cmd, func(_ *cobra.Command, _ []string) error {
+	s.flagsWithPrecheck(cmd, func(_ *cobra.Command, args []string) error {
+		if !validPluginKey(args[0]) {
+			return fmt.Errorf("invalid pluginKey %q", args[0])
+		}
 		return checkExpand(expand)
 	})
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
@@ -161,6 +164,9 @@ func pluginFileCommand() *cobra.Command {
 	var app string
 	cmd := &cobra.Command{Use: "file <pluginKey> <path>", Short: "Download and verify a plugin file", Args: cobra.ExactArgs(2)}
 	addAgentTargetPrecheck(cmd, &app, func(_ *cobra.Command, args []string) error {
+		if !validPluginKey(args[0]) {
+			return fmt.Errorf("invalid pluginKey %q", args[0])
+		}
 		return safePackagePath(args[1])
 	})
 	version := cmd.Flags().Int("version", 0, "specific version")

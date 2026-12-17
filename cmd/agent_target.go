@@ -21,10 +21,6 @@ func notifyAgentValidated() {
 	}
 }
 
-func addAgentTarget(cmd *cobra.Command, app *string) {
-	addAgentTargetPrecheck(cmd, app, nil)
-}
-
 func addAgentTargetPrecheck(cmd *cobra.Command, app *string, precheck func(*cobra.Command, []string) error) {
 	f := cmd.Flags()
 	f.StringVar(app, "app", "", "actual environment app key (otherwise use apps/dsl/app.yaml)")
@@ -136,11 +132,6 @@ func boolPtr(b bool) *bool { return &b }
 
 type agentScope struct{ app, output string }
 
-func (s *agentScope) flags(cmd *cobra.Command) {
-	addAgentTarget(cmd, &s.app)
-	addOutputFlag(cmd, &s.output)
-}
-
 func (s *agentScope) flagsWithPrecheck(cmd *cobra.Command, precheck func(*cobra.Command, []string) error) {
 	addAgentTargetPrecheck(cmd, &s.app, precheck)
 	addOutputFlag(cmd, &s.output)
@@ -179,6 +170,9 @@ func validatePluginInput(p api.CreateAgentPlugin) error {
 	}
 	if p.VersionPolicy != "" && p.VersionPolicy != "latest" && p.VersionPolicy != "pinned" {
 		return fmt.Errorf("invalid versionPolicy")
+	}
+	if p.VersionPolicy == "pinned" && p.PluginVersion == nil {
+		return fmt.Errorf("pinned versionPolicy requires pluginVersion")
 	}
 	if p.PluginVersion != nil && (*p.PluginVersion < 1 || p.VersionPolicy == "latest") {
 		return fmt.Errorf("invalid pluginVersion")

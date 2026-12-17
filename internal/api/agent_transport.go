@@ -143,18 +143,40 @@ func checkAgentResponse(status int, raw []byte, headers [][2]string) error {
 		return value
 	}
 	var e AgentError
-	parsed := headErr == nil && head.Code != nil && head.Msg != nil && json.Unmarshal(raw, &e) == nil
+	_ = json.Unmarshal(raw, &e)
 	if head.Code != nil {
 		e.Code = *head.Code
 	}
 	e.HTTPStatus = status
-	e.parsedEnvelope = parsed
+	e.parsedEnvelope = isStrictErrorEnvelope(raw)
 	e.Message = clean(e.Message)
 	e.Data.Reason = clean(e.Data.Reason)
 	e.Data.RequestID = clean(e.Data.RequestID)
 	e.Data.CurrentRevision = clean(e.Data.CurrentRevision)
 	e.Data.Details = safeDetail(e.Data.Details, clean)
 	return &e
+}
+
+// isStrictErrorEnvelope 对齐公开 OpenAPI Error Schema（root: code[400..599]/msg/data；data: reason + 可选 requestId/currentRevision/details），
+// 拒绝重复键、大小写冲突键（如 reason 与 Reason 并存）和未知字段，避免异常 404 信封被误判为可进入创建的业务 not_found。
+func isStrictErrorEnvelope(raw []byte) bool {
+	rootFields, err := decodeStrictJSONObject(raw, []string{"code", "msg", "data"}, nil)
+	if err != nil {
+		return false
+	}
+	code, err := decodeExactInt64(rootFields["code"])
+	if err != nil || code < 400 || code > 599 {
+		return false
+	}
+	if _, err := decodeExactString(rootFields["msg"]); err != nil {
+		return false
+	}
+	dataFields, err := decodeStrictJSONObject(rootFields["data"], []string{"reason"}, []string{"requestId", "currentRevision", "details"})
+	if err != nil {
+		return false
+	}
+	reason, err := decodeExactString(dataFields["reason"])
+	return err == nil && strings.TrimSpace(reason) != ""
 }
 
 // Capabilities is tied to a single response, never a client's previous request.

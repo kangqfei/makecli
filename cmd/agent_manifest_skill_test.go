@@ -1076,6 +1076,30 @@ func TestManifestLockGuardRejectsSymlinkAndHardlinkToDataFile(t *testing.T) {
 		if err := replaceLockFileInRoot(pr, ".agent-skills-orig", "skills.lock.json", swapInfo, expectedPayload); err == nil || !strings.Contains(err.Error(), "identity changed") {
 			t.Fatalf("expected staging identity mismatch error, got %v", err)
 		}
+
+		// 3) 文件打开并完成内容回读后、执行 Rename 前目录项被替换为不同对象：必须被二次 Lstat 拦截。
+		tmpMid, err := pr.OpenFile(".agent-skills-midread", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tmpMid.Write(expectedPayload); err != nil {
+			t.Fatal(err)
+		}
+		midInfo, err := tmpMid.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = tmpMid.Close()
+
+		err = replaceLockFileInRootWithHook(pr, ".agent-skills-midread", "skills.lock.json", midInfo, expectedPayload, func() {
+			if rerr := pr.Rename(".agent-skills-midread", ".agent-skills-midread-held"); rerr != nil {
+				t.Fatal(rerr)
+			}
+			writeTestFile(t, filepath.Join(dir, ".agent-skills-midread"), []byte(`{"evil":true}`))
+		})
+		if err == nil || !strings.Contains(err.Error(), "replaced after read") {
+			t.Fatalf("expected post-read directory entry replacement rejection, got %v", err)
+		}
 		got, err := os.ReadFile(filepath.Join(dir, "skills.lock.json"))
 		if err != nil || !bytes.Equal(got, orig) {
 			t.Fatalf("original lock altered after rejected tampered temp file: %q %v", got, err)

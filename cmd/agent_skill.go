@@ -83,6 +83,9 @@ func skillPushCommand() *cobra.Command {
 	var o skillPush
 	cmd := &cobra.Command{Use: "push <path>", Short: "Preview then publish a directory or replace SKILL.md", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error { return o.run(args[0]) }}
 	o.flagsWithPrecheck(cmd, func(_ *cobra.Command, args []string) error {
+		if o.key != "" && !validPluginKey(o.key) {
+			return fmt.Errorf("invalid --key %q", o.key)
+		}
 		src, files, err := skillSource(args[0])
 		if err != nil {
 			return err
@@ -281,7 +284,12 @@ func packageChanges(old []api.FileEntry, files []string) map[string][]string {
 func skillDeleteCommand() *cobra.Command {
 	var s agentScope
 	cmd := &cobra.Command{Use: "delete <pluginKey>", Short: "Review usage before deleting an app Skill", Args: cobra.ExactArgs(1)}
-	s.flags(cmd)
+	s.flagsWithPrecheck(cmd, func(_ *cobra.Command, args []string) error {
+		if !validPluginKey(args[0]) {
+			return fmt.Errorf("invalid pluginKey %q", args[0])
+		}
+		return nil
+	})
 	version := cmd.Flags().Int("expected-version", 0, "current version")
 	_ = cmd.MarkFlagRequired("expected-version")
 	yes := cmd.Flags().BoolP("yes", "y", false, "confirm after usage check")

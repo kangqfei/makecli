@@ -15,15 +15,24 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// restoreSkillExchangeFn 专用于原子交换恢复；仅调用非破坏性交换原语（绝不进入带 RemoveAll 的降级路径），
+// 保留包内变量便于测试注入恢复失败。
+var restoreSkillExchangeFn = restoreExchangedSkillDirAt
+
 func skillPullCommand() *cobra.Command {
 	var app string
 	cmd := &cobra.Command{Use: "pull <pluginKey>", Short: "Verify and install a Skill package with rollback on replacement failure", Args: cobra.ExactArgs(1)}
-	addAgentTarget(cmd, &app)
 	f := cmd.Flags()
 	out := f.String("out", "", "destination directory")
 	_ = cmd.MarkFlagRequired("out")
 	version := f.Int("version", 0, "specific version")
 	force := f.Bool("force", false, "replace a nonempty destination directory")
+	addAgentTargetPrecheck(cmd, &app, func(_ *cobra.Command, args []string) error {
+		if !validPluginKey(args[0]) {
+			return fmt.Errorf("invalid pluginKey %q", args[0])
+		}
+		return validatePullOutputPrecheck(*out, *force)
+	})
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
 		c, err := newClientFromProfile()
 		if err != nil {
@@ -39,6 +48,56 @@ func skillPullCommand() *cobra.Command {
 		return installSkill(*out, *force, p.Package, func(path string) (*api.PluginFile, error) { return c.GetPluginFile(app, p.Key, p.Version, path) })
 	}
 	return cmd
+}
+
+// validatePullOutputPrecheck 在发起 Meta/GetPlugin 网络请求前做无副作用的本地输出目录校验（不创建任何目录），
+// 提前拦截根目录、.git、工作目录及其祖先、已存在父路径符号链接以及非空目录缺 --force。
+func validatePullOutputPrecheck(out string, force bool) error {
+	rawDest, err := filepath.Abs(out)
+	if err != nil {
+		return err
+	}
+	if rawDest == filepath.Dir(rawDest) || strings.EqualFold(filepath.Base(rawDest), ".git") {
+		return fmt.Errorf("unsafe output directory")
+	}
+	if blocked, err := isCWDOrAncestor(rawDest); err != nil {
+		return err
+	} else if blocked {
+		return fmt.Errorf("cannot replace working directory or its ancestors")
+	}
+	parentRoot, baseName, _, err := openNoSymlinkParent(rawDest, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = parentRoot.Close() }()
+	info, err := parentRoot.Lstat(baseName)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("--out must be a directory, symlinks forbidden")
+	}
+	if blocked, err := isCWDOrAncestorInfo(info); err != nil {
+		return err
+	} else if blocked {
+		return fmt.Errorf("cannot replace working directory or its ancestors")
+	}
+	if !force {
+		empty, err := isRootDirEmpty(parentRoot, baseName)
+		if err != nil {
+			return err
+		}
+		if !empty {
+			return fmt.Errorf("destination not empty, use --force")
+		}
+	}
+	return nil
 }
 
 func installSkill(out string, force bool, pkg *api.PluginPackage, fetch func(string) (*api.PluginFile, error)) (retErr error) {
@@ -128,7 +187,18 @@ func installSkill(out string, force bool, pkg *api.PluginPackage, fetch func(str
 			return
 		}
 		cur, statErr := parentRoot.Lstat(stageName)
-		if statErr != nil || !os.SameFile(stageInfo, cur) {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return
+		}
+		if statErr != nil {
+			if retErr == nil {
+				retErr = fmt.Errorf("failed to inspect staging directory %s for cleanup: %w", filepath.Join(resolvedParent, stageName), statErr)
+			} else {
+				retErr = fmt.Errorf("%w (failed to inspect staging directory %s for cleanup: %v)", retErr, filepath.Join(resolvedParent, stageName), statErr)
+			}
+			return
+		}
+		if !os.SameFile(stageInfo, cur) {
 			return
 		}
 		// 任何递归清理前均必须复核 CWD/祖先关系，并传播清理异常而不吞掉错误。
@@ -201,16 +271,21 @@ func installSkill(out string, force bool, pkg *api.PluginPackage, fetch func(str
 	if !oldAtStage {
 		return nil
 	}
+	return finalizeExchangedSkillDir(parentRoot, resolvedParent, stageName, baseName, info)
+}
+
+func finalizeExchangedSkillDir(parentRoot *os.Root, resolvedParent, stageName, baseName string, expectedOldInfo os.FileInfo) error {
 	// 原子目录交换成功后，原旧目录位于 stageName；清理前复核对象身份与 CWD/祖先关系。
 	swappedOld, statErr := parentRoot.Lstat(stageName)
-	if statErr != nil || !os.SameFile(info, swappedOld) {
+	if statErr != nil || !os.SameFile(expectedOldInfo, swappedOld) {
 		return fmt.Errorf("installed skill, but previous directory identity changed; retained at %s", filepath.Join(resolvedParent, stageName))
 	}
 	if blocked, ancErr := isCWDOrAncestorInfo(swappedOld); ancErr != nil || blocked {
-		// 若原目录在交换窗口内变为当前工作目录或其祖先，尝试原子换回；
-		// 绝不对原目录或已暴露给用户的目录执行递归删除，仅保留并报告路径。
-		if _, restoreErr := swapSkillDirAt(parentRoot, stageName, baseName, true, stageInfo); restoreErr != nil {
-			return fmt.Errorf("previous directory became working directory or ancestor; retained at %s (restore failed: %v)", filepath.Join(resolvedParent, stageName), restoreErr)
+		// 若原目录在交换窗口内变为当前工作目录或其祖先，仅尝试无破坏性的原子交换恢复（禁止进入带 RemoveAll 的降级路径），
+		// 恢复成功或失败均不删除任何已对用户可见的目录，明确报告实际保留路径。
+		if restoreErr := restoreSkillExchangeFn(parentRoot, stageName, baseName); restoreErr != nil {
+			return fmt.Errorf("previous directory became working directory or ancestor; original retained at %s and installed directory retained at %s (restore failed: %v)",
+				filepath.Join(resolvedParent, stageName), filepath.Join(resolvedParent, baseName), restoreErr)
 		}
 		if ancErr != nil {
 			return fmt.Errorf("cannot replace working directory or its ancestors (%w); staging directory retained at %s", ancErr, filepath.Join(resolvedParent, stageName))

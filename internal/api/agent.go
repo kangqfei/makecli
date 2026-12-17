@@ -182,26 +182,27 @@ func (c *Client) ListAgents(page, size int, filter string) ([]AgentSummary, int,
 	return r.Data, r.Pagination.Total, nil
 }
 
+const maxSafeJSONInt int64 = 9007199254740991
+
 // ConfirmAgentAbsent 严格核验精确过滤的 Agent 列表响应：仅当 HTTP 200 且响应完整返回
 // 精确大小写、无重复/未知键的 code=200、string 类型 msg、非 null 空数组 data 及
-// page=1 / size>=1 / total=0 的 pagination 时才确认目标不存在。
-// 任何非 200 状态、残缺/重复/大小写冲突字段、非空结果或 total != 0 一律拒绝进入创建。
+// page=1 / 1<=size<=9007199254740991 / total=0 的 pagination 时才确认目标不存在。
+// 任何非 200 状态、残缺/重复/大小写冲突字段、越界分页、非空结果或 total != 0 一律拒绝进入创建。
 func (c *Client) ConfirmAgentAbsent(appKey, agentKey, filter string) error {
 	var raw json.RawMessage
 	body := map[string]any{"filter": expression(filter), "pagination": map[string]int{"page": 1, "size": 20}}
 	if err := c.ForApp(appKey).do("MakeService.ListResources", "/agent/v1/agent", body, &raw); err != nil {
 		return fmt.Errorf("Agent 列表确认响应: %w", err)
 	}
-	fields, err := decodeStrictJSONObject(raw, []string{"code", "msg", "data", "pagination"})
+	fields, err := decodeStrictJSONObject(raw, []string{"code", "msg", "data", "pagination"}, nil)
 	if err != nil {
 		return fmt.Errorf("Agent 列表确认响应不合法: %w", err)
 	}
-	code, err := decodeExactInt(fields["code"])
+	code, err := decodeExactInt64(fields["code"])
 	if err != nil || code != 200 {
 		return fmt.Errorf("Agent 列表确认响应不完整: code 必须为 200")
 	}
-	var msg string
-	if err := json.Unmarshal(fields["msg"], &msg); err != nil || bytes.Equal(bytes.TrimSpace(fields["msg"]), []byte("null")) {
+	if _, err := decodeExactString(fields["msg"]); err != nil {
 		return fmt.Errorf("Agent 列表确认响应不完整: msg 必须为字符串")
 	}
 	trimmedData := bytes.TrimSpace(fields["data"])
@@ -212,23 +213,23 @@ func (c *Client) ConfirmAgentAbsent(appKey, agentKey, filter string) error {
 	if err := json.Unmarshal(trimmedData, &items); err != nil {
 		return fmt.Errorf("Agent 列表确认响应解析失败: %w", err)
 	}
-	pageFields, err := decodeStrictJSONObject(fields["pagination"], []string{"page", "size", "total"})
+	pageFields, err := decodeStrictJSONObject(fields["pagination"], []string{"page", "size", "total"}, nil)
 	if err != nil {
 		return fmt.Errorf("Agent 列表确认响应 pagination 不合法: %w", err)
 	}
-	page, err := decodeExactInt(pageFields["page"])
+	page, err := decodeExactInt64(pageFields["page"])
 	if err != nil {
 		return fmt.Errorf("Agent 列表确认响应 pagination.page 非法: %w", err)
 	}
-	size, err := decodeExactInt(pageFields["size"])
+	size, err := decodeExactInt64(pageFields["size"])
 	if err != nil {
 		return fmt.Errorf("Agent 列表确认响应 pagination.size 非法: %w", err)
 	}
-	total, err := decodeExactInt(pageFields["total"])
+	total, err := decodeExactInt64(pageFields["total"])
 	if err != nil {
 		return fmt.Errorf("Agent 列表确认响应 pagination.total 非法: %w", err)
 	}
-	if page != 1 || size < 1 {
+	if page != 1 || size < 1 || size > maxSafeJSONInt {
 		return fmt.Errorf("Agent 列表确认响应分页异常: page=%d size=%d", page, size)
 	}
 	if total != 0 || len(items) != 0 {
@@ -242,10 +243,14 @@ func (c *Client) ConfirmAgentAbsent(appKey, agentKey, filter string) error {
 	return nil
 }
 
-// decodeStrictJSONObject 按精确大小写解析 JSON 对象，拒绝重复键、大小写冲突键、未知键、缺失必填键与尾随垃圾数据。
-func decodeStrictJSONObject(raw []byte, required []string) (map[string]json.RawMessage, error) {
-	allowed := make(map[string]bool, len(required))
+// decodeStrictJSONObject 按精确大小写解析 JSON 对象，拒绝重复键、大小写冲突键、未知键、缺失必填键与尾随垃圾数据；
+// 错误文本只回显白名单内的标准字段名，绝不回显来自外部响应的未知动态键名。
+func decodeStrictJSONObject(raw []byte, required, optional []string) (map[string]json.RawMessage, error) {
+	allowed := make(map[string]bool, len(required)+len(optional))
 	for _, k := range required {
+		allowed[k] = true
+	}
+	for _, k := range optional {
 		allowed[k] = true
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -257,8 +262,8 @@ func decodeStrictJSONObject(raw []byte, required []string) (map[string]json.RawM
 	if !ok || delim != '{' {
 		return nil, fmt.Errorf("expected JSON object")
 	}
-	out := make(map[string]json.RawMessage, len(required))
-	seenLower := make(map[string]string, len(required))
+	out := make(map[string]json.RawMessage, len(required)+len(optional))
+	seenLower := make(map[string]string, len(required)+len(optional))
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
@@ -270,11 +275,18 @@ func decodeStrictJSONObject(raw []byte, required []string) (map[string]json.RawM
 		}
 		lower := strings.ToLower(key)
 		if prev, dup := seenLower[lower]; dup {
-			return nil, fmt.Errorf("duplicate or case-conflicting field %q (conflicts with %q)", key, prev)
+			switch {
+			case allowed[prev]:
+				return nil, fmt.Errorf("duplicate or case-conflicting field %q", prev)
+			case allowed[key]:
+				return nil, fmt.Errorf("duplicate or case-conflicting field %q", key)
+			default:
+				return nil, fmt.Errorf("duplicate or case-conflicting response field")
+			}
 		}
 		seenLower[lower] = key
 		if !allowed[key] {
-			return nil, fmt.Errorf("unexpected field %q", key)
+			return nil, fmt.Errorf("unexpected response field")
 		}
 		var val json.RawMessage
 		if err := dec.Decode(&val); err != nil {
@@ -300,14 +312,26 @@ func decodeStrictJSONObject(raw []byte, required []string) (map[string]json.RawM
 	return out, nil
 }
 
-func decodeExactInt(raw json.RawMessage) (int, error) {
+func decodeExactInt64(raw json.RawMessage) (int64, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return 0, fmt.Errorf("missing integer value")
 	}
-	var n int
+	var n int64
 	if err := json.Unmarshal(trimmed, &n); err != nil {
 		return 0, err
 	}
 	return n, nil
+}
+
+func decodeExactString(raw json.RawMessage) (string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '"' {
+		return "", fmt.Errorf("expected JSON string")
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err != nil {
+		return "", err
+	}
+	return s, nil
 }

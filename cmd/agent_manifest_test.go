@@ -938,12 +938,12 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 			})
 		}
 
-		// 对照正例：移除凭据并保留普通英文 "Basic setup guide" 文本，本地解析必须通过并正常进入远端读取。
+		// 对照正例：移除凭据并保留普通英文 "Basic setup guide" 与 "requires a bearer token / already uses bearer auth" 文本。
 		h := newManifestHarness(t)
 		p := filepath.Join(t.TempDir(), "clean-agent.yaml")
-		writeTestFile(t, p, []byte("type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  model: small\n  description: Basic setup guide\n  plugins:\n    - pluginKey: custom\n      config:\n        endpoint: https://demo.invalid/cb?mode=strict\n        note: Basic usage notes\n"))
+		writeTestFile(t, p, []byte("type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  model: small\n  description: Basic setup guide for bearer auth\n  prompt: Service already uses bearer auth and requires a bearer token.\n  plugins:\n    - pluginKey: custom\n      config:\n        endpoint: https://demo.invalid/cb?mode=strict\n        note: Basic usage notes\n"))
 		h.reply = func(w waveRequest) any {
-			return map[string]any{"key": "assistant", "appKey": "shop_beta", "description": "Basic setup guide", "configVersion": map[string]any{"id": "r0"}, "plugins": []any{
+			return map[string]any{"key": "assistant", "appKey": "shop_beta", "description": "Basic setup guide for bearer auth", "prompt": "Service already uses bearer auth and requires a bearer token.", "configVersion": map[string]any{"id": "r0"}, "plugins": []any{
 				map[string]any{"id": "m1", "pluginKey": "make_model", "enabled": true, "config": map[string]any{"modelKey": "small"}},
 				map[string]any{"id": "c1", "pluginKey": "custom", "enabled": true, "config": map[string]any{"endpoint": "https://demo.invalid/cb?mode=strict", "note": "Basic usage notes"}},
 			}}
@@ -1055,38 +1055,49 @@ func TestManifestRouting404RequiresListAgentsConfirmation(t *testing.T) {
 		}
 	})
 
-	t.Run("JSON 404 missing msg field stops before ListAgents or CreateAgent", func(t *testing.T) {
-		h := newManifestHarness(t)
-		path := filepath.Join(t.TempDir(), "agent.yaml")
-		writeTestFile(t, path, []byte("type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  model: small\n"))
-		listed, created := 0, 0
-		h.reply = func(w waveRequest) any {
-			switch w.action {
-			case "GetResource":
-				return &http.Response{
-					StatusCode: http.StatusNotFound,
-					Header:     http.Header{"Content-Type": []string{"application/json"}},
-					Body:       io.NopCloser(strings.NewReader(`{"code":404,"data":{"reason":"not_found"}}`)),
+	t.Run("JSON 404 with missing msg or case-conflicting reason/Reason stops before ListAgents or CreateAgent", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{"missing msg field", `{"code":404,"data":{"reason":"not_found"}}`},
+			{"case-conflicting reason and Reason", `{"code":404,"msg":"route missing","data":{"reason":"route_not_found","Reason":"not_found"}}`},
+			{"extra root field in 404 envelope", `{"code":404,"msg":"missing","data":{"reason":"not_found"},"extra":1}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h := newManifestHarness(t)
+				path := filepath.Join(t.TempDir(), "agent.yaml")
+				writeTestFile(t, path, []byte("type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  model: small\n"))
+				listed, created := 0, 0
+				h.reply = func(w waveRequest) any {
+					switch w.action {
+					case "GetResource":
+						return &http.Response{
+							StatusCode: http.StatusNotFound,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(tc.body)),
+						}
+					case "ListResources":
+						listed++
+						return waveResponse(200, []any{}, false)
+					case "CreateResource":
+						created++
+						return map[string]any{"key": "assistant", "appKey": "shop_beta"}
+					default:
+						return nil
+					}
 				}
-			case "ListResources":
-				listed++
-				return []any{}
-			case "CreateResource":
-				created++
-				return map[string]any{"key": "assistant", "appKey": "shop_beta"}
-			default:
-				return nil
-			}
-		}
-		if _, err := h.run("apply", path); err == nil {
-			t.Fatal("expected error for JSON 404 missing msg")
-		}
-		if listed != 0 || created != 0 {
-			t.Fatalf("expected 0 ListAgents and 0 CreateAgent calls, got listed=%d created=%d", listed, created)
+				if _, err := h.run("apply", path); err == nil {
+					t.Fatalf("%s: expected error", tc.name)
+				}
+				if listed != 0 || created != 0 {
+					t.Fatalf("%s: expected 0 ListAgents and 0 CreateAgent calls, got listed=%d created=%d", tc.name, listed, created)
+				}
+			})
 		}
 	})
 
-	t.Run("incomplete, non-200, or duplicate-key ListAgents responses refuse to trigger CreateAgent", func(t *testing.T) {
+	t.Run("incomplete, non-200, oversized-pagination, or duplicate-key ListAgents responses refuse to trigger CreateAgent without leaking field names", func(t *testing.T) {
 		badListResponses := []struct {
 			name   string
 			status int
@@ -1097,10 +1108,11 @@ func TestManifestRouting404RequiresListAgentsConfirmation(t *testing.T) {
 			{"empty data with non-zero total", http.StatusOK, `{"code":200,"msg":"ok","data":[],"pagination":{"page":1,"size":20,"total":1}}`},
 			{"exact filter returned another agent", http.StatusOK, `{"code":200,"msg":"ok","data":[{"key":"other_agent","appKey":"shop_beta","name":"Other","status":"enabled"}],"pagination":{"page":1,"size":20,"total":1}}`},
 			{"missing pagination", http.StatusOK, `{"code":200,"msg":"ok","data":[]}`},
+			{"pagination size exceeds OpenAPI max 9007199254740991", http.StatusOK, `{"code":200,"msg":"ok","data":[],"pagination":{"page":1,"size":9007199254740992,"total":0}}`},
 			{"HTTP 202 Accepted with code 200", http.StatusAccepted, `{"code":200,"msg":"ok","data":[],"pagination":{"page":1,"size":20,"total":0}}`},
 			{"HTTP 206 Partial Content with code 200", http.StatusPartialContent, `{"code":200,"msg":"ok","data":[],"pagination":{"page":1,"size":20,"total":0}}`},
 			{"case-conflicting duplicate data/Data and total/Total fields", http.StatusOK, `{"code":200,"msg":"ok","data":[{"key":"assistant","appKey":"shop_beta"}],"Data":[],"pagination":{"page":1,"size":20,"total":1,"Total":0}}`},
-			{"unexpected extra top-level field", http.StatusOK, `{"code":200,"msg":"ok","data":[],"pagination":{"page":1,"size":20,"total":0},"extra":true}`},
+			{"unexpected extra sensitive field must not echo in error", http.StatusOK, `{"code":200,"msg":"ok","data":[],"pagination":{"page":1,"size":20,"total":0},"Bearer CANARY987654":true}`},
 		}
 		for _, tc := range badListResponses {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1126,8 +1138,20 @@ func TestManifestRouting404RequiresListAgentsConfirmation(t *testing.T) {
 						return nil
 					}
 				}
-				if _, err := h.run("apply", path); err == nil || !strings.Contains(err.Error(), "cannot confirm agent") {
+				_, err := h.run("apply", path)
+				if err == nil || !strings.Contains(err.Error(), "cannot confirm agent") {
 					t.Fatalf("%s: expected list confirmation failure, got %v", tc.name, err)
+				}
+				if strings.Contains(err.Error(), "CANARY987654") {
+					t.Fatalf("%s: unexpected response field name leaked into error: %v", tc.name, err)
+				}
+				var jsonErr bytes.Buffer
+				oldOut := resolvedOutput
+				resolvedOutput = outputJSON
+				reportExecuteError(&jsonErr, err)
+				resolvedOutput = oldOut
+				if strings.Contains(jsonErr.String(), "CANARY987654") {
+					t.Fatalf("%s: unexpected response field name leaked into JSON error: %s", tc.name, jsonErr.String())
 				}
 				if created != 0 {
 					t.Fatalf("%s: CreateAgent called %d times on incomplete/contradictory list response", tc.name, created)

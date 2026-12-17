@@ -28,8 +28,8 @@ const (
 )
 
 var (
-	secretBearerPattern    = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{4,}`)
-	secretAuthHdrPattern   = regexp.MustCompile(`(?i)\bauthorization\s*[:=]\s*["']?(?:bearer|basic|token)\s+[^\s"',;]+`)
+	secretBearerTokenRe    = regexp.MustCompile(`(?i)\bbearer\s+([A-Za-z0-9._~+/=-]{4,})`)
+	secretAuthHdrPattern   = regexp.MustCompile(`(?i)\bauthorization\s*[:=]\s*["']?(?:bearer|basic|token)\s+[^\s"',;<${]+`)
 	secretBasicTokenRe     = regexp.MustCompile(`(?i)\bbasic\s+([A-Za-z0-9+/=_-]{4,})`)
 	secretCookieHdrPattern = regexp.MustCompile(`(?i)\bcookie\s*:\s*[^;\r\n=]+=[^;\r\n]+`)
 	secretJWTPattern       = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b`)
@@ -39,10 +39,20 @@ var (
 	secretAssignPattern    = regexp.MustCompile(`(?i)(?:^|[\s{,"'?&])(?:password|passwd|token|access[_-]?token|refresh[_-]?token|auth[_-]?token|api[_-]?token|api[_-]?key|api[_-]?secret|secret|secret[_-]?key|client[_-]?secret|app[_-]?secret|private[_-]?key|signing[_-]?secret|verification[_-]?token|encrypt[_-]?key|webhook[_-]?secret|session[_-]?token|passphrase)["']?\s*[:=]\s*["']?[A-Za-z0-9._~+/=!@#$%^&*-]{3,}["']?`)
 )
 
+// bearerProseTerms 排除自然语言认证说明中紧跟在 "bearer" 后的常规英文名词（如 "bearer token"、"bearer auth"），
+// 避免误伤合法文档与仓库内置 Skill，同时保留对真实短令牌（如 "Bearer abcde"）的拦截。
+var bearerProseTerms = map[string]bool{
+	"token": true, "tokens": true, "auth": true, "authentication": true, "authorization": true,
+	"header": true, "headers": true, "scheme": true, "credential": true, "credentials": true,
+	"format": true, "prefix": true, "string": true, "value": true, "mode": true, "flow": true,
+	"type": true, "access": true, "only": true, "based": true, "request": true, "requests": true,
+	"client": true, "server": true,
+}
+
 // containsSecretText 检测文本（配置键/值、Markdown 正文、普通文本附件、提示词、各协议 URL userinfo/查询参数）中是否包含常见明文凭据。
 func containsSecretText(text string) bool {
 	return privateKeyPattern.MatchString(text) ||
-		secretBearerPattern.MatchString(text) ||
+		containsBearerCredential(text) ||
 		secretAuthHdrPattern.MatchString(text) ||
 		containsBasicCredential(text) ||
 		secretCookieHdrPattern.MatchString(text) ||
@@ -51,6 +61,19 @@ func containsSecretText(text string) bool {
 		secretURLCredPattern.MatchString(text) ||
 		secretAssignPattern.MatchString(text) ||
 		containsSensitiveURLQuery(text)
+}
+
+func containsBearerCredential(text string) bool {
+	for _, m := range secretBearerTokenRe.FindAllStringSubmatch(text, -1) {
+		if len(m) < 2 {
+			continue
+		}
+		word := strings.TrimRight(strings.ToLower(m[1]), ".,;:)")
+		if !bearerProseTerms[word] {
+			return true
+		}
+	}
+	return false
 }
 
 // containsBasicCredential 识别长 Base64 Basic 令牌以及可解码为 RFC 7617 "user:pass" 形态的短 Basic 凭据（如 "Basic dTpw"），

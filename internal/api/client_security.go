@@ -268,12 +268,12 @@ func sanitizeURL(u *url.URL) string {
 		return ""
 	}
 	cp := *u
-	// 非空 Opaque（如 https:demo:secret@host）、带 scheme 但无 host（如 http:///... 或 file:///...）
+	// 非空 Opaque（如 https:demo:secret@host）、带 scheme 但无合法主机名（如 https://:443/... 或 file:///...）
 	// 或无 scheme 却含 @（userinfo 片段）均统一返回占位符，避免回显畸形凭据地址。
 	if cp.Opaque != "" {
 		return "[REDACTED_URL]"
 	}
-	if cp.Scheme != "" && cp.Host == "" {
+	if cp.Scheme != "" && cp.Hostname() == "" {
 		return "[REDACTED_URL]"
 	}
 	if cp.Scheme == "" && strings.Contains(cp.Path, "@") {

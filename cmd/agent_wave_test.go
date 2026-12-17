@@ -1020,6 +1020,111 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 				t.Fatalf("custom lock or temp file leaked into zip: %s", f.Name)
 			}
 		}
+
+		// 包根使用大小写别名时（如 ./Package vs /.../package/custom.lock.json），在大小写不敏感卷上也必须排除自定义锁及临时文件。
+		aliasBase := t.TempDir()
+		realPkg := filepath.Join(aliasBase, "package")
+		if err := os.Mkdir(realPkg, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(realPkg, skillEntry), []byte("---\nname: alias-skill\ndescription: Alias test\n---\n\n# Alias\n"))
+		writeTestFile(t, filepath.Join(realPkg, "custom.lock.json"), []byte(`{"version":1,"scopes":{}}`))
+		writeTestFile(t, filepath.Join(realPkg, "custom.lock.json.lock"), []byte(""))
+		writeTestFile(t, filepath.Join(realPkg, ".agent-skills-ALIAS123"), []byte(`{"version":1,"scopes":{}}`))
+		aliasPkg := filepath.Join(aliasBase, "Package")
+		realInfo, rErr := os.Stat(realPkg)
+		aliasInfo, aErr := os.Stat(aliasPkg)
+		if rErr == nil && aErr == nil && os.SameFile(realInfo, aliasInfo) {
+			aliasRoot, err := os.OpenRoot(aliasBase)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = aliasRoot.Close() }()
+			aliasSrc, _, err := skillSourceAt(aliasRoot, "Package", filepath.Join(realPkg, "custom.lock.json"))
+			if err != nil {
+				t.Fatalf("skillSourceAt(Package alias) failed: %v", err)
+			}
+			aliasZip, err := base64.StdEncoding.DecodeString(aliasSrc.Archive)
+			if err != nil {
+				t.Fatal(err)
+			}
+			azr, err := zip.NewReader(bytes.NewReader(aliasZip), int64(len(aliasZip)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range azr.File {
+				if strings.Contains(f.Name, "custom.lock") || strings.HasPrefix(f.Name, ".agent-skills-") {
+					t.Fatalf("custom lock or temp file leaked under case-aliased package root: %s", f.Name)
+				}
+			}
+		}
+	})
+
+	t.Run("real repo Skill docs with natural-language bearer prose pass local validation while short Bearer tokens fail", func(t *testing.T) {
+		for _, rel := range []string{
+			"../skills/skills/make-app-auth/SKILL.md",
+			"../skills/skills/make-app-service/SKILL.md",
+		} {
+			if _, err := os.Stat(rel); err != nil {
+				continue
+			}
+			if _, _, err := skillSource(rel); err != nil {
+				t.Fatalf("repo Skill %s rejected by false positive: %v", rel, err)
+			}
+		}
+		cleanDir := testSkillDir(t)
+		writeTestFile(t, filepath.Join(cleanDir, skillEntry), []byte("---\nname: auth-doc\ndescription: Auth notes\n---\n\nIf a Make file download requires a bearer token, or already uses bearer auth, send `Authorization: Bearer <JWT Token>`.\n"))
+		if _, _, err := skillSource(cleanDir); err != nil {
+			t.Fatalf("natural-language bearer documentation rejected: %v", err)
+		}
+		if err := validatePromptText("--prompt", "Service already uses bearer auth and requires a bearer token."); err != nil {
+			t.Fatalf("natural-language bearer prompt rejected: %v", err)
+		}
+		if err := validatePromptText("--prompt", "Use Bearer abcde now"); err == nil {
+			t.Fatal("short Bearer abcde token must still be rejected")
+		}
+	})
+
+	t.Run("force swap restore failure never falls back to destructive RemoveAll and preserves both directories", func(t *testing.T) {
+		parent := t.TempDir()
+		stage := filepath.Join(parent, ".skill-stage-old")
+		work := filepath.Join(stage, "work")
+		dest := filepath.Join(parent, "dest-live")
+		if err := os.MkdirAll(work, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(dest, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(work, "old.txt"), []byte("keep-old"))
+		writeTestFile(t, filepath.Join(dest, "keep-new.txt"), []byte("keep-new"))
+		t.Chdir(work)
+
+		pr, err := os.OpenRoot(parent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = pr.Close() }()
+		oldInfo, err := pr.Lstat(".skill-stage-old")
+		if err != nil {
+			t.Fatal(err)
+		}
+		prevRestore := restoreSkillExchangeFn
+		restoreSkillExchangeFn = func(_ *os.Root, _, _ string) error {
+			return fmt.Errorf("simulated EOPNOTSUPP restore failure")
+		}
+		t.Cleanup(func() { restoreSkillExchangeFn = prevRestore })
+
+		err = finalizeExchangedSkillDir(pr, parent, ".skill-stage-old", "dest-live", oldInfo)
+		if err == nil || !strings.Contains(err.Error(), "restore failed") {
+			t.Fatalf("expected explicit restore failure retaining both directories, got %v", err)
+		}
+		if got, rerr := os.ReadFile(filepath.Join(dest, "keep-new.txt")); rerr != nil || string(got) != "keep-new" {
+			t.Fatalf("installed visible directory file was deleted on restore failure: %q %v", got, rerr)
+		}
+		if got, rerr := os.ReadFile(filepath.Join(work, "old.txt")); rerr != nil || string(got) != "keep-old" {
+			t.Fatalf("original CWD directory was deleted on restore failure: %q %v", got, rerr)
+		}
 	})
 
 	t.Run("non-force skill pull refuses to delete concurrently created file and restores original", func(t *testing.T) {
@@ -1291,6 +1396,10 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 			{"export", "demo", "--app", "shop", "--appRole", "prod", "--output", "bad"},
 			{"channel", "enable", "demo", "--app", "shop", "--appRole", "prod", "--channel", "feishu"},
 			{"delete", "a", "--app", "shop", "--appRole", "prod"},
+			{"create", "demo", "--app", "shop", "--appRole", "prod", "--model", "small", "--plugins-json", `[{"pluginKey":"custom","versionPolicy":"pinned","config":{}}]`},
+			{"skill", "pull", "demo_skill", "--app", "shop", "--appRole", "prod", "--out", "."},
+			{"plugin", "info", strings.Repeat("p", 129), "--app", "shop", "--appRole", "prod"},
+			{"skill", "delete", strings.Repeat("p", 129), "--app", "shop", "--appRole", "prod", "--expected-version", "1"},
 			{"model", "list", "--page", "0"},
 			{"runtime", "list", "--size", "101"},
 		}

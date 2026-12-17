@@ -228,16 +228,8 @@ func archiveSkill(root *os.Root, lockFile string) (api.PluginSource, []string, e
 		if err != nil {
 			return source, nil, err
 		}
-		if runtime.GOOS == "darwin" {
-			for _, pfx := range []string{"/var/", "/tmp/", "/etc/"} {
-				if strings.HasPrefix(lock, pfx) && strings.HasPrefix(dir, "/private"+pfx) {
-					lock = "/private" + lock
-					break
-				}
-			}
-		}
-		if rel, err := filepath.Rel(dir, lock); err == nil {
-			lockEntry = filepath.ToSlash(rel)
+		if rel, ok := relPathWithinRoot(root, dir, lock); ok {
+			lockEntry = rel
 		}
 	}
 	var limits packageLimits
@@ -329,6 +321,49 @@ func archiveSkill(root *os.Root, lockFile string) (api.PluginSource, []string, e
 		}
 	}
 	return api.PluginSource{Kind: "zip_upload", FileName: "skill.zip", Archive: base64.StdEncoding.EncodeToString(buf.Bytes())}, names, nil
+}
+
+// relPathWithinRoot 优先基于已打开包根目录的 os.SameFile 对象身份逐级向上定位 lockAbs，
+// 避免大小写不敏感文件系统上的包根路径别名（如 ./Package 与 /project/package）使 filepath.Rel 生成 "../..." 而漏排自定义锁文件。
+func relPathWithinRoot(root *os.Root, dir, lockAbs string) (string, bool) {
+	if dot, err := root.Open("."); err == nil {
+		rootInfo, sErr := dot.Stat()
+		_ = dot.Close()
+		if sErr == nil {
+			cur := filepath.Clean(lockAbs)
+			var parts []string
+			for depth := 0; depth < 4096; depth++ {
+				if curInfo, err := os.Stat(cur); err == nil && os.SameFile(rootInfo, curInfo) {
+					if len(parts) == 0 {
+						return "", false
+					}
+					slices.Reverse(parts)
+					return strings.Join(parts, "/"), true
+				}
+				parent := filepath.Dir(cur)
+				if parent == cur {
+					break
+				}
+				parts = append(parts, filepath.Base(cur))
+				cur = parent
+			}
+		}
+	}
+	if runtime.GOOS == "darwin" {
+		for _, pfx := range []string{"/var/", "/tmp/", "/etc/"} {
+			if strings.HasPrefix(lockAbs, pfx) && strings.HasPrefix(dir, "/private"+pfx) {
+				lockAbs = "/private" + lockAbs
+				break
+			}
+		}
+	}
+	if rel, err := filepath.Rel(dir, lockAbs); err == nil {
+		slash := filepath.ToSlash(rel)
+		if slash != "." && !strings.HasPrefix(slash, "../") && slash != ".." {
+			return slash, true
+		}
+	}
+	return "", false
 }
 
 func foldPackagePath(s string) string {

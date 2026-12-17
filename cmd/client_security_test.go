@@ -365,10 +365,11 @@ func TestSensitiveProfileURLsAreNotEchoedInErrorsOrVerifyJSON(t *testing.T) {
 		}
 	}
 
-	// 同时覆盖无法被 url.Parse 解析的畸形基址与解析为 URL.Opaque 的无斜杠凭据地址，确保 configure verify 不泄露原文。
+	// 同时覆盖无法被 url.Parse 解析的畸形基址、URL.Opaque 无斜杠凭据地址与仅含端口无主机名地址，确保全部回落为占位符且不泄露原文。
 	for _, badProfileURL := range []string{
 		"https://demo.invalid/%zz?token=" + queryCanary + "&api-key=" + userCanary,
 		"https:demo:" + userCanary + "@demo.invalid",
+		"https://:443/demo:" + userCanary + "@demo.invalid",
 	} {
 		if err := os.WriteFile(filepath.Join(cfgDir, "config"), []byte("[default]\nmeta-server-url = "+badProfileURL+"\n"), 0o600); err != nil {
 			t.Fatal(err)
@@ -379,6 +380,9 @@ func TestSensitiveProfileURLsAreNotEchoedInErrorsOrVerifyJSON(t *testing.T) {
 		})
 		if err != nil || res2 == nil || res2.Valid {
 			t.Fatalf("expected invalid configure verify result for %q, got res=%+v err=%v", badProfileURL, res2, err)
+		}
+		if res2.MetaServerURL != "[REDACTED_URL]" {
+			t.Fatalf("expected redacted placeholder for %q, got %q", badProfileURL, res2.MetaServerURL)
 		}
 		if hits.Load() != 0 {
 			t.Fatalf("expected 0 HTTP requests for %q, got %d", badProfileURL, hits.Load())
