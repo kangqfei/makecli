@@ -13,6 +13,7 @@ type bindingChange struct {
 	patch    api.BindingPatch
 	remove   bool
 	skillKey string
+	action   string
 }
 
 type agentPlan struct {
@@ -65,7 +66,6 @@ func reconcileAgent(c *api.Client, lock *skillLock, target *manifestTarget, a *a
 	if err != nil {
 		return d, err
 	}
-	plan.actions = append(plan.actions, formatPendingBindings(pending)...)
 	if len(plan.actions) == 0 {
 		return d, nil
 	}
@@ -168,6 +168,35 @@ func preflightAgentBeforeSkills(a *agentManifest, plannedSkills map[string]strin
 		return fmt.Errorf("agent supports at most %d bindings", maxAgentPluginBindings)
 	}
 	return nil
+}
+
+// preflightRemoteAgentBeforeSkills 在正式发布任何同批 Skill 之前对每个 Agent 执行只读远端预检
+// （获取当前 Agent 状态、计算完整更新/创建计划及执行期峰值绑定容量），避免已有 Agent 满 32 绑定或配置/版本非法时先发布 Skill 并写锁后再失败。
+func preflightRemoteAgentBeforeSkills(c *api.Client, target *manifestTarget, a *agentManifest, plannedSkills map[string]string) error {
+	view := &manifestTarget{
+		beta:           target.beta,
+		scope:          target.scope,
+		skills:         plannedSkills,
+		verifiedSkills: target.verifiedSkills,
+	}
+	plugins, pending, _, err := resolveManifestBindings(c, a, view)
+	if err != nil {
+		return err
+	}
+	current, err := c.GetAgent(a.key, target.beta)
+	if err != nil {
+		var remote *api.AgentError
+		if !errors.As(err, &remote) || !remote.IsNotFound() || remote.HTTPStatus != 404 {
+			return err
+		}
+		if err := confirmAgentAbsent(c, target.beta, a.key); err != nil {
+			return err
+		}
+		_, err = createFromManifest(a, target.beta, plugins, pending)
+		return err
+	}
+	_, err = planAgentUpdate(a, current, plugins, pending)
+	return err
 }
 
 func resolveManifestBindings(c *api.Client, a *agentManifest, target *manifestTarget) ([]manifestBinding, []manifestBinding, []string, error) {
@@ -284,7 +313,6 @@ func planAgentUpdate(a *agentManifest, current *api.Agent, plugins, pending []ma
 	req.Prompt = field("prompt", a.Prompt, current.Prompt)
 	req.RuntimeKey = field("runtimeKey", a.RuntimeKey, current.RuntimeKey)
 
-	var bindingActions []string
 	if a.Model != nil {
 		b, err := uniqueBinding(current, "make_model")
 		if err != nil {
@@ -301,18 +329,12 @@ func planAgentUpdate(a *agentManifest, current *api.Agent, plugins, pending []ma
 			}
 			patch := api.BindingPatch{Config: &cfg}
 			patch.BindingID = b.ID
-			plan.bindings = append(plan.bindings, bindingChange{patch: patch})
-			bindingActions = append(bindingActions, "update model")
+			plan.bindings = append(plan.bindings, bindingChange{patch: patch, action: "update model"})
 		}
 	}
 	for i := range plugins {
-		before := len(plan.actions)
 		if err := plan.addBinding(current, &plugins[i]); err != nil {
 			return nil, err
-		}
-		if len(plan.actions) > before {
-			bindingActions = append(bindingActions, plan.actions[before:]...)
-			plan.actions = plan.actions[:before]
 		}
 	}
 	pendingActive := 0
@@ -324,22 +346,41 @@ func planAgentUpdate(a *agentManifest, current *api.Agent, plugins, pending []ma
 			pendingActive++
 		}
 	}
-	projectedBindings := len(current.Plugins) + pendingActive
+	// 稳定排序绑定变更：已有绑定更新 -> 删除释放槽位 -> 新增绑定，防止满 32 绑定时先增后删触发瞬时超限。
+	if len(plan.bindings) > 1 {
+		var updates, removals, additions []bindingChange
+		for _, c := range plan.bindings {
+			switch {
+			case c.remove:
+				removals = append(removals, c)
+			case c.patch.BindingID == "":
+				additions = append(additions, c)
+			default:
+				updates = append(updates, c)
+			}
+		}
+		plan.bindings = append(append(updates, removals...), additions...)
+	}
+	// 按真实执行顺序逐步核验峰值绑定容量（包含待发布新 Skill 绑定）。
+	runningBindings := len(current.Plugins)
 	for i := range plan.bindings {
 		switch {
 		case plan.bindings[i].remove:
-			projectedBindings--
+			runningBindings--
 		case plan.bindings[i].patch.BindingID == "":
-			projectedBindings++
+			runningBindings++
+			if runningBindings > maxAgentPluginBindings {
+				return nil, fmt.Errorf("agent supports at most %d bindings", maxAgentPluginBindings)
+			}
 		}
 	}
-	if projectedBindings > maxAgentPluginBindings {
+	if runningBindings+pendingActive > maxAgentPluginBindings {
 		return nil, fmt.Errorf("agent supports at most %d bindings", maxAgentPluginBindings)
 	}
 
-	// 停用操作优先随标量先行执行；启用操作若有绑定变更，延后至全部绑定成功后再执行，防止绑定失败留下已启用的旧配置。
+	// 停用操作优先随标量先行执行；启用操作若有绑定变更（含待发布 Skill 绑定），延后至全部绑定成功后再执行，防止绑定失败留下已启用的旧配置。
 	if a.Status != nil && *a.Status != current.Status {
-		if *a.Status == "enabled" && len(plan.bindings) > 0 {
+		if *a.Status == "enabled" && (len(plan.bindings) > 0 || pendingActive > 0) {
 			plan.postEnable = a.Status
 		} else {
 			req.Status = field("status", a.Status, current.Status)
@@ -348,7 +389,10 @@ func planAgentUpdate(a *agentManifest, current *api.Agent, plugins, pending []ma
 	if len(plan.scalars) > 0 {
 		plan.actions = append(plan.actions, "update "+strings.Join(plan.scalars, "/"))
 	}
-	plan.actions = append(plan.actions, bindingActions...)
+	for i := range plan.bindings {
+		plan.actions = append(plan.actions, plan.bindings[i].action)
+	}
+	plan.actions = append(plan.actions, formatPendingBindings(pending)...)
 	if plan.postEnable != nil {
 		plan.actions = append(plan.actions, "update status")
 	}
@@ -399,10 +443,10 @@ func (plan *agentPlan) addBinding(a *api.Agent, p *manifestBinding) error {
 			patch.PluginVersion = p.PluginVersion
 		}
 		if p.Config != nil {
-			if !jsonDeepEqual(p.Config, cleanConfig(p.Config, "", existing)) {
+			if !agentConfigDeepEqual(p.Config, cleanConfig(p.Config, "", existing)) {
 				return fmt.Errorf("writeOnly fields are not allowed in manifest configuration")
 			}
-			if !jsonDeepEqual(p.Config, cleanConfig(existing.Config, "", existing)) {
+			if !agentConfigDeepEqual(p.Config, cleanConfig(existing.Config, "", existing)) {
 				patch.Config = &p.Config
 			}
 		}
@@ -416,8 +460,8 @@ func (plan *agentPlan) addBinding(a *api.Agent, p *manifestBinding) error {
 		}
 		patch.PluginVersion = p.PluginVersion
 	}
+	change.action = action + " binding " + p.PluginKey
 	plan.bindings = append(plan.bindings, change)
-	plan.actions = append(plan.actions, action+" binding "+p.PluginKey)
 	return nil
 }
 

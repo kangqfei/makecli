@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	"text/tabwriter"
 
+	"github.com/olekukonko/tablewriter"
 	"github.com/qfeius/makecli/internal/api"
 	"github.com/spf13/cobra"
 )
@@ -53,16 +53,27 @@ func projectChannels(plugins []api.AgentPlugin, filter string) []channelReport {
 }
 
 func renderChannels(rows []channelReport) error {
-	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintln(w, "CHANNEL\tBINDING\tENABLED\tSTATE\tDEPLOYED\tCOMPONENT\tPUBLISH\tMISSING")
+	table := tablewriter.NewTable(os.Stdout)
+	table.Header("CHANNEL", "BINDING", "ENABLED", "STATE", "DEPLOYED", "COMPONENT", "PUBLISH", "MISSING")
 	for _, r := range rows {
 		deployed := "-"
 		if r.DeploymentReady != nil {
 			deployed = fmt.Sprint(*r.DeploymentReady)
 		}
-		_, _ = fmt.Fprintf(w, "%s\t%s\t%t\t%s\t%s\t%s\t%s\t%s\n", r.Channel, r.BindingID, r.Enabled, r.State, deployed, r.Component, r.Publish, strings.Join(r.Missing, ", "))
+		if err := table.Append([]string{
+			r.Channel,
+			firstNonEmpty(r.BindingID, "-"),
+			fmt.Sprint(r.Enabled),
+			firstNonEmpty(r.State, "-"),
+			deployed,
+			firstNonEmpty(r.Component, "-"),
+			firstNonEmpty(r.Publish, "-"),
+			firstNonEmpty(strings.Join(r.Missing, ", "), "-"),
+		}); err != nil {
+			return err
+		}
 	}
-	return w.Flush()
+	return table.Render()
 }
 
 func newAgentChannelCmd() *cobra.Command {

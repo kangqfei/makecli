@@ -4,7 +4,9 @@ package cmd
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -112,6 +114,170 @@ func validateAgentManifestTopLevel(doc *yaml.Node, kind string) error {
 		}
 	}
 	return nil
+}
+
+var jsonNumberPattern = regexp.MustCompile(`^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$`)
+
+// decodeAgentYAMLProperties 直接从 yaml.Node 节点树解码 Make.Agent / Make.AgentSkill 的 properties，
+// 在进入 JSON/结构体映射前保留原始数字字面量（含超 64 位整数、指数形式与高精度小数），
+// 拒绝 YAML 别名/锚点、嵌套重复键与非有限数字（.inf/.nan）。
+func decodeAgentYAMLProperties(doc *yaml.Node) (map[string]any, error) {
+	root := doc
+	if root != nil && root.Kind == yaml.DocumentNode && len(root.Content) == 1 {
+		root = root.Content[0]
+	}
+	if root == nil || root.Kind != yaml.MappingNode {
+		return nil, nil
+	}
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if root.Content[i].Value != "properties" {
+			continue
+		}
+		val, err := decodeAgentYAMLNode(root.Content[i+1])
+		if err != nil {
+			return nil, err
+		}
+		if val == nil {
+			return nil, nil
+		}
+		m, ok := val.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("properties must be a mapping")
+		}
+		return m, nil
+	}
+	return nil, nil
+}
+
+func decodeAgentYAMLNode(n *yaml.Node) (any, error) {
+	if n == nil {
+		return nil, nil
+	}
+	if n.Kind == yaml.AliasNode || n.Anchor != "" {
+		return nil, fmt.Errorf("YAML aliases and anchors are not allowed in Agent manifests")
+	}
+	switch n.Kind {
+	case yaml.MappingNode:
+		out := make(map[string]any, len(n.Content)/2)
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			kn, vn := n.Content[i], n.Content[i+1]
+			if kn.Kind != yaml.ScalarNode || kn.Tag != "!!str" || kn.Anchor != "" {
+				return nil, fmt.Errorf("mapping keys must be plain strings")
+			}
+			if _, dup := out[kn.Value]; dup {
+				return nil, fmt.Errorf("duplicate key %q", kn.Value)
+			}
+			v, err := decodeAgentYAMLNode(vn)
+			if err != nil {
+				return nil, err
+			}
+			out[kn.Value] = v
+		}
+		return out, nil
+	case yaml.SequenceNode:
+		out := make([]any, 0, len(n.Content))
+		for _, item := range n.Content {
+			v, err := decodeAgentYAMLNode(item)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, v)
+		}
+		return out, nil
+	case yaml.ScalarNode:
+		switch n.Tag {
+		case "!!null":
+			return nil, nil
+		case "!!bool":
+			var b bool
+			if err := n.Decode(&b); err != nil {
+				return nil, fmt.Errorf("invalid boolean scalar %q", n.Value)
+			}
+			return b, nil
+		case "!!str":
+			return n.Value, nil
+		case "!!int", "!!float":
+			return parseYAMLJSONNumber(n.Value, n.Tag)
+		default:
+			return nil, fmt.Errorf("unsupported YAML scalar tag %q", n.Tag)
+		}
+	default:
+		return nil, fmt.Errorf("unsupported YAML node kind")
+	}
+}
+
+func parseYAMLJSONNumber(raw, tag string) (json.Number, error) {
+	s := strings.TrimSpace(raw)
+	lower := strings.ToLower(s)
+	if lower == ".inf" || lower == "+.inf" || lower == "-.inf" || lower == ".nan" {
+		return "", fmt.Errorf("non-finite number %q is not valid JSON", raw)
+	}
+	neg := false
+	switch {
+	case strings.HasPrefix(s, "-"):
+		neg = true
+		s = s[1:]
+	case strings.HasPrefix(s, "+"):
+		s = s[1:]
+	}
+	// YAML 1.1 允许数字下划线分隔符，仅在数字字符之间剥离。
+	clean := strings.ReplaceAll(s, "_", "")
+	if tag == "!!int" {
+		if base, rest, ok := parsePrefixedInt(clean); ok {
+			bi, ok := new(big.Int).SetString(rest, base)
+			if !ok {
+				return "", fmt.Errorf("invalid integer scalar %q", raw)
+			}
+			if neg {
+				bi.Neg(bi)
+			}
+			return json.Number(bi.String()), nil
+		}
+		// 规范化前导零的普通十进制整数（YAML 1.2 下 010 为十进制 10，YAML 1.1 八进制已由前缀处理或拒绝）。
+		if len(clean) > 1 && clean[0] == '0' {
+			if bi, ok := new(big.Int).SetString(clean, 8); ok {
+				if neg {
+					bi.Neg(bi)
+				}
+				return json.Number(bi.String()), nil
+			}
+			return "", fmt.Errorf("invalid integer scalar %q", raw)
+		}
+	}
+	// 规范化 YAML 合法但 JSON 非法的简写小数（.5 -> 0.5, 1. -> 1.0, 1.e5 -> 1.0e5）。
+	if strings.HasPrefix(clean, ".") {
+		clean = "0" + clean
+	}
+	if dot := strings.IndexByte(clean, '.'); dot >= 0 {
+		if dot+1 == len(clean) {
+			clean += "0"
+		} else if clean[dot+1] == 'e' || clean[dot+1] == 'E' {
+			clean = clean[:dot+1] + "0" + clean[dot+1:]
+		}
+	}
+	if neg {
+		clean = "-" + clean
+	}
+	if !jsonNumberPattern.MatchString(clean) {
+		return "", fmt.Errorf("unsupported numeric scalar %q", raw)
+	}
+	return json.Number(clean), nil
+}
+
+func parsePrefixedInt(s string) (base int, rest string, ok bool) {
+	if len(s) < 3 || s[0] != '0' {
+		return 0, "", false
+	}
+	switch s[1] {
+	case 'x', 'X':
+		return 16, s[2:], true
+	case 'o', 'O':
+		return 8, s[2:], true
+	case 'b', 'B':
+		return 2, s[2:], true
+	default:
+		return 0, "", false
+	}
 }
 
 // 相对路径逐段拒绝符号链接（包括父目录及目录分量），再用 os.Root 约束后续真实读取。
@@ -276,8 +442,9 @@ func parseManifestBinding(entry map[string]any) (manifestBinding, error) {
 var credentialKey = regexp.MustCompile(`(?i)(?:^|[_-])(?:api[_-]?secret|secret[_-]?key|auth[_-]?token|api[_-]?token|access[_-]?key[_-]?secret|bearer[_-]?token|webhook[_-]?secret|passphrase|session[_-]?token|password|token|secret)$`)
 
 func rejectSecretConfig(cfg map[string]any) error {
-	if err := checkConfig(cfg); err != nil {
+	err := checkConfig(cfg)
+	if errors.Is(err, errSecretConfig) {
 		return fmt.Errorf("credentials are not allowed in manifest configuration")
 	}
-	return nil
+	return err
 }

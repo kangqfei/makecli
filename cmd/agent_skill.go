@@ -367,14 +367,74 @@ func renderSkillWriteResult(r *api.PluginWriteResult) error {
 			[]string{"Package Size", fmt.Sprint(r.Candidate.Size)},
 		)
 	}
-	rows = append(rows, []string{"Warnings", fmt.Sprint(len(r.Warnings))})
+	rows = append(rows, []string{"Warnings", formatSkillWarnings(r.Warnings)})
 	if skillConflict(r) {
-		rows = append(rows, []string{"Conflict", "yes"})
+		rows = append(rows, formatSkillConflictRows(r.Conflict)...)
 	}
 	if err := table.Bulk(rows); err != nil {
 		return err
 	}
 	return table.Render()
+}
+
+func formatSkillWarnings(warnings []json.RawMessage) string {
+	if len(warnings) == 0 {
+		return "0"
+	}
+	codes := make([]string, 0, len(warnings))
+	for _, raw := range warnings {
+		var w struct {
+			Code string `json:"code"`
+		}
+		if json.Unmarshal(raw, &w) == nil && strings.TrimSpace(w.Code) != "" {
+			codes = append(codes, strings.TrimSpace(w.Code))
+		}
+	}
+	if len(codes) == 0 {
+		return fmt.Sprint(len(warnings))
+	}
+	return fmt.Sprintf("%d (%s)", len(warnings), strings.Join(codes, ", "))
+}
+
+func formatSkillConflictRows(raw json.RawMessage) [][]string {
+	var c struct {
+		Reason             string `json:"reason"`
+		ExistingKey        string `json:"existingKey"`
+		ExistingName       string `json:"existingName"`
+		ExistingVersion    *int   `json:"existingVersion"`
+		ExistingOwnerScope string `json:"existingOwnerScope"`
+		CanReplace         *bool  `json:"canReplace"`
+		UsageCount         *int   `json:"usageCount"`
+	}
+	if len(raw) == 0 || string(raw) == "null" || json.Unmarshal(raw, &c) != nil {
+		return [][]string{{"Conflict", "yes"}}
+	}
+	rows := [][]string{}
+	if c.Reason != "" {
+		rows = append(rows, []string{"Conflict Reason", c.Reason})
+	}
+	if c.ExistingKey != "" {
+		rows = append(rows, []string{"Existing Key", c.ExistingKey})
+	}
+	if c.ExistingName != "" {
+		rows = append(rows, []string{"Existing Name", c.ExistingName})
+	}
+	if c.ExistingVersion != nil {
+		rows = append(rows, []string{"Existing Version", fmt.Sprint(*c.ExistingVersion)})
+	}
+	if c.ExistingOwnerScope != "" {
+		rows = append(rows, []string{"Existing Owner Scope", c.ExistingOwnerScope})
+	}
+	if c.CanReplace != nil {
+		rows = append(rows, []string{"Can Replace", fmt.Sprint(*c.CanReplace)})
+	}
+	if c.UsageCount != nil {
+		rows = append(rows, []string{"Usage Count", fmt.Sprint(*c.UsageCount)})
+	}
+	if len(rows) == 0 {
+		return [][]string{{"Conflict", "yes"}}
+	}
+	return rows
 }
 
 func renderSkillDeleteResult(r *api.PluginDeleteResult) error {

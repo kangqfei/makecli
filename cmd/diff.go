@@ -614,18 +614,41 @@ func fieldChanges(local localField, remote api.Field) string {
 	return ""
 }
 
-// canonicalNumber 保留精确 JSON 数值表示并与普通 string 类型隔离，避免大整数在 float64 归一化中丢失精度。
-type canonicalNumber string
-
-// jsonDeepEqual 通过 JSON 序列化归一化后对比，解决 YAML int vs JSON float64 的类型差异，同时保留大整数精确比较。
+// jsonDeepEqual 通过 JSON 序列化归一化后对比，解决 YAML int vs JSON float64 的类型差异（供原有 Entity/Relation diff 沿用）。
 func jsonDeepEqual(a, b any) bool {
 	na := normalize(a)
 	nb := normalize(b)
 	return reflect.DeepEqual(na, nb)
 }
 
-// normalize 通过 JSON 往返（UseNumber）消除数值类型差异并保留大整数精度。
+// normalize 通过 JSON 往返消除原有 Meta 动态字段的类型差异。
 func normalize(v any) any {
+	if v == nil {
+		return nil
+	}
+	data, err := json.Marshal(v)
+	if err != nil {
+		return v
+	}
+	var out any
+	if err := json.Unmarshal(data, &out); err != nil {
+		return v
+	}
+	return out
+}
+
+// canonicalNumber 保留精确 JSON 数值表示并与普通 string 类型隔离，供输入与响应两端均保留精度的 Agent 动态配置对比使用。
+type canonicalNumber string
+
+// agentConfigDeepEqual 专用于 Agent 插件动态配置比较，两端均经 UseNumber/AST 保留原始数字精度，
+// 避免超 2^53 整数、超 64 位整数与高精度小数在 float64 归一化中丢失精度导致 diff 漏报。
+func agentConfigDeepEqual(a, b any) bool {
+	na := normalizeAgentConfig(a)
+	nb := normalizeAgentConfig(b)
+	return reflect.DeepEqual(na, nb)
+}
+
+func normalizeAgentConfig(v any) any {
 	if v == nil {
 		return nil
 	}

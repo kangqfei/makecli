@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/qfeius/makecli/internal/api"
+	"gopkg.in/yaml.v3"
 )
 
 type waveRequest struct {
@@ -2119,20 +2120,100 @@ func TestWaveTrailingJSONAndLargeIntegerPrecision(t *testing.T) {
 			t.Fatalf("agent update --plugins-json lost integer precision: %s", sawPluginsRaw)
 		}
 
-		remoteBigIntAgent := json.RawMessage(`{"key":"demo","appKey":"shop","name":"Demo","prompt":"p","runtimeKey":"run","status":"disabled","configVersion":{"id":"rev","version":1},"plugins":[{"id":"b1","pluginKey":"crm_sync","enabled":true,"config":{"externalId":` + exactID + `}}]}`)
+		remoteBigIntAgent := json.RawMessage(`{"key":"demo","appKey":"shop","name":"Demo","prompt":"p","runtimeKey":"run","status":"disabled","configVersion":{"id":"rev","version":1},"plugins":[{"id":"b1","pluginKey":"crm_sync","enabled":true,"config":{"externalId":` + exactID + `,"decZero":9007199254740993.0,"sciNum":9007199254740993e0,"overU64":18446744073709551617,"highPrec":0.1234567890123456789,"hugeExp":1e400,"nested":[9007199254740993,18446744073709551617,0.1234567890123456789]}}]}`)
 		yamlOut, err := runWave(t, func(w waveRequest) any { return remoteBigIntAgent }, "export", "demo", "--app", "shop", "--output", "yaml")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(yamlOut, "externalId: "+exactID) || strings.Contains(yamlOut, `"`+exactID+`"`) || strings.Contains(yamlOut, `'`+exactID+`'`) {
-			t.Fatalf("export --output yaml must emit unquoted exact integer %s, got:\n%s", exactID, yamlOut)
+		for _, want := range []string{
+			"externalId: " + exactID,
+			"decZero: 9007199254740993.0",
+			"sciNum: 9007199254740993e0",
+			"overU64: !!int 18446744073709551617",
+			"highPrec: 0.1234567890123456789",
+			"hugeExp: !!float 1e400",
+		} {
+			if !strings.Contains(yamlOut, want) {
+				t.Fatalf("export --output yaml missing exact numeric line %q, got:\n%s", want, yamlOut)
+			}
+		}
+		for _, quoted := range []string{`"` + exactID + `"`, `"18446744073709551617"`, `"1e400"`, `"0.1234567890123456789"`} {
+			if strings.Contains(yamlOut, quoted) {
+				t.Fatalf("export --output yaml must not stringify numeric value %s:\n%s", quoted, yamlOut)
+			}
+		}
+		// 将导出 YAML 回读到 Agent AST 解析器，验证全量数字零精度丢失往返一致。
+		var exportedNode yaml.Node
+		if err := yaml.Unmarshal([]byte(yamlOut), &exportedNode); err != nil {
+			t.Fatalf("exported YAML failed to parse: %v", err)
+		}
+		decodedExport, err := decodeAgentYAMLNode(exportedNode.Content[0])
+		if err != nil {
+			t.Fatalf("decodeAgentYAMLNode on exported YAML failed: %v", err)
+		}
+		exportedCfg := decodedExport.(map[string]any)["plugins"].([]any)[0].(map[string]any)["config"].(map[string]any)
+		if exportedCfg["overU64"] != json.Number("18446744073709551617") || exportedCfg["highPrec"] != json.Number("0.1234567890123456789") || exportedCfg["hugeExp"] != json.Number("1e400") {
+			t.Fatalf("exported YAML round-trip lost precision: %#v", exportedCfg)
 		}
 		jsonOut, err := runWave(t, func(w waveRequest) any { return remoteBigIntAgent }, "export", "demo", "--app", "shop", "--output", "json")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(jsonOut, `"externalId":`+exactID) {
-			t.Fatalf("export --output json lost integer precision: %s", jsonOut)
+		for _, want := range []string{`"externalId":` + exactID, `"overU64":18446744073709551617`, `"highPrec":0.1234567890123456789`} {
+			if !strings.Contains(jsonOut, want) {
+				t.Fatalf("export --output json lost numeric precision (%s): %s", want, jsonOut)
+			}
+		}
+	})
+
+	t.Run("checkConfig enforces all 7 OpenAPI x-make-json-limits locally", func(t *testing.T) {
+		// 1) maxProperties (128)
+		tooManyProps := map[string]any{}
+		for i := 0; i < 129; i++ {
+			tooManyProps[fmt.Sprintf("k%d", i)] = i
+		}
+		if err := checkConfig(tooManyProps); err == nil || !strings.Contains(err.Error(), "maxProperties") {
+			t.Fatalf("expected maxProperties error, got %v", err)
+		}
+		// 2) maxKeyCharacters (128)
+		if err := checkConfig(map[string]any{strings.Repeat("k", 129): "v"}); err == nil || !strings.Contains(err.Error(), "maxKeyCharacters") {
+			t.Fatalf("expected maxKeyCharacters error, got %v", err)
+		}
+		// 3) maxArrayItems (256)
+		bigArr := make([]any, 257)
+		if err := checkConfig(map[string]any{"items": bigArr}); err == nil || !strings.Contains(err.Error(), "maxArrayItems") {
+			t.Fatalf("expected maxArrayItems error, got %v", err)
+		}
+		// 4) maxStringCharacters (32768)
+		if err := checkConfig(map[string]any{"text": strings.Repeat("a", 32769)}); err == nil || !strings.Contains(err.Error(), "maxStringCharacters") {
+			t.Fatalf("expected maxStringCharacters error, got %v", err)
+		}
+		// 5) maxBytes (65536)
+		if err := checkConfig(map[string]any{"a": strings.Repeat("x", 32700), "b": strings.Repeat("y", 32700), "c": strings.Repeat("z", 1000)}); err == nil || !strings.Contains(err.Error(), "maxBytes") {
+			t.Fatalf("expected maxBytes error, got %v", err)
+		}
+		// 6) maxDepth (16)
+		deep := map[string]any{}
+		cur := deep
+		for i := 0; i < 16; i++ {
+			next := map[string]any{}
+			cur["n"] = next
+			cur = next
+		}
+		if err := checkConfig(deep); err == nil || !strings.Contains(err.Error(), "maxDepth") {
+			t.Fatalf("expected maxDepth error, got %v", err)
+		}
+		// 7) maxNodes (8192) — 35 arrays of 240 ints = 8436 nodes, < 30 KiB JSON
+		manyNodes := map[string]any{}
+		for i := 0; i < 35; i++ {
+			arr := make([]any, 240)
+			for j := range arr {
+				arr[j] = 1
+			}
+			manyNodes[fmt.Sprintf("a%d", i)] = arr
+		}
+		if err := checkConfig(manyNodes); err == nil || !strings.Contains(err.Error(), "maxNodes") {
+			t.Fatalf("expected maxNodes error, got %v", err)
 		}
 	})
 }
@@ -2247,15 +2328,25 @@ func TestWaveOutputTableContract(t *testing.T) {
 			wantCols: []string{"FIELD", "VALUE", "req-1", "published"},
 		},
 		{
-			name: "skill push dry-run table",
+			name: "skill push dry-run warnings table",
 			args: []string{"skill", "push", skillDir, "--app", "shop", "--dry-run", "--request-id", "req-dry", "--output", "table"},
 			reply: func(w waveRequest) any {
 				return map[string]any{
-					"requestId": "req-dry", "dryRun": true, "status": "ready", "sourceKind": "zip_upload", "warnings": []any{},
+					"requestId": "req-dry", "dryRun": true, "status": "ready", "sourceKind": "zip_upload",
+					"warnings": []any{
+						map[string]any{"code": "security_high_risk", "message": "review"},
+						map[string]any{"code": "security_caution", "message": "check"},
+					},
 					"candidate": map[string]any{"name": "demo-skill", "description": "desc", "size": 42, "package": map[string]any{"sourceType": "zip_upload", "entryPath": "SKILL.md", "manifestDigest": digest}},
 				}
 			},
-			wantCols: []string{"FIELD", "VALUE", "req-dry", "ready"},
+			wantCols: []string{"FIELD", "VALUE", "req-dry", "ready", "2 (security_high_risk, security_caution)"},
+		},
+		{
+			name:     "channel list tablewriter table",
+			args:     []string{"channel", "list", "demo", "--app", "shop", "--output", "table"},
+			reply:    func(w waveRequest) any { return waveData() },
+			wantCols: []string{"CHANNEL", "BINDING", "webchat", "feishu", "┌", "│"},
 		},
 		{
 			name: "skill delete table",
@@ -2286,6 +2377,30 @@ func TestWaveOutputTableContract(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("skill push dry-run conflict table displays conflict diagnostics", func(t *testing.T) {
+		out, err := runWave(t, func(w waveRequest) any {
+			return map[string]any{
+				"requestId": "req-conf", "dryRun": true, "status": "conflict", "sourceKind": "zip_upload",
+				"warnings": []any{map[string]any{"code": "security_caution", "message": "check"}},
+				"conflict": map[string]any{
+					"reason": "app_name_exists", "existingKey": "demo_skill_existing", "existingName": "Demo Skill",
+					"existingVersion": 7, "existingOwnerScope": "app", "canReplace": true, "usageCount": 3,
+				},
+			}
+		}, "skill", "push", skillDir, "--app", "shop", "--dry-run", "--request-id", "req-conf", "--output", "table")
+		if err == nil || !strings.Contains(err.Error(), "skill conflict") {
+			t.Fatalf("expected skill conflict error, got %v", err)
+		}
+		if json.Valid([]byte(out)) {
+			t.Fatalf("conflict table output must not be raw JSON:\n%s", out)
+		}
+		for _, want := range []string{"app_name_exists", "demo_skill_existing", "7", "app", "true", "3", "security_caution"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("conflict table missing %q:\n%s", want, out)
+			}
+		}
+	})
 }
 
 func BenchmarkContainsSecretTextLongSingleLine(b *testing.B) {
@@ -2418,6 +2533,55 @@ func BenchmarkContainsSecretTextAdversarialComments(b *testing.B) {
 		for _, kb := range []int{16, 32, 64, 128} {
 			b.Run(fmt.Sprintf("%dKiB", kb), func(b *testing.B) {
 				text := strings.Repeat(unit, (kb*1024)/len(unit)) + suffix
+				b.SetBytes(int64(len(text)))
+				b.ResetTimer()
+				for range b.N {
+					if containsSecretText(text) {
+						b.Fatal("unexpected false positive")
+					}
+				}
+			})
+		}
+	})
+	b.Run("MixedBlockAndSlashSlash", func(b *testing.B) {
+		// 验证单行混合短块注释与 // 注释（256..2048 组）不因链内序号跳过行尾缓存。
+		unit := `"Authorization: Bearer ${TOKEN}" + /* c */ // `
+		for _, count := range []int{256, 512, 1024, 2048} {
+			b.Run(fmt.Sprintf("%dMixed", count), func(b *testing.B) {
+				text := strings.Repeat(unit, count) + "end"
+				b.SetBytes(int64(len(text)))
+				b.ResetTimer()
+				for range b.N {
+					if containsSecretText(text) {
+						b.Fatal("unexpected false positive")
+					}
+				}
+			})
+		}
+	})
+	b.Run("MixedShortAndLongBlockComments", func(b *testing.B) {
+		// 验证单行混合短块注释与超长块注释（16..128 KiB）时短块注释不覆盖长块注释闭合缓存。
+		unit := `"Authorization: Bearer ${TOKEN}" + /* c */ /* `
+		for _, kb := range []int{16, 32, 64, 128} {
+			b.Run(fmt.Sprintf("%dKiB", kb), func(b *testing.B) {
+				text := strings.Repeat(unit, (kb*1024)/len(unit)) + "*/ tokenVar"
+				b.SetBytes(int64(len(text)))
+				b.ResetTimer()
+				for range b.N {
+					if containsSecretText(text) {
+						b.Fatal("unexpected false positive")
+					}
+				}
+			})
+		}
+	})
+	b.Run("FencedShortNewlineLongNextLine", func(b *testing.B) {
+		// 验证围栏内重复 // 共享短换行与 64 KiB 伪闭合长下一行时通过流式围栏探测与成本缓存保持线性。
+		unit := `"Authorization: Bearer ${TOKEN}" + // `
+		nextLine := "\n~~~" + strings.Repeat(" ", 64*1024) + "tokenVar\n~~~\n"
+		for _, kb := range []int{16, 32, 64, 128} {
+			b.Run(fmt.Sprintf("%dKiB", kb), func(b *testing.B) {
+				text := "~~~js\n" + strings.Repeat(unit, (kb*1024)/len(unit)) + nextLine
 				b.SetBytes(int64(len(text)))
 				b.ResetTimer()
 				for range b.N {

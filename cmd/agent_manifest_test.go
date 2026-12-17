@@ -375,11 +375,12 @@ properties:
 					t.Fatal(w)
 				}
 			case 3:
-				if body["pluginKey"] != "another" || body["bindingId"] != nil || body["config"] != nil || body["versionPolicy"] != "latest" {
+				// 删除先于新增执行，确保满 32 绑定时先释放槽位再添加新绑定。
+				if w.path != "agent/v1/agent/plugin-binding" || w.action != "DeleteResource" || body["bindingId"] != "b2" || body["pluginKey"] != nil {
 					t.Fatal(w)
 				}
 			case 4:
-				if w.path != "agent/v1/agent/plugin-binding" || w.action != "DeleteResource" || body["bindingId"] != "b2" || body["pluginKey"] != nil {
+				if body["pluginKey"] != "another" || body["bindingId"] != nil || body["config"] != nil || body["versionPolicy"] != "latest" {
 					t.Fatal(w)
 				}
 			}
@@ -1521,7 +1522,266 @@ properties:
 				if publishes != 0 {
 					t.Fatalf("mode=%s: expected 0 Skill publications, got %d", mode, publishes)
 				}
+				lockPath := filepath.Join(dir, ".make", "agent-skills.lock.json")
+				if _, statErr := os.Stat(lockPath); !os.IsNotExist(statErr) {
+					t.Fatalf("mode=%s: lock file must not be created on preflight failure", mode)
+				}
 			})
+		}
+	})
+
+	t.Run("existing Agent at 32 bindings adding pending Skill fails before publish with zero lock changes", func(t *testing.T) {
+		makeFullAgent := func(count int) json.RawMessage {
+			plugins := make([]map[string]any, 0, count)
+			for i := 0; i < count; i++ {
+				plugins = append(plugins, map[string]any{
+					"id": fmt.Sprintf("b%02d", i), "pluginKey": fmt.Sprintf("tool_%02d", i), "enabled": true, "config": map[string]any{},
+				})
+			}
+			b, _ := json.Marshal(map[string]any{
+				"key": "assistant", "appKey": "shop_beta", "name": "assistant", "status": "disabled",
+				"configVersion": map[string]any{"id": "rev0"}, "plugins": plugins,
+			})
+			return b
+		}
+		for _, mode := range []string{"diff", "dry-run", "apply"} {
+			t.Run(mode, func(t *testing.T) {
+				h := newManifestHarness(t)
+				dir := t.TempDir()
+				skillDir := filepath.Join(dir, "skills", "extra")
+				if err := os.MkdirAll(skillDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				writeTestFile(t, filepath.Join(skillDir, skillEntry), []byte("---\nname: extra-skill\ndescription: Extra\n---\n\n# Extra\n"))
+				path := filepath.Join(dir, "full32.yaml")
+				writeTestFile(t, path, []byte(`type: Make.AgentSkill
+appKey: shop
+key: extra_skill
+properties:
+  path: ./skills/extra
+---
+type: Make.Agent
+appKey: shop
+key: assistant
+properties:
+  plugins:
+    - skillKey: extra_skill
+      versionPolicy: latest
+`))
+				publishes := 0
+				digest := strings.Repeat("a", 64)
+				h.reply = func(w waveRequest) any {
+					switch {
+					case w.path == "agent/v1/plugin":
+						if w.body["dryRun"] == false {
+							publishes++
+						}
+						return map[string]any{
+							"requestId": w.body["requestId"], "dryRun": true, "status": "ready", "sourceKind": "zip_upload", "warnings": []any{},
+							"candidate": map[string]any{"name": "extra-skill", "description": "Extra", "size": 50, "package": map[string]any{"sourceType": "zip_upload", "entryPath": skillEntry, "manifestDigest": digest}},
+						}
+					case w.path == "agent/v1/agent" && w.action == "GetResource":
+						return makeFullAgent(32)
+					default:
+						t.Fatalf("unexpected write request: %+v", w)
+						return nil
+					}
+				}
+				var err error
+				switch mode {
+				case "diff":
+					_, err = h.run("diff", path)
+				case "dry-run":
+					_, err = h.run("apply", path, "--dry-run")
+				case "apply":
+					_, err = h.run("apply", path)
+				}
+				if err == nil || !strings.Contains(err.Error(), "32") {
+					t.Fatalf("mode=%s: expected 32-binding capacity error, got %v", mode, err)
+				}
+				if publishes != 0 {
+					t.Fatalf("mode=%s: expected 0 Skill publications, got %d", mode, publishes)
+				}
+				if _, statErr := os.Stat(filepath.Join(dir, ".make", "agent-skills.lock.json")); !os.IsNotExist(statErr) {
+					t.Fatalf("mode=%s: lock file must not be written", mode)
+				}
+			})
+		}
+
+		// 对照正例：已有 31 个绑定 + 1 个新 Skill = 32，应成功完成发布与绑定。
+		t.Run("existing 31 bindings plus 1 new Skill succeeds", func(t *testing.T) {
+			h := newManifestHarness(t)
+			dir := t.TempDir()
+			skillDir := filepath.Join(dir, "skills", "extra")
+			if err := os.MkdirAll(skillDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			writeTestFile(t, filepath.Join(skillDir, skillEntry), []byte("---\nname: extra-skill\ndescription: Extra\n---\n\n# Extra\n"))
+			path := filepath.Join(dir, "fit32.yaml")
+			writeTestFile(t, path, []byte(`type: Make.AgentSkill
+appKey: shop
+key: extra_skill
+properties:
+  path: ./skills/extra
+---
+type: Make.Agent
+appKey: shop
+key: assistant
+properties:
+  plugins:
+    - skillKey: extra_skill
+      versionPolicy: latest
+`))
+			s := &skillFixture{t: t}
+			patched := 0
+			h.reply = func(w waveRequest) any {
+				switch {
+				case w.path == "agent/v1/plugin":
+					return s.reply(w)
+				case w.path == "agent/v1/agent" && w.action == "GetResource":
+					return makeFullAgent(31)
+				case w.path == "agent/v1/agent/plugin-binding" && w.action == "UpdateResource":
+					patched++
+					return makeFullAgent(32)
+				default:
+					t.Fatalf("unexpected request: %+v", w)
+					return nil
+				}
+			}
+			h.apply(path)
+			if s.published != 1 || patched != 1 {
+				t.Fatalf("expected published=1 patched=1, got published=%d patched=%d", s.published, patched)
+			}
+		})
+
+		// 满 32 绑定时同批新增 + 删除各一条：无论声明顺序如何，删除均先于新增执行，峰值不超过 32。
+		for _, order := range []string{"add-then-remove", "remove-then-add"} {
+			t.Run("32 bindings swap "+order, func(t *testing.T) {
+				h := newManifestHarness(t)
+				path := filepath.Join(t.TempDir(), "swap.yaml")
+				pluginsYAML := "    - pluginKey: tool_new\n      config: {}\n    - pluginKey: tool_00\n      state: absent\n"
+				if order == "remove-then-add" {
+					pluginsYAML = "    - pluginKey: tool_00\n      state: absent\n    - pluginKey: tool_new\n      config: {}\n"
+				}
+				writeTestFile(t, path, []byte("type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n"+pluginsYAML))
+				var actions []string
+				h.reply = func(w waveRequest) any {
+					switch {
+					case w.path == "agent/v1/agent" && w.action == "GetResource":
+						return makeFullAgent(32)
+					case w.path == "agent/v1/agent/plugin-binding" && w.action == "DeleteResource":
+						actions = append(actions, "delete")
+						return makeFullAgent(31)
+					case w.path == "agent/v1/agent/plugin-binding" && w.action == "UpdateResource":
+						actions = append(actions, "add")
+						return makeFullAgent(32)
+					default:
+						t.Fatalf("unexpected request: %+v", w)
+						return nil
+					}
+				}
+				h.apply(path)
+				if !slices.Equal(actions, []string{"delete", "add"}) {
+					t.Fatalf("order=%s: expected delete before add, got %v", order, actions)
+				}
+			})
+		}
+	})
+
+	t.Run("pending Skill binding violating OpenAPI maxProperties fails across diff, dry-run, and apply with zero publishes", func(t *testing.T) {
+		var cfgLines strings.Builder
+		for i := 0; i < 129; i++ {
+			fmt.Fprintf(&cfgLines, "        k_%03d: %d\n", i, i)
+		}
+		for _, mode := range []string{"diff", "dry-run", "apply"} {
+			t.Run(mode, func(t *testing.T) {
+				h := newManifestHarness(t)
+				dir := t.TempDir()
+				skillDir := filepath.Join(dir, "skills", "bigcfg")
+				if err := os.MkdirAll(skillDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				writeTestFile(t, filepath.Join(skillDir, skillEntry), []byte("---\nname: big-cfg\ndescription: Big\n---\n\n# Big\n"))
+				path := filepath.Join(dir, "bigcfg.yaml")
+				writeTestFile(t, path, []byte("type: Make.AgentSkill\nappKey: shop\nkey: big_cfg\nproperties:\n  path: ./skills/bigcfg\n---\ntype: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - skillKey: big_cfg\n      versionPolicy: latest\n      config:\n"+cfgLines.String()))
+				h.reply = func(w waveRequest) any {
+					t.Fatalf("expected 0 requests on config limit violation, got %+v", w)
+					return nil
+				}
+				var err error
+				switch mode {
+				case "diff":
+					_, err = h.run("diff", path)
+				case "dry-run":
+					_, err = h.run("apply", path, "--dry-run")
+				case "apply":
+					_, err = h.run("apply", path)
+				}
+				if err == nil || !strings.Contains(err.Error(), "maxProperties") {
+					t.Fatalf("mode=%s: expected maxProperties error, got %v", mode, err)
+				}
+				if _, statErr := os.Stat(filepath.Join(dir, ".make", "agent-skills.lock.json")); !os.IsNotExist(statErr) {
+					t.Fatalf("mode=%s: lock file must not be created", mode)
+				}
+			})
+		}
+	})
+
+	t.Run("disabled Agent adding pending Skill and enabling previews bind before update status", func(t *testing.T) {
+		h := newManifestHarness(t)
+		dir := t.TempDir()
+		skillDir := filepath.Join(dir, "skills", "order")
+		if err := os.MkdirAll(skillDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(skillDir, skillEntry), []byte("---\nname: order-skill\ndescription: Order\n---\n\n# Order\n"))
+		path := filepath.Join(dir, "order.yaml")
+		writeTestFile(t, path, []byte(`type: Make.AgentSkill
+appKey: shop
+key: order_skill
+properties:
+  path: ./skills/order
+---
+type: Make.Agent
+appKey: shop
+key: assistant
+properties:
+  status: enabled
+  plugins:
+    - skillKey: order_skill
+      versionPolicy: latest
+`))
+		digest := strings.Repeat("a", 64)
+		h.reply = func(w waveRequest) any {
+			switch {
+			case w.path == "agent/v1/plugin":
+				return map[string]any{
+					"requestId": w.body["requestId"], "dryRun": true, "status": "ready", "sourceKind": "zip_upload", "warnings": []any{},
+					"candidate": map[string]any{"name": "order-skill", "description": "Order", "size": 50, "package": map[string]any{"sourceType": "zip_upload", "entryPath": skillEntry, "manifestDigest": digest}},
+				}
+			case w.path == "agent/v1/agent" && w.action == "GetResource":
+				return json.RawMessage(`{"key":"assistant","appKey":"shop_beta","name":"assistant","status":"disabled","configVersion":{"id":"rev0"},"plugins":[]}`)
+			case w.path == "agent/v1/agent" && w.action == "UpdateResource":
+				if w.body["dryRun"] != true || w.body["status"] != "enabled" {
+					t.Fatalf("unexpected dry-run update: %+v", w.body)
+				}
+				return json.RawMessage(`{"key":"assistant","appKey":"shop_beta","name":"assistant","status":"enabled","configVersion":{"id":"rev0"},"plugins":[]}`)
+			default:
+				t.Fatalf("unexpected request: %+v", w)
+				return nil
+			}
+		}
+		diffOut, diffErr := h.run("diff", path, "--output", "json")
+		if !errors.Is(diffErr, errDiffFound) {
+			t.Fatalf("expected diff found, got %v", diffErr)
+		}
+		wantOrder := "bind order_skill (local plan only: awaiting Skill publication), update status"
+		if !strings.Contains(diffOut, wantOrder) {
+			t.Fatalf("diff must preview pending bind before update status, got:\n%s", diffOut)
+		}
+		dryOut := h.apply(path, "--dry-run")
+		if !strings.Contains(dryOut, wantOrder) {
+			t.Fatalf("dry-run must preview pending bind before update status, got:\n%s", dryOut)
 		}
 	})
 }
@@ -1559,4 +1819,64 @@ func TestManifestLargeIntegerPrecisionDiffAndApply(t *testing.T) {
 	if !strings.Contains(patchedRaw, `"externalId":`+localID) {
 		t.Fatalf("apply wire payload lost large integer precision: %s", patchedRaw)
 	}
+
+	t.Run("YAML preserves scientific notation, >uint64 integers, high-precision decimals, and nested arrays", func(t *testing.T) {
+		h := newManifestHarness(t)
+		p := filepath.Join(t.TempDir(), "numbers.yaml")
+		writeTestFile(t, p, []byte(`type: Make.Agent
+appKey: shop
+key: assistant
+properties:
+  plugins:
+    - pluginKey: calc
+      config:
+        decZero: 9007199254740993.0
+        sciNum: 9007199254740993e0
+        overU64: 18446744073709551617
+        highPrec: 0.1234567890123456789
+        nested:
+          - 9007199254740993
+          - 18446744073709551617
+          - 0.1234567890123456789
+`))
+		var rawSent string
+		h.reply = func(w waveRequest) any {
+			switch {
+			case w.path == "agent/v1/agent" && w.action == "GetResource":
+				return json.RawMessage(`{"key":"assistant","appKey":"shop_beta","name":"assistant","status":"disabled","configVersion":{"id":"rev1"},"plugins":[{"id":"b1","pluginKey":"calc","enabled":true,"config":{"decZero":9007199254740992,"sciNum":9007199254740992,"overU64":18446744073709551616,"highPrec":0.12345678901234568,"nested":[9007199254740992,18446744073709551616,0.12345678901234568]}}]}`)
+			case w.path == "agent/v1/agent/plugin-binding" && w.action == "UpdateResource":
+				rawSent = w.raw
+				return json.RawMessage(`{"key":"assistant","appKey":"shop_beta","name":"assistant","status":"disabled","configVersion":{"id":"rev2"},"plugins":[{"id":"b1","pluginKey":"calc","enabled":true,"config":{"decZero":9007199254740993.0,"sciNum":9007199254740993e0,"overU64":18446744073709551617,"highPrec":0.1234567890123456789,"nested":[9007199254740993,18446744073709551617,0.1234567890123456789]}}]}`)
+			default:
+				t.Fatalf("unexpected request: %+v", w)
+				return nil
+			}
+		}
+		if _, err := h.run("diff", p, "--output", "json"); !errors.Is(err, errDiffFound) {
+			t.Fatalf("expected drift on rounded remote numbers, got %v", err)
+		}
+		h.apply(p)
+		for _, want := range []string{
+			`"decZero":9007199254740993.0`,
+			`"sciNum":9007199254740993e0`,
+			`"overU64":18446744073709551617`,
+			`"highPrec":0.1234567890123456789`,
+			`[9007199254740993,18446744073709551617,0.1234567890123456789]`,
+		} {
+			if !strings.Contains(rawSent, want) {
+				t.Fatalf("wire payload missing exact literal %s: %s", want, rawSent)
+			}
+		}
+	})
+
+	t.Run("YAML rejects non-finite .inf and .nan with zero requests", func(t *testing.T) {
+		for _, badNum := range []string{".inf", "-.inf", ".nan"} {
+			h := newManifestHarness(t)
+			p := filepath.Join(t.TempDir(), "nonfinite.yaml")
+			writeTestFile(t, p, []byte("type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: calc\n      config:\n        val: "+badNum+"\n"))
+			if _, err := h.run("apply", p); err == nil || len(h.calls) != 0 {
+				t.Fatalf("non-finite %s must be rejected locally with 0 requests, err=%v calls=%d", badNum, err, len(h.calls))
+			}
+		}
+	})
 }

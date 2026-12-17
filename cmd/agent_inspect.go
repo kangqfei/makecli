@@ -40,7 +40,27 @@ func newAgentExportCmd() *cobra.Command {
 	return cmd
 }
 
-// yamlSafeValue 将经 UseNumber 解码得到的 json.Number 还原为原生数值标量，防止 yaml.v3 将其输出为带引号的字符串。
+// yamlNumber 保留 json.Number 的原始数字文本与精确 YAML 数值标签（!!int / !!float），
+// 避免经由 int64/uint64/float64 转换导致超 64 位整数、指数形式或高精度小数被舍入或退化为字符串。
+type yamlNumber string
+
+func (n yamlNumber) MarshalYAML() (any, error) {
+	s := strings.TrimSpace(string(n))
+	if !jsonNumberPattern.MatchString(s) {
+		return nil, fmt.Errorf("invalid numeric value %q", s)
+	}
+	tag := "!!int"
+	if strings.ContainsAny(s, ".eE") {
+		tag = "!!float"
+	}
+	return &yaml.Node{
+		Kind:  yaml.ScalarNode,
+		Tag:   tag,
+		Value: s,
+	}, nil
+}
+
+// yamlSafeValue 将经 UseNumber 解码得到的 json.Number 包装为 yamlNumber，防止 yaml.v3 将其输出为带引号的字符串或经 float64 舍入。
 func yamlSafeValue(v any) any {
 	switch x := v.(type) {
 	case map[string]any:
@@ -62,17 +82,7 @@ func yamlSafeValue(v any) any {
 		}
 		return out
 	case json.Number:
-		s := x.String()
-		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
-			return n
-		}
-		if u, err := strconv.ParseUint(s, 10, 64); err == nil {
-			return u
-		}
-		if f, err := strconv.ParseFloat(s, 64); err == nil {
-			return f
-		}
-		return s
+		return yamlNumber(x.String())
 	}
 	return v
 }

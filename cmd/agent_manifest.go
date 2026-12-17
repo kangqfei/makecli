@@ -292,11 +292,21 @@ func (b *agentBatch) reconcile(c *api.Client, endpoint clientEndpoint, result *D
 	}
 	for i := range b.agents {
 		a := &b.agents[i]
-		if err := preflightAgentBeforeSkills(a, plannedSkillsByBeta[agentTargets[i].beta]); err != nil {
+		beta := agentTargets[i].beta
+		if err := preflightAgentBeforeSkills(a, plannedSkillsByBeta[beta]); err != nil {
 			return &commandErrorContext{
 				ResourceKey: a.key,
 				Message:     fmt.Sprintf("Make.Agent %q", a.key),
 				Err:         err,
+			}
+		}
+		if mode == manifestApply && len(b.skills) > 0 {
+			if err := preflightRemoteAgentBeforeSkills(c, agentTargets[i], a, plannedSkillsByBeta[beta]); err != nil {
+				return &commandErrorContext{
+					ResourceKey: a.key,
+					Message:     fmt.Sprintf("Make.Agent %q", a.key),
+					Err:         err,
+				}
 			}
 		}
 	}

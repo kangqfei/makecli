@@ -3,18 +3,30 @@ package cmd
 
 import (
 	"crypto/rand"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/qfeius/makecli/internal/api"
 	"github.com/spf13/cobra"
 )
 
 const (
-	maxAgentPluginBindings = 32
-	maxPluginVersionNumber = 9007199254740991
+	maxAgentPluginBindings     = 32
+	maxPluginVersionNumber     = 9007199254740991
+	maxPluginConfigBytes       = 65536
+	maxPluginConfigDepth       = 16
+	maxPluginConfigNodes       = 8192
+	maxPluginConfigProperties  = 128
+	maxPluginConfigArrayItems  = 256
+	maxPluginConfigStringChars = 32768
+	maxPluginConfigKeyChars    = 128
 )
+
+var errSecretConfig = errors.New("credentials are not allowed in CLI configuration")
 
 // agentAfterValidation 由 Execute 注入，在本地预检通过后才启动版本更新检查，
 // 避免本地非法参数或含明文凭据的命令提前触发任何网络请求。
@@ -187,27 +199,66 @@ func validatePluginInput(p api.CreateAgentPlugin) error {
 
 var secretName = regexp.MustCompile("(?i)^(password|passwd|token|access[_-]?token|refresh[_-]?token|api[_-]?key|secret|app[_-]?secret|client[_-]?secret|private[_-]?key|authorization|cookie|signing[_-]?secret|verification[_-]?token|encrypt[_-]?key)$")
 
+// checkConfig 同时执行明文凭据拦截与公开 OpenAPI x-make-json-limits 的全部 7 项动态 JSON 结构限制，
+// 供命令式、声明式与待发布 Skill 绑定共用；任何报错均不回显动态键名或值。
 func checkConfig(v any) error {
+	if v == nil {
+		return nil
+	}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Errorf("invalid configuration JSON: %w", err)
+	}
+	if len(raw) > maxPluginConfigBytes {
+		return fmt.Errorf("configuration exceeds maxBytes (%d)", maxPluginConfigBytes)
+	}
+	nodes := 0
+	return checkConfigNode(v, 1, &nodes)
+}
+
+func checkConfigNode(v any, depth int, nodes *int) error {
+	*nodes++
+	if *nodes > maxPluginConfigNodes {
+		return fmt.Errorf("configuration exceeds maxNodes (%d)", maxPluginConfigNodes)
+	}
 	switch obj := v.(type) {
 	case map[string]any:
+		if depth > maxPluginConfigDepth {
+			return fmt.Errorf("configuration exceeds maxDepth (%d)", maxPluginConfigDepth)
+		}
+		if len(obj) > maxPluginConfigProperties {
+			return fmt.Errorf("configuration exceeds maxProperties (%d)", maxPluginConfigProperties)
+		}
 		for k, item := range obj {
+			if utf8.RuneCountInString(k) > maxPluginConfigKeyChars {
+				return fmt.Errorf("configuration key exceeds maxKeyCharacters (%d)", maxPluginConfigKeyChars)
+			}
 			trimmed := strings.TrimSpace(k)
 			if containsSecretConfigValue(trimmed) || secretName.MatchString(trimmed) || credentialKey.MatchString(trimmed) {
-				return fmt.Errorf("credentials are not allowed in CLI configuration")
+				return errSecretConfig
 			}
-			if err := checkConfig(item); err != nil {
+			if err := checkConfigNode(item, depth+1, nodes); err != nil {
 				return err
 			}
 		}
 	case []any:
+		if depth > maxPluginConfigDepth {
+			return fmt.Errorf("configuration exceeds maxDepth (%d)", maxPluginConfigDepth)
+		}
+		if len(obj) > maxPluginConfigArrayItems {
+			return fmt.Errorf("configuration array exceeds maxArrayItems (%d)", maxPluginConfigArrayItems)
+		}
 		for _, item := range obj {
-			if err := checkConfig(item); err != nil {
+			if err := checkConfigNode(item, depth+1, nodes); err != nil {
 				return err
 			}
 		}
 	case string:
+		if utf8.RuneCountInString(obj) > maxPluginConfigStringChars {
+			return fmt.Errorf("configuration string exceeds maxStringCharacters (%d)", maxPluginConfigStringChars)
+		}
 		if containsSecretConfigValue(obj) {
-			return fmt.Errorf("credentials are not allowed in CLI configuration")
+			return errSecretConfig
 		}
 	}
 	return nil

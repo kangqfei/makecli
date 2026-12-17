@@ -175,6 +175,11 @@ func loadManifestsFromFile(path string) ([]ResourceManifest, error) {
 			if m.Key == "" {
 				return nil, fmt.Errorf("%s requires key", m.Type)
 			}
+			props, err := decodeAgentYAMLProperties(&node)
+			if err != nil {
+				return nil, fmt.Errorf("%s %q: %w", m.Type, m.Key, err)
+			}
+			m.Properties = props
 		}
 		// 跳过空文档
 		if m.Key == "" || m.Type == "" {
