@@ -267,8 +267,15 @@ func profileClient(extra ...api.Option) (*api.Client, clientEndpoint, error) {
 	if err != nil {
 		return nil, clientEndpoint{}, err
 	}
-	server := withGateway(metaServerURL(cp, c))
-	opts := append([]api.Option{debugOption(), api.WithHeaders(headers)}, extra...)
+	rawServer := metaServerURL(cp, c)
+	expectedServer := firstNonEmpty(cp.MetaServerURL, c.MetaServerURL)
+	overridden := MetaServerURL != "" || os.Getenv(EnvMetaServerURL) != ""
+	server := withGateway(rawServer)
+	opts := []api.Option{debugOption(), api.WithHeaders(headers)}
+	if overridden && accessTokenSource() == tokenSourceCredentials && expectedServer != "" {
+		opts = append(opts, api.WithSavedCredentialOrigin(expectedServer))
+	}
+	opts = append(opts, extra...)
 	return api.New(server, token, opts...), clientEndpoint{name, server, cp.XTenantID}, nil
 }
 

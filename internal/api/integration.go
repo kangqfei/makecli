@@ -147,7 +147,7 @@ func (c *Client) OCR(filename string, content io.Reader, opts OCROptions) (map[s
 		debug.request(debugRequest{Method: http.MethodPost, URL: endpoint, Headers: headers, Form: form})
 	}
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doHTTP(req)
 	if err != nil {
 		return nil, fmt.Errorf("请求失败: %w", err)
 	}

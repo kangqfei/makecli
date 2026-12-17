@@ -7,7 +7,7 @@
   },
   "servers": [
     {
-      "url": "https://dev-make.qtech.cn/api/make/agent/v1"
+      "url": "https://make.example.com/api/make/agent/v1"
     }
   ],
   "security": [

@@ -100,14 +100,15 @@ func writeStatusErr(code int, msg string, data json.RawMessage) error {
 
 // Client 封装 Make Meta Service 的 HTTP 调用
 type Client struct {
-	baseURL    string
-	token      string
-	httpClient *http.Client
-	debug      *debugSink // nil 即关闭
-	dryRun     bool
-	headers    map[string]string
-	appKey     string // 当前调用的应用身份，仅用于请求头
-	appRole    string // 非空时非 Agent 请求带 ?appRole=，选中 App 对里的哪一半（prod / beta）
+	baseURL         string
+	token           string
+	httpClient      *http.Client
+	debug           *debugSink // nil 即关闭
+	dryRun          bool
+	headers         map[string]string
+	appKey          string // 当前调用的应用身份，仅用于请求头
+	appRole         string // 非空时非 Agent 请求带 ?appRole=，选中 App 对里的哪一半（prod / beta）
+	savedCredOrigin string // 非空时限制已保存凭据只能发往该可信源（或 loopback）
 }
 
 // Option 是 Client 的功能选项
@@ -140,6 +141,12 @@ func WithDryRun(on bool) Option {
 // 空串即不带，交服务端缺省。
 func WithAppRole(role string) Option {
 	return func(c *Client) { c.appRole = role }
+}
+
+// WithSavedCredentialOrigin 在复用 profile 保存的本地凭据且命令行/环境变量覆写服务端地址时，
+// 限制 Authorization 头仅发往可信源（或本机回环地址），防止恶意参数诱导窃取本机 Token。
+func WithSavedCredentialOrigin(expectedURL string) Option {
+	return func(c *Client) { c.savedCredOrigin = canonicalOrigin(expectedURL) }
 }
 
 // New 创建新的 API 客户端，30s 超时
@@ -741,7 +748,7 @@ func (c *Client) requestContext(ctx context.Context, method, target, path string
 		debug.request(debugRequest{Method: method, URL: fullURL, Headers: headers, Body: data})
 	}
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doHTTP(req)
 	if err != nil {
 		return fmt.Errorf("请求失败: %w", err)
 	}
