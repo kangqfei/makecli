@@ -19,6 +19,7 @@ import (
 )
 
 // loginFunc 为包级可打桩变量，单测替换以免真 OAuth 流程（参照 login.go openBrowserFunc 模式）。
+// 自动登录的交互信息写入 stderr，保证 whoami --output json 可解析。
 var loginFunc = runLogin
 
 func newWhoamiCmd() *cobra.Command {
@@ -58,7 +59,7 @@ func runWhoami(output string) error {
 	loggedIn := token != ""
 	if !loggedIn {
 		fmt.Fprintln(os.Stderr, "You are not logged in. Starting the login flow...")
-		if err := loginFunc(defaultLoginTimeout, false); err != nil {
+		if err := loginFunc(os.Stderr, defaultLoginTimeout, false); err != nil {
 			return err
 		}
 	}
@@ -66,7 +67,7 @@ func runWhoami(output string) error {
 	info, err := fetchUserInfo()
 	if loggedIn && renewable && errors.Is(err, api.ErrAuthFailed) {
 		fmt.Fprintln(os.Stderr, "Your access token is invalid or expired. Starting the login flow...")
-		if err := loginFunc(defaultLoginTimeout, false); err != nil {
+		if err := loginFunc(os.Stderr, defaultLoginTimeout, false); err != nil {
 			return err
 		}
 		info, err = fetchUserInfo()

@@ -10,6 +10,7 @@ package cmd
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -25,7 +26,7 @@ func stubLogin(t *testing.T, fn func() error) *int {
 	t.Helper()
 	calls := 0
 	old := loginFunc
-	loginFunc = func(_ time.Duration, _ bool) error {
+	loginFunc = func(_ io.Writer, _ time.Duration, _ bool) error {
 		calls++
 		return fn()
 	}

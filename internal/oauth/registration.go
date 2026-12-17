@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 bytes、context、encoding/json、fmt、io、net/http、strings
  * [OUTPUT]: 对外提供 ClientRegistrationRequest / ClientRegistrationResponse 类型、RegisterClient 函数
- * [POS]: 出站请求固定携带 X-Make-Source: cli；internal/oauth 的 RFC 7591 动态客户端注册，login 流程每次注册一个新 public client 拿 client_id
+ * [POS]: 通过 doOAuthRequest 发送 HTTPS 请求，internal/oauth 的 RFC 7591 动态客户端注册，login 流程每次注册一个新 public client 拿 client_id
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 
@@ -33,10 +33,6 @@ type ClientRegistrationResponse struct {
 
 // RegisterClient 向 registration_endpoint POST 动态注册一个客户端。
 func RegisterClient(ctx context.Context, client *http.Client, endpoint string, request ClientRegistrationRequest) (*ClientRegistrationResponse, error) {
-	if client == nil {
-		client = http.DefaultClient
-	}
-
 	body, err := json.Marshal(request)
 	if err != nil {
 		return nil, fmt.Errorf("encode client registration request: %w", err)
@@ -47,9 +43,8 @@ func RegisterClient(ctx context.Context, client *http.Client, endpoint string, r
 		return nil, fmt.Errorf("build client registration request: %w", err)
 	}
 	httpRequest.Header.Set("Content-Type", "application/json")
-	httpRequest.Header.Set("X-Make-Source", "cli")
 
-	resp, err := client.Do(httpRequest)
+	resp, err := doOAuthRequest(client, httpRequest)
 	if err != nil {
 		return nil, fmt.Errorf("perform client registration request: %w", err)
 	}

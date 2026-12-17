@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 context、net/http、net/http/httptest、net/url、strings、time、testing；包内 BuildAuthorizationURL / ExchangeAuthorizationCode / StartCallbackServer / Wait（白盒）
- * [OUTPUT]: 验证 X-Make-Source: cli 出站标识；覆盖授权 URL query 构造、授权码换 token（成功+HTTP错误+Expiry）、回调服务器成功/state不匹配/超时三态的单元测试
- * [POS]: internal/oauth 模块 flow.go 的配套测试，用 httptest + 真实 loopback server 隔离网络
+ * [OUTPUT]: 验证请求来源、授权 URL、授权码换 token、回调成功、state 不匹配、取消和超时
+ * [POS]: internal/oauth 模块 flow.go 的配套测试，使用 HTTPS 模拟服务和本机 HTTP 回调
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 
@@ -9,6 +9,7 @@ package oauth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -59,7 +60,7 @@ func TestBuildAuthorizationURL(t *testing.T) {
 
 func TestExchangeAuthorizationCode(t *testing.T) {
 	var gotForm url.Values
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if got := r.Header.Get("X-Make-Source"); got != "cli" {
 			t.Errorf("X-Make-Source = %q, want cli", got)
 		}
@@ -97,7 +98,7 @@ func TestExchangeAuthorizationCode(t *testing.T) {
 }
 
 func TestExchangeAuthorizationCodeHTTPError(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
 	}))
@@ -176,8 +177,21 @@ func TestCallbackServerWaitTimeout(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	if _, err := cb.Wait(ctx, "state-1"); err == nil {
-		t.Error("expected timeout error when no callback arrives")
+	if _, err := cb.Wait(ctx, "state-1"); !errors.Is(err, context.DeadlineExceeded) || err.Error() != "authorization timed out" {
+		t.Errorf("timeout: %v", err)
+	}
+}
+
+func TestCallbackServerWaitCanceled(t *testing.T) {
+	cb, _, err := StartCallbackServer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cb.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := cb.Wait(ctx, "state-1"); !errors.Is(err, context.Canceled) || err.Error() != "authorization canceled" {
+		t.Errorf("cancel: %v", err)
 	}
 }
 
