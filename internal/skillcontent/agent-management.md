@@ -52,7 +52,7 @@ makecli diff -f agents.yaml
 
 - 两条命令均可传文件或目录。按清单 `appKey`、同批唯一 `Make.App`、工程 `apps/dsl/app.yaml` 的顺序定位应用。只操作 Meta 确认的 Beta。路径相对于各自 YAML，禁止绝对路径、`..` 和符号链接。
 - `diff` 只比较声明的 Agent 和 Skill。Skill 使用服务端只读预检计算摘要、文件增改删和安全警告数。有差异退出 1，无差异退出 0。混合清单按 App、Entity、Relation、AgentSkill、Agent 顺序应用。
-- `apply --dry-run` 只接受这两类新清单，不写远端或锁文件。已有 Agent 的各项变更分别基于当前版本预检。Wave 1A 的 Agent 创建接口不支持预检，新 Skill 预检也不分配键。新建 Agent 和依赖尚未发布 Skill 的绑定标为 `local plan only`，要在正式应用后重新比较。
+- `apply --dry-run` 只接受这两类新清单，不写远端或锁文件。已有 Agent 的各项变更分别基于当前持久化版本预检。Agent 创建接口不支持预检，新 Skill 预检也不分配键；当远端已有 Agent 已满 32 条绑定且同批需要“先删旧绑定再增新绑定”时，依赖前序删除的新增绑定也会跳过独立远端预检并标为 `local plan only`（其目标插件存在性与配置 Schema 仅在正式 `apply` 时校验，且先删后增若新增失败不会自动回滚已删除的旧绑定）。新建 Agent 和上述 `local plan only` 项均需在正式应用后重新比较。
 - 创建时名称默认用 `key`，状态默认 `disabled`，可用 `runtimeKey` 指定运行服务。`prompt` 与 `promptFile` 二选一。`model` 是 `make_model` 的简写，不能重复声明。更新时只管理写出的字段，用空字符串清空描述或提示词。
 - 省略 `plugins` 或写 `[]` 都保留所有绑定。只对声明项逐条操作。省略 `config` 保留原配置，显式对象替换普通参数，禁止明文凭据。只有 `state: absent` 会删除匹配的单条绑定。多个匹配或版本冲突时立即停止，已完成的步骤不会整体回滚。
 - Skill 的 `key` 是本地引用名。优先使用明确核对过的 `properties.pluginKey`，否则查工程根目录或清单基目录的 `.make/agent-skills.lock.json`。锁按 context、服务源、租户提示和实际 Beta 应用隔离，只记录插件键、版本和摘要。CI 可给两条命令传同一个 `--lock-file <路径>`。首次发布后保留该文件。同名不会认领，遇到 `missing_remote` 先核实远端键并修正映射。

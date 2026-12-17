@@ -85,10 +85,18 @@ func TestReadNotFoundListsTopLevel(t *testing.T) {
 
 func TestAgentManagementGuide(t *testing.T) {
 	fsys := fstest.MapFS{"makecli/SKILL.md": {Data: []byte("# makecli")}, "makecli/references/base.md": {Data: []byte("base")}}
-	for target, want := range map[string]string{"makecli": "references/agent-management.md", "makecli/references": "agent-management.md", "makecli/references/agent-management.md": "agent binding remove"} {
+	for target, want := range map[string]string{
+		"makecli":                                "references/agent-management.md",
+		"makecli/references":                     "agent-management.md",
+		"makecli/references/agent-management.md": "agent binding remove",
+	} {
 		r, err := Read(fsys, target)
 		if err != nil || !strings.Contains(string(r.Content)+strings.Join(r.Entries, " "), want) {
 			t.Errorf("%s: %v", target, err)
 		}
+	}
+	r, err := Read(fsys, "makecli/references/agent-management.md")
+	if err != nil || !strings.Contains(string(r.Content), "已满 32 条绑定") || !strings.Contains(string(r.Content), "local plan only") {
+		t.Fatalf("agent-management guide missing 32-binding dry-run local plan only note: err=%v", err)
 	}
 }

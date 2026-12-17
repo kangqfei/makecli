@@ -175,9 +175,25 @@ func validateAgentManifestTopLevel(doc *yaml.Node, kind string) error {
 }
 
 var (
-	jsonNumberPattern     = regexp.MustCompile(`^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$`)
-	yamlStyleFloatPattern = regexp.MustCompile(`^[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?$`)
+	jsonNumberPattern        = regexp.MustCompile(`^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$`)
+	yamlStyleFloatPattern    = regexp.MustCompile(`^[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?$`)
+	unsignedYAMLFloatPattern = regexp.MustCompile(`^(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][+-]?[0-9]+)?$`)
 )
+
+// isYAMLFloatOverflowLiteral 判断字符串若作为无引号普通标量输出，是否会因超出 float64 范围而被 yaml.v3 退化为 !!str
+// 并在 Agent AST 解码阶段恢复为数字；YAML 导出器与清单加载器共享同一判定，确保字符串与数字往返类型一致。
+func isYAMLFloatOverflowLiteral(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" || strings.HasPrefix(trimmed, "_") || strings.HasSuffix(trimmed, "_") {
+		return false
+	}
+	plain := strings.ReplaceAll(trimmed, "_", "")
+	if !yamlStyleFloatPattern.MatchString(plain) {
+		return false
+	}
+	_, err := strconv.ParseFloat(plain, 64)
+	return errors.Is(err, strconv.ErrRange)
+}
 
 // decodeAgentYAMLProperties 直接从 yaml.Node 节点树解码 Make.Agent / Make.AgentSkill 的 properties，
 // 在进入 JSON/结构体映射前保留原始数字字面量（含超 64 位整数、指数形式与高精度小数），
@@ -249,7 +265,12 @@ func decodeAgentYAMLNode(n *yaml.Node) (any, error) {
 		tag := n.ShortTag()
 		switch tag {
 		case "!!null":
-			return nil, nil
+			switch n.Value {
+			case "", "~", "null", "Null", "NULL":
+				return nil, nil
+			default:
+				return nil, fmt.Errorf("invalid null scalar %q", n.Value)
+			}
 		case "!!bool":
 			var b bool
 			if err := n.Decode(&b); err != nil {
@@ -259,13 +280,9 @@ func decodeAgentYAMLNode(n *yaml.Node) (any, error) {
 		case "!!str":
 			// yaml.v3 对超出 float64 范围的未加引号数字（如 1e400、-1e400、1e-400）会退化为 !!str；
 			// 仅对未显式加引号/块风格/显式 !!str 标签的纯数字字面量恢复数值语义，显式引号或 !!str 保持字符串。
-			if n.Style&(yaml.TaggedStyle|yaml.DoubleQuotedStyle|yaml.SingleQuotedStyle|yaml.LiteralStyle|yaml.FoldedStyle) == 0 {
-				plain := strings.ReplaceAll(strings.TrimSpace(n.Value), "_", "")
-				if yamlStyleFloatPattern.MatchString(plain) {
-					if _, err := strconv.ParseFloat(plain, 64); errors.Is(err, strconv.ErrRange) {
-						return parseYAMLJSONNumber(n.Value, "!!float")
-					}
-				}
+			if n.Style&(yaml.TaggedStyle|yaml.DoubleQuotedStyle|yaml.SingleQuotedStyle|yaml.LiteralStyle|yaml.FoldedStyle) == 0 &&
+				isYAMLFloatOverflowLiteral(n.Value) {
+				return parseYAMLJSONNumber(n.Value, "!!float")
 			}
 			return n.Value, nil
 		case "!!int", "!!float":
@@ -278,11 +295,47 @@ func decodeAgentYAMLNode(n *yaml.Node) (any, error) {
 	}
 }
 
+func allDigitsInBase(s string, base int) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch base {
+		case 2:
+			if c != '0' && c != '1' {
+				return false
+			}
+		case 8:
+			if c < '0' || c > '7' {
+				return false
+			}
+		case 10:
+			if c < '0' || c > '9' {
+				return false
+			}
+		case 16:
+			if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func parseYAMLJSONNumber(raw, tag string) (json.Number, error) {
 	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", fmt.Errorf("empty numeric scalar for %s", tag)
+	}
 	lower := strings.ToLower(s)
 	if lower == ".inf" || lower == "+.inf" || lower == "-.inf" || lower == ".nan" {
 		return "", fmt.Errorf("non-finite number %q is not valid JSON", raw)
+	}
+	if strings.HasPrefix(s, "_") || strings.HasSuffix(s, "_") {
+		return "", fmt.Errorf("invalid numeric scalar %q", raw)
 	}
 	neg := false
 	switch {
@@ -292,10 +345,16 @@ func parseYAMLJSONNumber(raw, tag string) (json.Number, error) {
 	case strings.HasPrefix(s, "+"):
 		s = s[1:]
 	}
-	// YAML 1.1 允许数字下划线分隔符，仅在数字字符之间剥离。
+	if s == "" || s[0] == '+' || s[0] == '-' || s[0] == '_' {
+		return "", fmt.Errorf("invalid numeric scalar %q", raw)
+	}
+	// YAML 1.1 允许数字下划线分隔符，先校验基础语法再规范化，禁止非法符号/进制混合与无数字标量。
 	clean := strings.ReplaceAll(s, "_", "")
 	if tag == "!!int" {
 		if base, rest, ok := parsePrefixedInt(clean); ok {
+			if !allDigitsInBase(rest, base) {
+				return "", fmt.Errorf("invalid integer scalar %q", raw)
+			}
 			bi, ok := new(big.Int).SetString(rest, base)
 			if !ok {
 				return "", fmt.Errorf("invalid integer scalar %q", raw)
@@ -305,19 +364,31 @@ func parseYAMLJSONNumber(raw, tag string) (json.Number, error) {
 			}
 			return json.Number(bi.String()), nil
 		}
-		if strings.ContainsAny(clean, ".eE") {
+		if !allDigitsInBase(clean, 10) {
 			return "", fmt.Errorf("invalid integer scalar %q", raw)
 		}
-		// 规范化前导零的普通十进制整数（YAML 1.2 下 010 为十进制 10，YAML 1.1 八进制已由前缀处理或拒绝）。
+		// 规范化前导零的八进制整数（仅接受 0..7 数字，拒绝 08/09）。
 		if len(clean) > 1 && clean[0] == '0' {
-			if bi, ok := new(big.Int).SetString(clean, 8); ok {
-				if neg {
-					bi.Neg(bi)
-				}
-				return json.Number(bi.String()), nil
+			if !allDigitsInBase(clean, 8) {
+				return "", fmt.Errorf("invalid integer scalar %q", raw)
 			}
-			return "", fmt.Errorf("invalid integer scalar %q", raw)
+			bi, ok := new(big.Int).SetString(clean, 8)
+			if !ok {
+				return "", fmt.Errorf("invalid integer scalar %q", raw)
+			}
+			if neg {
+				bi.Neg(bi)
+			}
+			return json.Number(bi.String()), nil
 		}
+		if neg {
+			clean = "-" + clean
+		}
+		return json.Number(clean), nil
+	}
+	// !!float 必须先满足完整无符号 YAML 浮点语法（至少包含 1 位数字），拒绝 !!float . 或 !!float .e5。
+	if !unsignedYAMLFloatPattern.MatchString(clean) {
+		return "", fmt.Errorf("invalid float scalar %q", raw)
 	}
 	// 规范化 YAML 合法但 JSON 非法的简写小数（.5 -> 0.5, 1. -> 1.0, 1.e5 -> 1.0e5）。
 	if strings.HasPrefix(clean, ".") {

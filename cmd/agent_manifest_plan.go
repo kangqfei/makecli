@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/qfeius/makecli/internal/api"
 )
@@ -55,7 +57,7 @@ func reconcileAgent(c *api.Client, lock *skillLock, target *manifestTarget, a *a
 		if err := confirmAgentAbsent(c, target.beta, a.key); err != nil {
 			return d, err
 		}
-		req, err := createFromManifest(a, target.beta, plugins, pending, target.firstPublishSkills)
+		req, err := createFromManifest(c, target, a, plugins, pending)
 		if err != nil {
 			return d, err
 		}
@@ -117,26 +119,70 @@ func verifyAgentLockMappings(lock *skillLock, scope string, skillKeys []string) 
 	return nil
 }
 
+// validConfigVersionID 校验远端配置版本 ID 满足公开契约对 expectedConfigVersionId 的长度与非空白约束（1..128 字符，^\S+$）。
+func validConfigVersionID(id string) bool {
+	n := utf8.RuneCountInString(id)
+	if n < 1 || n > 128 {
+		return false
+	}
+	for _, r := range id {
+		if unicode.IsSpace(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// resolveRemotePluginType 查询并缓存远端插件的真实类型（如 model/toolset/channel/skill），供新建 Agent 校验启用模型数量。
+func resolveRemotePluginType(c *api.Client, target *manifestTarget, pluginKey string, version *int) (string, error) {
+	ver := 0
+	if version != nil {
+		ver = *version
+	}
+	cacheKey := fmt.Sprintf("%s@%d", pluginKey, ver)
+	if target != nil && target.pluginTypes != nil {
+		if t, ok := target.pluginTypes[cacheKey]; ok {
+			return t, nil
+		}
+	}
+	remote, err := c.GetPlugin(target.beta, pluginKey, ver)
+	if err != nil {
+		return "", err
+	}
+	if target != nil {
+		if target.pluginTypes == nil {
+			target.pluginTypes = make(map[string]string)
+		}
+		target.pluginTypes[cacheKey] = remote.Type
+	}
+	return remote.Type, nil
+}
+
 // validatePendingBinding 对尚未分配远端 pluginKey 的同批新 Skill 绑定执行全部可本地判定的约束校验。
-// 首次发布（无远端 pluginKey 与锁映射）的 Skill 初始版本恒为 1，提前拒绝固定至其他版本号。
+// 首次发布（无远端 pluginKey 与锁映射）的 Skill 初始版本恒为 1，无论显式或隐式指定版本均拒绝非 1 版本，
+// 且标准 Skill 包采用 additionalProperties:false 的空配置 Schema，拒绝非空 config 对象。
 func validatePendingBinding(p manifestBinding, firstPublish bool) error {
 	if p.State == "absent" {
 		return nil
 	}
-	if p.VersionPolicy == "pinned" {
-		if p.PluginVersion == nil {
-			return fmt.Errorf("new pinned binding %q requires pluginVersion", p.SkillKey)
-		}
-		if firstPublish && *p.PluginVersion != 1 {
-			return fmt.Errorf("first-time skill %q starts at version 1 and cannot be pinned to version %d", p.SkillKey, *p.PluginVersion)
-		}
+	if p.VersionPolicy == "pinned" && p.PluginVersion == nil {
+		return fmt.Errorf("new pinned binding %q requires pluginVersion", p.SkillKey)
+	}
+	if firstPublish && p.PluginVersion != nil && *p.PluginVersion != 1 {
+		return fmt.Errorf("first-time skill %q starts at version 1 and cannot be pinned to version %d", p.SkillKey, *p.PluginVersion)
 	}
 	probe := p.CreateAgentPlugin
 	probe.PluginKey = p.SkillKey
 	if probe.Config == nil {
 		probe.Config = map[string]any{}
 	}
-	return validatePluginInput(probe)
+	if err := validatePluginInput(probe); err != nil {
+		return err
+	}
+	if firstPublish && len(p.Config) > 0 {
+		return fmt.Errorf("first-time skill %q accepts only an empty config object", p.SkillKey)
+	}
+	return nil
 }
 
 func formatPendingBindings(pending []manifestBinding) []string {
@@ -204,6 +250,7 @@ func preflightRemoteAgentBeforeSkills(c *api.Client, target *manifestTarget, a *
 		skills:             plannedSkills,
 		verifiedSkills:     target.verifiedSkills,
 		firstPublishSkills: target.firstPublishSkills,
+		pluginTypes:        target.pluginTypes,
 	}
 	plugins, pending, _, err := resolveManifestBindings(c, a, view)
 	if err != nil {
@@ -218,15 +265,15 @@ func preflightRemoteAgentBeforeSkills(c *api.Client, target *manifestTarget, a *
 		if err := confirmAgentAbsent(c, target.beta, a.key); err != nil {
 			return err
 		}
-		_, err = createFromManifest(a, target.beta, plugins, pending, view.firstPublishSkills)
+		_, err = createFromManifest(c, view, a, plugins, pending)
 		return err
 	}
 	plan, err := planAgentUpdate(a, current, plugins, pending, view.firstPublishSkills)
 	if err != nil {
 		return err
 	}
-	if len(plan.actions) > 0 && current.ConfigVersion.ID == "" {
-		return fmt.Errorf("cannot update agent %q without configVersion.id", current.Key)
+	if len(plan.actions) > 0 && !validConfigVersionID(current.ConfigVersion.ID) {
+		return fmt.Errorf("cannot update agent %q without valid configVersion.id", current.Key)
 	}
 	return nil
 }
@@ -279,7 +326,13 @@ func resolveManifestBindings(c *api.Client, a *agentManifest, target *manifestTa
 	return plugins, pending, skillKeys, nil
 }
 
-func createFromManifest(a *agentManifest, app string, plugins, pending []manifestBinding, firstPublish map[string]bool) (api.CreateAgentRequest, error) {
+func createFromManifest(c *api.Client, target *manifestTarget, a *agentManifest, plugins, pending []manifestBinding) (api.CreateAgentRequest, error) {
+	app := ""
+	var firstPublish map[string]bool
+	if target != nil {
+		app = target.beta
+		firstPublish = target.firstPublishSkills
+	}
 	req := api.CreateAgentRequest{Key: a.key, Name: defaultName(a.name, a.key), AppKey: app, Status: "disabled"}
 	if a.Description != nil {
 		req.Description = *a.Description
@@ -293,16 +346,14 @@ func createFromManifest(a *agentManifest, app string, plugins, pending []manifes
 	if a.RuntimeKey != nil {
 		req.RuntimeKey = *a.RuntimeKey
 	}
-	hasModelCandidate := a.Model != nil
+	modelsEnabled := 0
 	if a.Model != nil {
+		modelsEnabled++
 		req.Plugins = append(req.Plugins, api.CreateAgentPlugin{PluginKey: "make_model", Enabled: boolPtr(true), Config: map[string]any{"modelKey": *a.Model}})
 	}
 	for _, p := range plugins {
 		if p.State == "absent" {
 			continue
-		}
-		if p.SkillKey == "" && (p.Enabled == nil || *p.Enabled) {
-			hasModelCandidate = true
 		}
 		if p.Config == nil {
 			p.Config = map[string]any{} // PluginBindingCreate.config 必填，Patch 则允许省略。
@@ -310,10 +361,23 @@ func createFromManifest(a *agentManifest, app string, plugins, pending []manifes
 		if p.VersionPolicy == "pinned" && p.PluginVersion == nil {
 			return req, fmt.Errorf("new pinned binding %q requires pluginVersion", p.PluginKey)
 		}
+		if err := validatePluginInput(p.CreateAgentPlugin); err != nil {
+			return req, err
+		}
+		if p.SkillKey == "" && (p.Enabled == nil || *p.Enabled) {
+			if p.PluginKey == "make_model" {
+				modelsEnabled++
+			} else if c != nil && target != nil {
+				pluginType, err := resolveRemotePluginType(c, target, p.PluginKey, p.PluginVersion)
+				if err != nil {
+					return req, fmt.Errorf("verify plugin %q type before creating agent %q: %w", p.PluginKey, a.key, err)
+				}
+				if pluginType == "model" {
+					modelsEnabled++
+				}
+			}
+		}
 		req.Plugins = append(req.Plugins, p.CreateAgentPlugin)
-	}
-	if !hasModelCandidate {
-		return req, fmt.Errorf("new agent %q requires an enabled model (specify properties.model or an enabled model plugin)", a.key)
 	}
 	pendingActive := 0
 	for _, p := range pending {
@@ -326,6 +390,9 @@ func createFromManifest(a *agentManifest, app string, plugins, pending []manifes
 	}
 	if len(req.Plugins)+pendingActive > maxAgentPluginBindings {
 		return req, fmt.Errorf("AgentCreate supports at most %d bindings", maxAgentPluginBindings)
+	}
+	if modelsEnabled != 1 {
+		return req, fmt.Errorf("new agent %q requires exactly one enabled model plugin (found %d)", a.key, modelsEnabled)
 	}
 	for i := range req.Plugins {
 		if err := validatePluginInput(req.Plugins[i]); err != nil {
@@ -548,8 +615,8 @@ func planBindingChange(a *api.Agent, p *manifestBinding) (bindingChange, bool, e
 
 func (plan *agentPlan) execute(c *api.Client, lock *skillLock, scope, revision string, dryRun bool) error {
 	req := plan.update
-	if len(plan.actions) > 0 && revision == "" {
-		return fmt.Errorf("cannot update agent %q without configVersion.id", req.Key)
+	if len(plan.actions) > 0 && !validConfigVersionID(revision) {
+		return fmt.Errorf("cannot update agent %q without valid configVersion.id", req.Key)
 	}
 	// 每个预检都基于同一个已持久化版本，不能将预检投影当作下一次 CAS 的依据。
 	advance := func(saved *api.Agent, err error) error {
@@ -557,13 +624,16 @@ func (plan *agentPlan) execute(c *api.Client, lock *skillLock, scope, revision s
 			return err
 		}
 		if !dryRun {
+			if !validConfigVersionID(saved.ConfigVersion.ID) {
+				return fmt.Errorf("agent %q response has invalid or missing configVersion.id", req.Key)
+			}
 			revision = saved.ConfigVersion.ID
 		}
 		return nil
 	}
 	if len(plan.scalars) != 0 {
-		if revision == "" {
-			return fmt.Errorf("cannot update without configVersion.id")
+		if !validConfigVersionID(revision) {
+			return fmt.Errorf("cannot update without valid configVersion.id")
 		}
 		req.ExpectedConfigVersionID, req.RequestID, req.DryRun = revision, agentRequestID(""), dryRun
 		if err := advance(c.UpdateAgent(req)); err != nil {
@@ -576,8 +646,8 @@ func (plan *agentPlan) execute(c *api.Client, lock *skillLock, scope, revision s
 		if dryRun && plan.bindings[i].dependsOnRemoval {
 			continue
 		}
-		if revision == "" {
-			return fmt.Errorf("cannot change binding without configVersion.id")
+		if !validConfigVersionID(revision) {
+			return fmt.Errorf("cannot change binding without valid configVersion.id")
 		}
 		if !dryRun && plan.bindings[i].skillKey != "" {
 			if err := verifyAgentLockMappings(lock, scope, []string{plan.bindings[i].skillKey}); err != nil {
@@ -598,8 +668,8 @@ func (plan *agentPlan) execute(c *api.Client, lock *skillLock, scope, revision s
 		}
 	}
 	if plan.postEnable != nil {
-		if revision == "" {
-			return fmt.Errorf("cannot enable agent without configVersion.id")
+		if !validConfigVersionID(revision) {
+			return fmt.Errorf("cannot enable agent without valid configVersion.id")
 		}
 		enableReq := api.UpdateAgentRequest{
 			Key:                     req.Key,

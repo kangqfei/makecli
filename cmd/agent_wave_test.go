@@ -2612,6 +2612,98 @@ func BenchmarkContainsSecretTextAdversarialComments(b *testing.B) {
 			})
 		}
 	})
+	b.Run("SharedExprTailAfterAdjacentLongBlockComments", func(b *testing.B) {
+		// 验证双长块注释后紧接 n 层共享括号+短注释表达式尾部（(/*x*/...tokenVar)))）经 exprMemo 保持 O(N)。
+		unit := `"Authorization: Bearer ${TOKEN}" + /* `
+		for _, count := range []int{64, 128, 256, 512, 1024} {
+			b.Run(fmt.Sprintf("%dSharedTail", count), func(b *testing.B) {
+				block1 := strings.Repeat(unit, count)
+				block2 := " /* " + strings.Repeat("x", len(block1)*2) + " */"
+				tail := strings.Repeat("(/*x*/", count) + "tokenVar" + strings.Repeat(")", count)
+				text := block1 + "*/" + block2 + " " + tail
+				b.SetBytes(int64(len(text)))
+				b.ResetTimer()
+				for range b.N {
+					if containsSecretText(text) {
+						b.Fatal("unexpected false positive")
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestSecretScannerSharedExprTailBoundedWork(t *testing.T) {
+	const n = 512
+	unit := `"Authorization: Bearer ${TOKEN}" + /* `
+	block1 := strings.Repeat(unit, n)
+	block2 := " /* " + strings.Repeat("x", len(block1)*2) + " */"
+	safeTail := strings.Repeat("(/*x*/", n) + "tokenVar" + strings.Repeat(")", n)
+	secretTail := strings.Repeat("(/*x*/", n) + `"CANARY_SECRET"` + strings.Repeat(")", n)
+	safeText := block1 + "*/" + block2 + " " + safeTail
+	secretText := block1 + "*/" + block2 + " " + secretTail
+
+	if containsSecretText(safeText) {
+		t.Fatal("expected safe shared expression tail to be allowed")
+	}
+	if !containsSecretText(secretText) {
+		t.Fatal("expected quoted secret at end of shared expression tail to be rejected")
+	}
+
+	// 直接统计底层扫描工作量与上层表达式前缀迭代次数，验证严格线性上界（非 O(n²)）。
+	var cache lineSpanCache
+	locs := secretAuthHdrPrefixRe.FindAllStringIndex(safeText, -1)
+	if len(locs) != n {
+		t.Fatalf("expected %d matches, got %d", n, len(locs))
+	}
+	for _, loc := range locs {
+		rel := strings.Index(safeText[loc[1]:], "/*")
+		if rel < 0 {
+			t.Fatal("missing /*")
+		}
+		if startsWithQuotedLiteral(safeText, loc[1]+rel, fenceState{}, false, false, &cache) {
+			t.Fatal("unexpected quoted literal match")
+		}
+	}
+	if cache.exprSteps > n+16 {
+		t.Fatalf("expected O(n) exprSteps <= %d, got %d", n+16, cache.exprSteps)
+	}
+	if cache.blockCloseWork > 2*len(safeText) || cache.lineTermWork > 2*len(safeText) {
+		t.Fatalf("underlying scan work exceeded 2*len(text) (%d): block=%d line=%d", 2*len(safeText), cache.blockCloseWork, cache.lineTermWork)
+	}
+
+	// 同理验证独立 'Bearer ' + (/*x*/...tokenVar) 与紧贴注释后的共享闭合括号串。
+	bareUnit := `'Bearer ' + /* `
+	bareBlock1 := strings.Repeat(bareUnit, n)
+	bareBlock2 := " /* " + strings.Repeat("x", len(bareBlock1)*2) + " */"
+	bareSafe := bareBlock1 + "*/" + bareBlock2 + " " + safeTail
+	if containsSecretText(bareSafe) {
+		t.Fatal("expected bare Bearer + parenthesized var tail to be allowed")
+	}
+	if !containsSecretText(bareBlock1 + "*/" + bareBlock2 + " " + secretTail) {
+		t.Fatal("expected bare Bearer + parenthesized secret tail to be rejected")
+	}
+	var varCache lineSpanCache
+	bareLocs := secretBearerPrefixRe.FindAllStringIndex(bareSafe, -1)
+	for _, loc := range bareLocs {
+		rel := strings.Index(bareSafe[loc[1]:], "/*")
+		if rel < 0 {
+			t.Fatal("missing /*")
+		}
+		if !isCodeVarExprStart(bareSafe, loc[1]+rel, fenceState{}, true, false, &varCache) {
+			t.Fatal("expected valid code var expr start")
+		}
+	}
+	if varCache.exprSteps > n+16 {
+		t.Fatalf("expected O(n) isCodeVarExprStart exprSteps <= %d, got %d", n+16, varCache.exprSteps)
+	}
+
+	// 验证紧贴引号后共享超长闭合括号串 `)))...` 经 closeBracketEnd 缓存正确放行并命中缓存。
+	parenUnit := `"Authorization: Bearer ${TOKEN}"/* `
+	parenText := strings.Repeat(parenUnit, n) + "*/" + strings.Repeat(")", n) + " ok"
+	if containsSecretText(parenText) {
+		t.Fatal("expected closing parens after block comment to be allowed")
+	}
 }
 
 func TestSecretScannerAdjacentLongBlockCommentsBoundedWork(t *testing.T) {

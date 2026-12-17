@@ -37,8 +37,9 @@ func (o manifestOptions) applyCmd() *cobra.Command {
 		Short: "Apply resources from YAML file or directory",
 		Long: `Apply resources defined in YAML files or directories.
 Creates or updates App, Entity, Relation, AgentSkill and Agent resources in that order.
-Agent resources target Beta only. Preview new agents locally, existing mutations and
-Skill packages on the server. App properties.vars are
+Agent resources target Beta only. Preview new agents, pending Skill bindings, and
+additions depending on a prior removal at the 32-binding limit locally; other existing
+mutations and Skill packages are previewed on the server. App properties.vars are
 saved as Beta runtime variables; requiredSecrets declares secret names in App
 metadata. Saving variables does not trigger a deployment or delete omitted keys.`,
 		Example: `  makecli apply -f app.yaml
@@ -176,6 +177,9 @@ func loadManifestsFromFile(path string) ([]ResourceManifest, error) {
 		var m ResourceManifest
 		if err := node.Decode(&m); err != nil {
 			return nil, fmt.Errorf("解析 YAML 失败: %w", err)
+		}
+		if isAgentManifest(m.Type) {
+			return nil, fmt.Errorf("%s manifest must declare top-level type as a direct string without YAML merge keys, aliases, or non-string tags", m.Type)
 		}
 		// 跳过空文档
 		if m.Key == "" || m.Type == "" {

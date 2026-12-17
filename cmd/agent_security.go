@@ -419,6 +419,26 @@ type wsJumpVal struct {
 	crossedFence bool
 }
 
+type exprPrefixKind uint8
+
+const (
+	exprPrefixQuotedLiteral exprPrefixKind = iota
+	exprPrefixCodeVar
+)
+
+type exprPrefixKey struct {
+	pos       int
+	openFence fenceState
+	allowHash bool
+	onNewLine bool
+	kind      exprPrefixKind
+}
+
+type closeBracketEndVal struct {
+	end    int
+	sawCJK bool
+}
+
 type lineSpanCache struct {
 	lineStart            int
 	lineEnd              int
@@ -455,6 +475,9 @@ type lineSpanCache struct {
 	nextFenceClosePos    int
 	wsJumps              map[wsJumpKey]wsJumpVal
 	triviaJumps          map[triviaJumpKey]triviaJumpVal
+	exprMemo             map[exprPrefixKey]bool
+	exprSteps            int
+	closeBracketEnd      map[int]closeBracketEndVal
 }
 
 // spanContaining 按 CommonMark §6.1 规则流式定位包含 pos 的已确认配对行内代码段：
@@ -691,26 +714,37 @@ func isHardProseTerminator(text string, pos int) bool {
 // 最终必须落于强文本结束边界或仅跟强结束边界的句末标点（'.' / ':' / '!' / '?'）；
 // 若刚刚闭合中文括号（如 `（Authorization: Token ${TOKEN}）然后继续。`），也允许直接衔接中文正文，绝不放行 ASCII 凭据拼接。
 func isValidCompoundProseEnd(text string, pos int, span codeSpan, afterCJKClose bool) (int, bool) {
-	p := pos
+	return isValidCompoundProseEndCached(text, pos, span, afterCJKClose, nil)
+}
+
+func isValidCompoundProseEndCached(text string, pos int, span codeSpan, afterCJKClose bool, cache *lineSpanCache) (int, bool) {
+	var p int
 	sawCJKClose := afterCJKClose
-	for p < len(text) {
-		b := text[p]
-		if b == ')' || b == ']' || b == '}' {
-			p++
-			continue
-		}
-		if b >= utf8.RuneSelf {
-			r, size := utf8.DecodeRuneInString(text[p:])
-			if isCJKClosingBracket(r) {
-				sawCJKClose = true
-				p += size
-				continue
+	if !span.valid() && cache != nil && cache.closeBracketEnd != nil {
+		if hit, ok := cache.closeBracketEnd[pos]; ok {
+			p = hit.end
+			sawCJKClose = sawCJKClose || hit.sawCJK
+		} else {
+			var runCJK bool
+			p, runCJK = skipClosingBrackets(text, pos)
+			if p-pos >= 16 {
+				cache.closeBracketEnd[pos] = closeBracketEndVal{end: p, sawCJK: runCJK}
 			}
+			sawCJKClose = sawCJKClose || runCJK
 		}
-		break
+	} else {
+		var runCJK bool
+		p, runCJK = skipClosingBrackets(text, pos)
+		if !span.valid() && cache != nil && p-pos >= 16 {
+			if cache.closeBracketEnd == nil {
+				cache.closeBracketEnd = make(map[int]closeBracketEndVal)
+			}
+			cache.closeBracketEnd[pos] = closeBracketEndVal{end: p, sawCJK: runCJK}
+		}
+		sawCJKClose = sawCJKClose || runCJK
 	}
 	if span.valid() && p == span.closeStart {
-		return isValidCompoundProseEnd(text, span.closeEnd(), codeSpan{}, false)
+		return isValidCompoundProseEndCached(text, span.closeEnd(), codeSpan{}, false, cache)
 	}
 	if isHardProseTerminator(text, p) {
 		return p, true
@@ -729,6 +763,27 @@ func isValidCompoundProseEnd(text string, pos int, span codeSpan, afterCJKClose 
 		}
 	}
 	return pos, false
+}
+
+func skipClosingBrackets(text string, pos int) (end int, sawCJK bool) {
+	p := pos
+	for p < len(text) {
+		b := text[p]
+		if b == ')' || b == ']' || b == '}' {
+			p++
+			continue
+		}
+		if b >= utf8.RuneSelf {
+			r, size := utf8.DecodeRuneInString(text[p:])
+			if isCJKClosingBracket(r) {
+				sawCJK = true
+				p += size
+				continue
+			}
+		}
+		break
+	}
+	return p, sawCJK
 }
 
 func isQuoteOrBacktick(b byte) bool {
@@ -1146,32 +1201,75 @@ func skipExprTrivia(text string, pos int, openFence fenceState, allowNewlineHash
 // startsWithQuotedLiteral 统一识别表达式右操作数中的字符串字面量拼接形态：
 //   - 有限剥离前缀表达式空白（含扩展 ASCII/Unicode 空白）、括号 '('、一元 '+' 以及代码注释（/* ... */、// ...、-- ...，
 //     以及代码围栏内、同行运算符后或空值/独立 Bearer 上下文中的 # ... 行注释；围栏外行首 Markdown 标题 # 与分隔线 --- 不按注释跳过）；
+//   - 通过 cache.exprMemo 对经过 '(' / '+' 的表达式前缀状态记忆化，消除共享表达式尾部（如多层 `(/*x*/`）的重复遍历；
 //   - 命中引号/反引号字面量或 Bash $'...'/$"..." 时返回 true。
 func startsWithQuotedLiteral(text string, pos int, openFence fenceState, allowNewlineHashComment bool, onNewLine bool, cache *lineSpanCache) bool {
+	entryKey := exprPrefixKey{
+		pos:       pos,
+		openFence: openFence,
+		allowHash: allowNewlineHashComment,
+		onNewLine: onNewLine,
+		kind:      exprPrefixQuotedLiteral,
+	}
+	if cache != nil && cache.exprMemo != nil {
+		if res, ok := cache.exprMemo[entryKey]; ok {
+			return res
+		}
+	}
 	p := pos
+	var visitedBuf [8]exprPrefixKey
+	visited := visitedBuf[:0]
+	record := func(res bool) bool {
+		if cache != nil && len(visited) > 0 {
+			if cache.exprMemo == nil {
+				cache.exprMemo = make(map[exprPrefixKey]bool)
+			}
+			cache.exprMemo[entryKey] = res
+			for _, k := range visited {
+				cache.exprMemo[k] = res
+			}
+		}
+		return res
+	}
 	for p < len(text) {
 		var crossedNL, fence bool
 		p, crossedNL, fence, _, _ = skipExprTrivia(text, p, openFence, allowNewlineHashComment, true, onNewLine, cache)
 		if fence || p >= len(text) {
-			return false
+			return record(false)
 		}
 		if crossedNL {
 			onNewLine = true
 		}
 		b := text[p]
 		if b == '(' || b == '+' {
+			key := exprPrefixKey{
+				pos:       p,
+				openFence: openFence,
+				allowHash: allowNewlineHashComment,
+				onNewLine: onNewLine,
+				kind:      exprPrefixQuotedLiteral,
+			}
+			if cache != nil && cache.exprMemo != nil {
+				if res, ok := cache.exprMemo[key]; ok {
+					return record(res)
+				}
+			}
+			if cache != nil {
+				cache.exprSteps++
+			}
+			visited = append(visited, key)
 			p++
 			continue
 		}
 		break
 	}
 	if p >= len(text) {
-		return false
+		return record(false)
 	}
 	if isQuoteOrBacktick(text[p]) {
-		return true
+		return record(true)
 	}
-	return text[p] == '$' && p+1 < len(text) && (text[p+1] == '\'' || text[p+1] == '"')
+	return record(text[p] == '$' && p+1 < len(text) && (text[p+1] == '\'' || text[p+1] == '"'))
 }
 
 // skipProseAfterPeriod 在紧贴引号的句末单点号之后跳过空白：
@@ -1208,36 +1306,79 @@ func skipProseAfterPeriod(text string, pos int, openFence fenceState, lists *lis
 // isCodeVarExprStart 判断 pos 处是否为合法的代码变量表达式起始（仅用于独立 'Bearer ' / "Bearer " 字面量的 '+' 拼接）：
 // 复用 skipExprTrivia 归一化前置空白与代码注释，支持普通标识符（accessToken、_tok）、$ 前缀变量（$accessToken）、
 // 及零或多层括号包裹的同类变量表达式（(accessToken)、($accessToken)、/* note */ accessToken），
+// 并经 cache.exprMemo 记忆化括号前缀路径以避免共享表达式尾部重复遍历；
 // 同时拒绝引号/反引号字面量、空括号 ()、一元 '+'、Bash ANSI-C 字符串 $'...' 与数字字面量。
 func isCodeVarExprStart(text string, pos int, openFence fenceState, allowHashComment, onNewLine bool, cache *lineSpanCache) bool {
+	entryKey := exprPrefixKey{
+		pos:       pos,
+		openFence: openFence,
+		allowHash: allowHashComment,
+		onNewLine: onNewLine,
+		kind:      exprPrefixCodeVar,
+	}
+	if cache != nil && cache.exprMemo != nil {
+		if res, ok := cache.exprMemo[entryKey]; ok {
+			return res
+		}
+	}
 	p := pos
+	var visitedBuf [8]exprPrefixKey
+	visited := visitedBuf[:0]
+	record := func(res bool) bool {
+		if cache != nil && len(visited) > 0 {
+			if cache.exprMemo == nil {
+				cache.exprMemo = make(map[exprPrefixKey]bool)
+			}
+			cache.exprMemo[entryKey] = res
+			for _, k := range visited {
+				cache.exprMemo[k] = res
+			}
+		}
+		return res
+	}
 	for p < len(text) {
 		var crossedNL, fence bool
 		p, crossedNL, fence, _, _ = skipExprTrivia(text, p, openFence, allowHashComment, true, onNewLine, cache)
 		if fence || p >= len(text) {
-			return false
+			return record(false)
 		}
 		if crossedNL {
 			onNewLine = true
 		}
 		if text[p] == '(' {
+			key := exprPrefixKey{
+				pos:       p,
+				openFence: openFence,
+				allowHash: allowHashComment,
+				onNewLine: onNewLine,
+				kind:      exprPrefixCodeVar,
+			}
+			if cache != nil && cache.exprMemo != nil {
+				if res, ok := cache.exprMemo[key]; ok {
+					return record(res)
+				}
+			}
+			if cache != nil {
+				cache.exprSteps++
+			}
+			visited = append(visited, key)
 			p++
 			continue
 		}
 		break
 	}
 	if p >= len(text) {
-		return false
+		return record(false)
 	}
 	b := text[p]
 	if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' {
-		return true
+		return record(true)
 	}
 	if b == '$' && p+1 < len(text) {
 		next := text[p+1]
-		return (next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') || next == '_' || next == '$'
+		return record((next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') || next == '_' || next == '$')
 	}
-	return false
+	return record(false)
 }
 
 // isQuotedHeaderEndBoundary 统一校验文本模式下闭合引号后的表达式与正文边界：
@@ -1250,7 +1391,7 @@ func isQuotedHeaderEndBoundary(text string, pos int, span codeSpan, cache *lineS
 
 	// 1) 紧邻闭合引号的已确认行内代码段闭合定界符或未配对反引号按原位置判定。
 	if span.valid() && pos == span.closeStart {
-		return isValidCompoundProseEnd(text, span.closeEnd(), codeSpan{}, false)
+		return isValidCompoundProseEndCached(text, span.closeEnd(), codeSpan{}, false, cache)
 	}
 	if text[pos] == '`' {
 		return pos, false
@@ -1425,9 +1566,9 @@ func isQuotedHeaderEndBoundary(text string, pos int, span codeSpan, cache *lineS
 		return pos, true
 	}
 	if sawComment {
-		return isValidCompoundProseEnd(text, p, span, false)
+		return isValidCompoundProseEndCached(text, p, span, false, cache)
 	}
-	return isValidCompoundProseEnd(text, pos, span, false)
+	return isValidCompoundProseEndCached(text, pos, span, false, cache)
 }
 
 func isPlaceholderBoundary(text string, pos int, span codeSpan, cache *lineSpanCache) bool {

@@ -297,6 +297,9 @@ properties:
 			}
 			return []any{current}
 		}
+		if w.action == "GetResource" && w.path == "agent/v1/plugin" {
+			return map[string]any{"key": "tool", "type": "tool", "version": 1}
+		}
 		if w.action == "CreateResource" {
 			if dry || current != nil || w.body["status"] != "disabled" || w.body["prompt"] != "hello\n" || w.body["name"] != "客服助手" || len(w.body["plugins"].([]any)) != 2 {
 				t.Fatalf("unexpected create %+v", w)
@@ -334,7 +337,7 @@ properties:
 	}
 	h.compare(path, DiffSummary{Added: 1})
 	dry = true
-	if out := h.apply(path, "--dry-run"); !strings.Contains(out, "local plan only") || len(h.calls) != 3 {
+	if out := h.apply(path, "--dry-run"); !strings.Contains(out, "local plan only") || len(h.calls) != 4 {
 		t.Fatal(out)
 	}
 	dry = false
@@ -1768,7 +1771,7 @@ properties:
 			}
 		})
 
-		// 远端已有 Agent 缺少 configVersion.id 或 plugins 缺失/null 时，同批 Skill 必须在发布前被拦下，零发布零写锁。
+		// 远端已有 Agent 缺少/非法的 configVersion.id 或 plugins 缺失/null 时，同批 Skill 必须在发布前被拦下，零发布零写锁。
 		for _, tc := range []struct {
 			name    string
 			payload string
@@ -1777,6 +1780,21 @@ properties:
 			{
 				name:    "missing configVersion.id",
 				payload: `{"key":"assistant","appKey":"shop_beta","name":"assistant","status":"disabled","plugins":[]}`,
+				wantErr: "configVersion.id",
+			},
+			{
+				name:    "whitespace configVersion.id",
+				payload: `{"key":"assistant","appKey":"shop_beta","name":"assistant","status":"disabled","configVersion":{"id":" "},"plugins":[]}`,
+				wantErr: "configVersion.id",
+			},
+			{
+				name:    "embedded space configVersion.id",
+				payload: `{"key":"assistant","appKey":"shop_beta","name":"assistant","status":"disabled","configVersion":{"id":"rev 1"},"plugins":[]}`,
+				wantErr: "configVersion.id",
+			},
+			{
+				name:    "overlong configVersion.id",
+				payload: `{"key":"assistant","appKey":"shop_beta","name":"assistant","status":"disabled","configVersion":{"id":"` + strings.Repeat("r", 129) + `"},"plugins":[]}`,
 				wantErr: "configVersion.id",
 			},
 			{
@@ -1842,22 +1860,73 @@ properties:
 			})
 		}
 
-		// 新建 Agent 仅声明同批 Skill（或仅禁用 make_model）缺少有效启用模型：在发布 Skill 前拦下，零发布零写锁。
+		// 多步写入时若第 1 步回执返回纯空白 configVersion.id，必须立即报错且不再发出第 2 步写入。
+		t.Run("whitespace configVersion.id in step 1 receipt stops step 2", func(t *testing.T) {
+			h := newManifestHarness(t)
+			path := filepath.Join(t.TempDir(), "bad-receipt-rev.yaml")
+			writeTestFile(t, path, []byte(`type: Make.Agent
+appKey: shop
+key: assistant
+properties:
+  description: updated
+  plugins:
+    - pluginKey: tool_a
+      config: {}
+`))
+			writes := 0
+			h.reply = func(w waveRequest) any {
+				switch {
+				case w.path == "agent/v1/agent" && w.action == "GetResource":
+					return json.RawMessage(`{"key":"assistant","appKey":"shop_beta","name":"assistant","description":"old","status":"disabled","configVersion":{"id":"r0"},"plugins":[]}`)
+				case w.path == "agent/v1/agent" && w.action == "UpdateResource":
+					writes++
+					return json.RawMessage(`{"key":"assistant","appKey":"shop_beta","name":"assistant","description":"updated","status":"disabled","configVersion":{"id":" "},"plugins":[]}`)
+				case w.path == "agent/v1/agent/plugin-binding":
+					t.Fatalf("must not issue step 2 after invalid step 1 configVersion.id: %+v", w)
+					return nil
+				default:
+					t.Fatalf("unexpected request: %+v", w)
+					return nil
+				}
+			}
+			_, err := h.run("apply", path)
+			if err == nil || !strings.Contains(err.Error(), "configVersion.id") || writes != 1 {
+				t.Fatalf("expected invalid configVersion.id after step 1, got writes=%d err=%v", writes, err)
+			}
+		})
+
+		// 新建 Agent 必须恰好包含 1 个启用的 model 插件：纯 Skill、禁用模型、普通工具加 Skill、禁用模型加普通工具、两个启用模型均须在发布 Skill 前拦下。
 		for _, tc := range []struct {
 			name        string
-			pluginsYAML string
+			agentProps  string
+			pluginTypes map[string]string
 		}{
 			{
-				name:        "skill only without model",
-				pluginsYAML: "    - skillKey: first_skill\n      versionPolicy: latest\n",
+				name:       "skill only without model",
+				agentProps: "  plugins:\n    - skillKey: first_skill\n      versionPolicy: latest\n",
 			},
 			{
-				name:        "disabled make_model with skill",
-				pluginsYAML: "    - pluginKey: make_model\n      enabled: false\n      config: {modelKey: small}\n    - skillKey: first_skill\n      versionPolicy: latest\n",
+				name:       "disabled make_model with skill",
+				agentProps: "  plugins:\n    - pluginKey: make_model\n      enabled: false\n      config: {modelKey: small}\n    - skillKey: first_skill\n      versionPolicy: latest\n",
+			},
+			{
+				name:        "toolset mcp_make with skill without model",
+				agentProps:  "  plugins:\n    - pluginKey: mcp_make\n      config: {}\n    - skillKey: first_skill\n      versionPolicy: latest\n",
+				pluginTypes: map[string]string{"mcp_make": "toolset"},
+			},
+			{
+				name:        "disabled make_model with toolset mcp_make and skill",
+				agentProps:  "  plugins:\n    - pluginKey: make_model\n      enabled: false\n      config: {modelKey: small}\n    - pluginKey: mcp_make\n      config: {}\n    - skillKey: first_skill\n      versionPolicy: latest\n",
+				pluginTypes: map[string]string{"mcp_make": "toolset"},
+			},
+			{
+				name:        "two enabled models via model shorthand and custom model plugin",
+				agentProps:  "  model: small\n  plugins:\n    - pluginKey: custom_model\n      enabled: true\n      config: {}\n    - skillKey: first_skill\n      versionPolicy: latest\n",
+				pluginTypes: map[string]string{"custom_model": "model"},
 			},
 		} {
 			for _, mode := range []string{"diff", "dry-run", "apply"} {
-				t.Run("create without enabled model "+tc.name+" "+mode, func(t *testing.T) {
+				t.Run("create invalid enabled model count "+tc.name+" "+mode, func(t *testing.T) {
 					h := newManifestHarness(t)
 					dir := t.TempDir()
 					skillDir := filepath.Join(dir, "skills", "first")
@@ -1866,12 +1935,19 @@ properties:
 					}
 					writeTestFile(t, filepath.Join(skillDir, skillEntry), []byte("---\nname: first-skill\ndescription: First\n---\n\n# First\n"))
 					path := filepath.Join(dir, "nomodel.yaml")
-					writeTestFile(t, path, []byte("type: Make.AgentSkill\nappKey: shop\nkey: first_skill\nproperties:\n  path: ./skills/first\n---\ntype: Make.Agent\nappKey: shop\nkey: fresh_agent\nproperties:\n  plugins:\n"+tc.pluginsYAML))
+					writeTestFile(t, path, []byte("type: Make.AgentSkill\nappKey: shop\nkey: first_skill\nproperties:\n  path: ./skills/first\n---\ntype: Make.Agent\nappKey: shop\nkey: fresh_agent\nproperties:\n"+tc.agentProps))
 					published := 0
 					created := 0
 					digest := strings.Repeat("a", 64)
 					h.reply = func(w waveRequest) any {
 						switch {
+						case w.path == "agent/v1/plugin" && w.action == "GetResource":
+							key := fmt.Sprint(w.body["key"])
+							ptype, ok := tc.pluginTypes[key]
+							if !ok {
+								t.Fatalf("unexpected GetPlugin %q", key)
+							}
+							return map[string]any{"key": key, "type": ptype, "version": 1}
 						case w.path == "agent/v1/plugin":
 							if w.body["dryRun"] == false {
 								published++
@@ -1901,8 +1977,8 @@ properties:
 					case "apply":
 						_, err = h.run("apply", path)
 					}
-					if err == nil || !strings.Contains(err.Error(), "requires an enabled model") {
-						t.Fatalf("mode=%s: expected enabled model error, got %v", mode, err)
+					if err == nil || !strings.Contains(err.Error(), "requires exactly one enabled model plugin") {
+						t.Fatalf("mode=%s: expected enabled model count error, got %v", mode, err)
 					}
 					if published != 0 || created != 0 {
 						t.Fatalf("mode=%s: expected published=0 created=0, got published=%d created=%d", mode, published, created)
@@ -1914,53 +1990,113 @@ properties:
 			}
 		}
 
-		// 首次发布 Skill 固定至 version != 1（如 pluginVersion: 2）：三种模式均在零网络发布前拒绝；固定 version=1 允许通过。
-		for _, mode := range []string{"diff", "dry-run", "apply"} {
-			t.Run("first-time Skill pinned to version 2 rejected in "+mode, func(t *testing.T) {
-				h := newManifestHarness(t)
-				dir := t.TempDir()
-				skillDir := filepath.Join(dir, "skills", "pin2")
-				if err := os.MkdirAll(skillDir, 0o700); err != nil {
-					t.Fatal(err)
-				}
-				writeTestFile(t, filepath.Join(skillDir, skillEntry), []byte("---\nname: pin2-skill\ndescription: Pin2\n---\n\n# Pin2\n"))
-				path := filepath.Join(dir, "pin2.yaml")
-				writeTestFile(t, path, []byte(`type: Make.AgentSkill
+		// 新建 Agent 仅配置自定义 model 类型插件 + 新 Skill：经 GetPlugin 确认为 type=model 后正常发布并创建。
+		t.Run("create with single custom model plugin and new Skill succeeds", func(t *testing.T) {
+			h := newManifestHarness(t)
+			dir := t.TempDir()
+			skillDir := filepath.Join(dir, "skills", "custom")
+			if err := os.MkdirAll(skillDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			writeTestFile(t, filepath.Join(skillDir, skillEntry), []byte("---\nname: custom-skill\ndescription: Custom\n---\n\n# Custom\n"))
+			path := filepath.Join(dir, "custom-model.yaml")
+			writeTestFile(t, path, []byte(`type: Make.AgentSkill
 appKey: shop
-key: pin2_skill
+key: custom_skill
 properties:
-  path: ./skills/pin2
+  path: ./skills/custom
 ---
 type: Make.Agent
 appKey: shop
-key: assistant
+key: fresh_agent
 properties:
-  model: small
   plugins:
-    - skillKey: pin2_skill
-      versionPolicy: pinned
-      pluginVersion: 2
+    - pluginKey: custom_model
+      enabled: true
+      config: {}
+    - skillKey: custom_skill
+      versionPolicy: latest
 `))
-				h.reply = func(w waveRequest) any {
-					t.Fatalf("expected 0 Agent/Skill requests for first-time Skill pinned to v2, got %+v", w)
+			s := &skillFixture{t: t}
+			created := 0
+			h.reply = func(w waveRequest) any {
+				switch {
+				case w.path == "agent/v1/plugin" && w.action == "GetResource" && w.body["key"] == "custom_model":
+					return map[string]any{"key": "custom_model", "type": "model", "version": 1}
+				case w.path == "agent/v1/plugin":
+					return s.reply(w)
+				case w.path == "agent/v1/agent" && w.action == "GetResource":
+					return waveResponse(404, nil, false)
+				case w.path == "agent/v1/agent" && w.action == "ListResources":
+					return []any{}
+				case w.path == "agent/v1/agent" && w.action == "CreateResource":
+					created++
+					return map[string]any{"key": "fresh_agent", "appKey": "shop_beta", "configVersion": map[string]any{"id": "r1"}}
+				default:
+					t.Fatalf("unexpected request: %+v", w)
 					return nil
 				}
-				var err error
-				switch mode {
-				case "diff":
-					_, err = h.run("diff", path)
-				case "dry-run":
-					_, err = h.run("apply", path, "--dry-run")
-				case "apply":
-					_, err = h.run("apply", path)
-				}
-				if err == nil || !strings.Contains(err.Error(), "starts at version 1") {
-					t.Fatalf("mode=%s: expected first-time version 1 error, got %v", mode, err)
-				}
-				if _, statErr := os.Stat(filepath.Join(dir, ".make", "agent-skills.lock.json")); !os.IsNotExist(statErr) {
-					t.Fatalf("mode=%s: lock file must not be created", mode)
-				}
-			})
+			}
+			h.apply(path)
+			if s.published != 1 || created != 1 {
+				t.Fatalf("expected published=1 created=1, got published=%d created=%d", s.published, created)
+			}
+		})
+
+		// 首次发布 Skill 显式/隐式固定至 version != 1 或提供非空 config：三种模式均在零网络发布前拒绝；固定 version=1（含隐式）允许通过。
+		for _, tc := range []struct {
+			name      string
+			entryYAML string
+			wantErr   string
+		}{
+			{
+				name:      "explicit pinned v2",
+				entryYAML: "    - skillKey: pin2_skill\n      versionPolicy: pinned\n      pluginVersion: 2\n",
+				wantErr:   "starts at version 1",
+			},
+			{
+				name:      "implicit pinned v2 without versionPolicy",
+				entryYAML: "    - skillKey: pin2_skill\n      pluginVersion: 2\n",
+				wantErr:   "starts at version 1",
+			},
+			{
+				name:      "non-empty config on standard first-time Skill",
+				entryYAML: "    - skillKey: pin2_skill\n      versionPolicy: latest\n      config: {mode: strict}\n",
+				wantErr:   "accepts only an empty config object",
+			},
+		} {
+			for _, mode := range []string{"diff", "dry-run", "apply"} {
+				t.Run("first-time Skill rejected ("+tc.name+") in "+mode, func(t *testing.T) {
+					h := newManifestHarness(t)
+					dir := t.TempDir()
+					skillDir := filepath.Join(dir, "skills", "pin2")
+					if err := os.MkdirAll(skillDir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					writeTestFile(t, filepath.Join(skillDir, skillEntry), []byte("---\nname: pin2-skill\ndescription: Pin2\n---\n\n# Pin2\n"))
+					path := filepath.Join(dir, "pin2.yaml")
+					writeTestFile(t, path, []byte("type: Make.AgentSkill\nappKey: shop\nkey: pin2_skill\nproperties:\n  path: ./skills/pin2\n---\ntype: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  model: small\n  plugins:\n"+tc.entryYAML))
+					h.reply = func(w waveRequest) any {
+						t.Fatalf("expected 0 Agent/Skill requests for invalid first-time Skill (%s), got %+v", tc.name, w)
+						return nil
+					}
+					var err error
+					switch mode {
+					case "diff":
+						_, err = h.run("diff", path)
+					case "dry-run":
+						_, err = h.run("apply", path, "--dry-run")
+					case "apply":
+						_, err = h.run("apply", path)
+					}
+					if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+						t.Fatalf("mode=%s case=%s: expected error containing %q, got %v", mode, tc.name, tc.wantErr, err)
+					}
+					if _, statErr := os.Stat(filepath.Join(dir, ".make", "agent-skills.lock.json")); !os.IsNotExist(statErr) {
+						t.Fatalf("mode=%s case=%s: lock file must not be created", mode, tc.name)
+					}
+				})
+			}
 		}
 
 		t.Run("first-time Skill pinned to version 1 succeeds in apply", func(t *testing.T) {
@@ -2268,27 +2404,70 @@ properties:
 		}
 	})
 
-	t.Run("YAML rejects non-finite .inf and .nan and mismatched !!int float with zero requests", func(t *testing.T) {
-		for _, badNum := range []string{".inf", "-.inf", ".nan", "!!int 1.5"} {
+	t.Run("YAML rejects non-finite, malformed explicit tags, and merge-key/alias/binary type bypasses with zero requests", func(t *testing.T) {
+		for _, badNum := range []string{".inf", "-.inf", ".nan", "!!int 1.5", "!!float .", "!!float .e5", "!!null 123", "!!int 0x-1", "!!int 08", "!!bool 123"} {
 			h := newManifestHarness(t)
-			p := filepath.Join(t.TempDir(), "nonfinite.yaml")
+			p := filepath.Join(t.TempDir(), "bad-scalar.yaml")
 			writeTestFile(t, p, []byte("type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: calc\n      config:\n        val: "+badNum+"\n"))
 			if _, err := h.run("apply", p); err == nil || len(h.calls) != 0 {
 				t.Fatalf("invalid scalar %s must be rejected locally with 0 requests, err=%v calls=%d", badNum, err, len(h.calls))
 			}
 		}
+
+		// 即使工程根存在 apps/dsl/app.yaml，YAML 合并键 / 别名 / 非字符串标签构造出的 Agent 清单也必须直接拒绝，绝不回退默认应用。
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{
+				name: "merge key with null appKey",
+				body: "<<: {type: Make.Agent}\nkey: assistant\nappKey: null\nproperties:\n  status: disabled\n",
+			},
+			{
+				name: "alias type",
+				body: "meta:\n  kind: &k Make.Agent\ntype: *k\nkey: assistant\nappKey: null\nproperties:\n  status: disabled\n",
+			},
+			{
+				name: "binary tag type",
+				body: "type: !!binary TWFrZS5BZ2VudA==\nkey: assistant\nappKey: null\nproperties:\n  status: disabled\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h := newManifestHarness(t)
+				dir := t.TempDir()
+				if err := os.MkdirAll(filepath.Join(dir, "apps", "dsl"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				writeTestFile(t, filepath.Join(dir, "apps", "dsl", "app.yaml"), []byte("type: Make.App\nkey: local_app\nname: Local\n"))
+				p := filepath.Join(dir, "bypass.yaml")
+				writeTestFile(t, p, []byte(tc.body))
+				for _, verb := range []string{"diff", "apply"} {
+					if _, err := h.run(verb, p); err == nil || len(h.calls) != 0 {
+						t.Fatalf("%s (%s) must be rejected locally with 0 HTTP calls, err=%v calls=%d", tc.name, verb, err, len(h.calls))
+					}
+				}
+			})
+		}
 	})
 
-	t.Run("exported YAML explicit tags and unquoted overflow numbers round-trip through real loadManifestsFromFile -> diff -> apply", func(t *testing.T) {
-		remoteJSON := `{"key":"assistant","appKey":"shop_beta","name":"assistant","prompt":"p","runtimeKey":"run","status":"disabled","configVersion":{"id":"rev1"},"plugins":[{"id":"b1","pluginKey":"crm_sync","enabled":true,"config":{"externalId":9007199254740993,"decZero":9007199254740993.0,"sciNum":9007199254740993e0,"overU64":18446744073709551617,"highPrec":0.1234567890123456789,"hugeExp":1e400,"nested":[9007199254740993,18446744073709551617,0.1234567890123456789]}}]}`
+	t.Run("exported YAML explicit tags, overflow-like strings, and unquoted overflow numbers round-trip through real loadManifestsFromFile -> diff -> apply", func(t *testing.T) {
+		remoteJSON := `{"key":"assistant","appKey":"shop_beta","name":"assistant","prompt":"p","runtimeKey":"run","status":"disabled","configVersion":{"id":"rev1"},"plugins":[{"id":"b1","pluginKey":"crm_sync","enabled":true,"config":{"externalId":9007199254740993,"decZero":9007199254740993.0,"sciNum":9007199254740993e0,"overU64":18446744073709551617,"highPrec":0.1234567890123456789,"hugeExp":1e400,"externalCode":"1e400","negCode":"-1e400","tinyCode":"1e-400","nested":[9007199254740993,18446744073709551617,0.1234567890123456789,"1e400"]}}]}`
 		exportedYAML, err := runWave(t, func(w waveRequest) any {
 			return json.RawMessage(remoteJSON)
 		}, "export", "assistant", "--app", "shop_beta", "--output", "yaml")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(exportedYAML, "overU64: !!int 18446744073709551617") || !strings.Contains(exportedYAML, "hugeExp: !!float 1e400") {
-			t.Fatalf("exported YAML missing expected explicit numeric tags:\n%s", exportedYAML)
+		for _, wantLine := range []string{
+			"overU64: !!int 18446744073709551617",
+			"hugeExp: !!float 1e400",
+			`externalCode: "1e400"`,
+			`negCode: "-1e400"`,
+			`tinyCode: "1e-400"`,
+		} {
+			if !strings.Contains(exportedYAML, wantLine) {
+				t.Fatalf("exported YAML missing %q:\n%s", wantLine, exportedYAML)
+			}
 		}
 		// 仅提取导出的 plugins: 段（截至下一个顶层键）原样拼回真实 Make.Agent 清单，并额外验证未加引号溢出数与显式字符串。
 		var indented strings.Builder
@@ -2367,7 +2546,10 @@ properties:
 			`"overU64":18446744073709551617`,
 			`"highPrec":0.1234567890123456789`,
 			`"hugeExp":1e400`,
-			`[9007199254740993,18446744073709551617,0.1234567890123456789]`,
+			`"externalCode":"1e400"`,
+			`"negCode":"-1e400"`,
+			`"tinyCode":"1e-400"`,
+			`[9007199254740993,18446744073709551617,0.1234567890123456789,"1e400"]`,
 		} {
 			if !strings.Contains(sentPayloads[0], want) {
 				t.Fatalf("exported crm_sync payload missing %s: %s", want, sentPayloads[0])
@@ -2385,11 +2567,11 @@ properties:
 			}
 		}
 
-		// 远端完全匹配时，diff 必须判定为 unchanged（含 !!int 18446744073709551617 与 !!float 1e400）。
+		// 远端完全匹配时，diff 必须判定为 unchanged（含 !!int 18446744073709551617、!!float 1e400 及导出字符串 "1e400"）。
 		hSame := newManifestHarness(t)
 		hSame.reply = func(w waveRequest) any {
 			if w.path == "agent/v1/agent" && w.action == "GetResource" {
-				return json.RawMessage(`{"key":"assistant","appKey":"shop_beta","name":"assistant","status":"disabled","configVersion":{"id":"rev1"},"plugins":[{"id":"b1","pluginKey":"crm_sync","enabled":true,"config":{"externalId":9007199254740993,"decZero":9007199254740993.0,"sciNum":9007199254740993e0,"overU64":18446744073709551617,"highPrec":0.1234567890123456789,"hugeExp":1e400,"nested":[9007199254740993,18446744073709551617,0.1234567890123456789]}},{"id":"b2","pluginKey":"overflow_check","enabled":true,"config":{"plainOverflow":1e400,"plainNegOverflow":-1e400,"plainUnderflow":1e-400,"quotedOverflow":"1e400","taggedStr":"1e400"}}]}`)
+				return json.RawMessage(`{"key":"assistant","appKey":"shop_beta","name":"assistant","status":"disabled","configVersion":{"id":"rev1"},"plugins":[{"id":"b1","pluginKey":"crm_sync","enabled":true,"config":{"externalId":9007199254740993,"decZero":9007199254740993.0,"sciNum":9007199254740993e0,"overU64":18446744073709551617,"highPrec":0.1234567890123456789,"hugeExp":1e400,"externalCode":"1e400","negCode":"-1e400","tinyCode":"1e-400","nested":[9007199254740993,18446744073709551617,0.1234567890123456789,"1e400"]}},{"id":"b2","pluginKey":"overflow_check","enabled":true,"config":{"plainOverflow":1e400,"plainNegOverflow":-1e400,"plainUnderflow":1e-400,"quotedOverflow":"1e400","taggedStr":"1e400"}}]}`)
 			}
 			t.Fatalf("unexpected request on unchanged round-trip: %+v", w)
 			return nil

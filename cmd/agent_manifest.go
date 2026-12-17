@@ -147,6 +147,7 @@ type manifestTarget struct {
 	skills             map[string]string
 	verifiedSkills     map[string]bool
 	firstPublishSkills map[string]bool
+	pluginTypes        map[string]string
 }
 
 func resolveManifestTarget(c *api.Client, endpoint clientEndpoint, app string, lock *skillLock) (*manifestTarget, error) {
@@ -170,6 +171,7 @@ func resolveManifestTarget(c *api.Client, endpoint clientEndpoint, app string, l
 		skills:             make(map[string]string),
 		verifiedSkills:     make(map[string]bool),
 		firstPublishSkills: make(map[string]bool),
+		pluginTypes:        make(map[string]string),
 	}
 	if lock != nil {
 		scopeMeta := meta

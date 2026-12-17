@@ -60,7 +60,21 @@ func (n yamlNumber) MarshalYAML() (any, error) {
 	}, nil
 }
 
-// yamlSafeValue 将经 UseNumber 解码得到的 json.Number 包装为 yamlNumber，防止 yaml.v3 将其输出为带引号的字符串或经 float64 舍入。
+// yamlQuotedString 对与溢出数字字面量形态相同的普通字符串（如 "1e400"、"-1e400"、"1e-400"）强制加双引号输出，
+// 防止 yaml.v3 输出为无引号普通标量并在清单重新加载时发生 string -> number 类型漂移。
+type yamlQuotedString string
+
+func (s yamlQuotedString) MarshalYAML() (any, error) {
+	return &yaml.Node{
+		Kind:  yaml.ScalarNode,
+		Style: yaml.DoubleQuotedStyle,
+		Tag:   "!!str",
+		Value: string(s),
+	}, nil
+}
+
+// yamlSafeValue 将经 UseNumber 解码得到的 json.Number 包装为 yamlNumber，并对易被重解释为溢出数字的字符串强制加引号，
+// 保证 agent export --output yaml 与 loadManifestsFromFile 之间数字和字符串均零漂移往返。
 func yamlSafeValue(v any) any {
 	switch x := v.(type) {
 	case map[string]any:
@@ -83,6 +97,11 @@ func yamlSafeValue(v any) any {
 		return out
 	case json.Number:
 		return yamlNumber(x.String())
+	case string:
+		if isYAMLFloatOverflowLiteral(x) {
+			return yamlQuotedString(x)
+		}
+		return x
 	}
 	return v
 }
