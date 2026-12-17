@@ -21,7 +21,7 @@ func TestClientBlocksCrossOriginRedirect(t *testing.T) {
 	defer attacker.Close()
 
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, attacker.URL+"/steal", http.StatusTemporaryRedirect)
+		http.Redirect(w, r, attacker.URL+"/steal?token=redir-tok-canary&access_token=redir-at-canary#id_token=redir-frag-canary", http.StatusTemporaryRedirect)
 	}))
 	defer origin.Close()
 
@@ -29,6 +29,11 @@ func TestClientBlocksCrossOriginRedirect(t *testing.T) {
 	_, _, err := client.ListAgentModels(1, 20)
 	if err == nil || !strings.Contains(err.Error(), "cross-origin redirect") {
 		t.Fatalf("expected cross-origin redirect error, got %v", err)
+	}
+	for _, canary := range []string{"redir-tok-canary", "redir-at-canary", "redir-frag-canary"} {
+		if strings.Contains(err.Error(), canary) {
+			t.Fatalf("redirect error leaked sensitive URL component %q: %v", canary, err)
+		}
 	}
 	if attackerHits.Load() != 0 {
 		t.Fatalf("attacker server received %d requests after redirect should have been blocked", attackerHits.Load())
@@ -348,6 +353,7 @@ func TestAgentNonBusiness404DoesNotUnwrapToErrNotFound(t *testing.T) {
 		{"gateway HTML 404", 404, "<html><body>404 Not Found</body></html>", false},
 		{"empty JSON 404", 404, "{}", false},
 		{"incomplete JSON 404 missing reason", 404, `{"code":404,"msg":"not found"}`, false},
+		{"incomplete JSON 404 missing msg", 404, `{"code":404,"data":{"reason":"not_found"}}`, false},
 		{"JSON 404 with wrong reason", 404, `{"code":404,"msg":"route missing","data":{"reason":"route_not_found"}}`, false},
 		{"HTTP 404 with code 500", 404, `{"code":500,"msg":"bad","data":{"reason":"not_found"}}`, false},
 		{"valid business 404 not_found", 404, `{"code":404,"msg":"资源不存在","data":{"reason":"not_found"}}`, true},

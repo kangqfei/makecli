@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/qfeius/makecli/internal/api"
 	"github.com/qfeius/makecli/internal/config"
 	"github.com/spf13/cobra"
 )
@@ -105,7 +106,9 @@ func runConfigureVerify(output string) (*verifyResult, error) {
 		return nil, err
 	}
 	cp := cfg[Profile]
-	result.MetaServerURL = cp.MetaServerURL
+	if cp.MetaServerURL != "" {
+		result.MetaServerURL = api.SanitizeURLString(cp.MetaServerURL)
+	}
 	result.TenantID = cp.XTenantID
 	result.OperatorID = cp.OperatorID
 

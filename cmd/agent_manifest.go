@@ -166,7 +166,22 @@ func resolveManifestTarget(c *api.Client, endpoint clientEndpoint, app string, l
 	}
 	target := &manifestTarget{beta: beta, skills: make(map[string]string), verifiedSkills: make(map[string]bool)}
 	if lock != nil {
-		target.scope, err = skillScope(c, endpoint, meta, beta)
+		scopeMeta := meta
+		// 若无租户提示而仅依赖 appID 构造锁作用域，必须统一使用实际 Beta 实例的 appID，
+		// 避免主应用（prod）与 Beta 应用在同一批次中因各自 appID 不同而得到不一致的锁作用域。
+		if meta.Role() != api.RoleBeta && endpoint.tenant == "" && !hasTenantHint(meta) {
+			if appID, ok := meta.Meta["appID"].(string); ok && appID != "" {
+				betaMeta, bErr := c.GetApp(beta)
+				if bErr != nil {
+					return nil, fmt.Errorf("resolve beta app %q scope: %w", beta, bErr)
+				}
+				if betaMeta.Key != beta || betaMeta.Role() != api.RoleBeta || (betaMeta.PairAppKey() != "" && betaMeta.PairAppKey() != app) {
+					return nil, fmt.Errorf("unexpected beta app metadata for %q", beta)
+				}
+				scopeMeta = betaMeta
+			}
+		}
+		target.scope, err = skillScope(c, endpoint, scopeMeta, beta)
 		if err != nil {
 			return nil, err
 		}
@@ -175,6 +190,18 @@ func resolveManifestTarget(c *api.Client, endpoint clientEndpoint, app string, l
 		}
 	}
 	return target, nil
+}
+
+func hasTenantHint(meta *api.App) bool {
+	if meta == nil {
+		return false
+	}
+	for _, field := range []string{"tenantID", "tenantId"} {
+		if value, ok := meta.Meta[field].(string); ok && value != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // 比较只累加结果，预检仅执行契约支持的 dryRun。真实应用前先完成全部远端目标解析与去重，再依次发布 Skill 并解析绑定。
@@ -196,6 +223,9 @@ func (b *agentBatch) reconcile(c *api.Client, endpoint clientEndpoint, result *D
 			return nil, err
 		}
 		if existing := targetsByBeta[t.beta]; existing != nil {
+			if existing.scope != t.scope {
+				return nil, fmt.Errorf("inconsistent Skill lock scope for beta app %q (%q vs %q)", t.beta, existing.scope, t.scope)
+			}
 			targetsByApp[app] = existing
 			return existing, nil
 		}
@@ -258,7 +288,7 @@ func (b *agentBatch) reconcile(c *api.Client, endpoint clientEndpoint, result *D
 	}
 	for i := range b.agents {
 		a := &b.agents[i]
-		d, err := reconcileAgent(c, agentTargets[i], a, mode)
+		d, err := reconcileAgent(c, b.lock, agentTargets[i], a, mode)
 		if err != nil {
 			return &commandErrorContext{
 				ResourceKey: a.key,

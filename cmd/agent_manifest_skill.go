@@ -84,6 +84,11 @@ func reconcileSkill(c *api.Client, lock *skillLock, target *manifestTarget, s *s
 		entry.PluginKey, entry.Version = receipt.Plugin.Key, receipt.Plugin.Version
 	}
 	if err := lock.remember(target.scope, s.key, entry); err != nil {
+		msg := fmt.Sprintf("verified pluginKey=%s version=%d digest=%s", entry.PluginKey, entry.Version, entry.ManifestDigest)
+		if publishedReqID != "" {
+			msg += " requestId=" + publishedReqID
+		}
+		msg += " but could not save Skill lock"
 		return d, &commandErrorContext{
 			Stage:          "skill_lock_save",
 			ResourceKey:    s.key,
@@ -91,7 +96,7 @@ func reconcileSkill(c *api.Client, lock *skillLock, target *manifestTarget, s *s
 			PluginKey:      entry.PluginKey,
 			Version:        entry.Version,
 			ManifestDigest: entry.ManifestDigest,
-			Message:        fmt.Sprintf("verified pluginKey=%s version=%d digest=%s but could not save Skill lock", entry.PluginKey, entry.Version, entry.ManifestDigest),
+			Message:        msg,
 			Err:            err,
 		}
 	}

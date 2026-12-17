@@ -5,6 +5,7 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/netip"
@@ -27,7 +28,11 @@ func (c *Client) doHTTP(req *http.Request) (*http.Response, error) {
 		}
 		return refuseRedirect(next, via)
 	}
-	return hc.Do(req)
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, SanitizeTransportError(err)
+	}
+	return resp, nil
 }
 
 func refuseRedirect(req *http.Request, via []*http.Request) error {
@@ -72,7 +77,7 @@ func ValidateServerURL(raw string) error {
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return fmt.Errorf("invalid server URL: %w", err)
+		return fmt.Errorf("malformed server URL")
 	}
 	if u.RawQuery != "" || u.Fragment != "" {
 		return fmt.Errorf("server URL must not include query or fragment")
@@ -89,7 +94,7 @@ func ValidateGitCloneURL(cloneURL, repoServerURL string) error {
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return fmt.Errorf("invalid git clone URL: %w", err)
+		return fmt.Errorf("malformed git clone URL")
 	}
 	if u.RawQuery != "" || u.Fragment != "" {
 		return fmt.Errorf("git clone URL must not include query or fragment")
@@ -151,7 +156,7 @@ func canonicalOrigin(raw string) (string, error) {
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return "", fmt.Errorf("invalid server URL: %w", err)
+		return "", fmt.Errorf("malformed server URL")
 	}
 	if u.RawQuery != "" || u.Fragment != "" {
 		return "", fmt.Errorf("server URL must not include query or fragment")
@@ -193,23 +198,74 @@ func canonicalURLOrigin(u *url.URL) (string, error) {
 	return scheme + "://" + host, nil
 }
 
+// SanitizeURL 移除 URL 中的 userinfo 并脱敏敏感查询参数，供错误消息与调试输出复用。
+func SanitizeURL(u *url.URL) string {
+	return sanitizeURL(u)
+}
+
+// SanitizeURLString 解析并脱敏原始 URL 字符串；解析失败时返回 [REDACTED_URL]，避免泄露畸形凭据地址。
+func SanitizeURLString(raw string) string {
+	return sanitizeDebugURL(raw)
+}
+
+// SanitizeTransportError 清理 net/http 与 go-git 返回的 *url.Error 中携带的原始重定向或敏感目标 URL，
+// 同时保持底层错误链与 errors.Is / errors.As 语义不变。
+func SanitizeTransportError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		sanitized := *ue
+		sanitized.URL = sanitizeDebugURL(ue.URL)
+		if sanitized.Err != nil {
+			sanitized.Err = sanitizeRedirectErrText(sanitized.Err)
+		}
+		return &sanitized
+	}
+	return sanitizeRedirectErrText(err)
+}
+
+func sanitizeRedirectErrText(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "http redirect: redirects disabled to ") {
+		prefix, rawURL, ok := strings.Cut(msg, "http redirect: redirects disabled to ")
+		if ok {
+			return fmt.Errorf("%shttp redirect: redirects disabled to %s", prefix, sanitizeDebugURL(strings.TrimSpace(rawURL)))
+		}
+	}
+	return err
+}
+
 func sanitizeURL(u *url.URL) string {
 	if u == nil {
 		return ""
 	}
 	cp := *u
+	if cp.Scheme == "" && strings.Contains(cp.Path, "@") {
+		return "[REDACTED_URL]"
+	}
 	cp.User = nil
+	cp.Fragment = ""
+	cp.RawFragment = ""
 	if cp.RawQuery != "" {
-		q := cp.Query()
-		changed := false
-		for k := range q {
-			if isSensitiveQueryParam(k) {
-				q.Set(k, "[REDACTED]")
-				changed = true
+		q, err := url.ParseQuery(cp.RawQuery)
+		if err != nil {
+			cp.RawQuery = "redacted=1"
+		} else {
+			changed := false
+			for k := range q {
+				if isSensitiveQueryParam(k) {
+					q.Set(k, "[REDACTED]")
+					changed = true
+				}
 			}
-		}
-		if changed {
-			cp.RawQuery = q.Encode()
+			if changed {
+				cp.RawQuery = q.Encode()
+			}
 		}
 	}
 	return cp.String()

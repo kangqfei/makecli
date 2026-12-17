@@ -50,7 +50,6 @@ func bindingCommand(verb string) *cobra.Command {
 	var enabled bool
 	var version int
 	cmd := &cobra.Command{Use: verb + " <agentKey>", Short: verb + " agent plugin binding", Args: cobra.ExactArgs(1)}
-	s.flags(cmd)
 	f := cmd.Flags()
 	read := verb == "info" || verb == "verify"
 	if verb != "list" && verb != "add" {
@@ -75,6 +74,24 @@ func bindingCommand(verb string) *cobra.Command {
 		f.BoolVar(&enabled, "enabled", true, "enable binding")
 		f.StringVar(&config, "config-json", "", "replace non-secret configuration ("+jsonFlagForms+")")
 	}
+	s.flagsWithPrecheck(cmd, func(cmd *cobra.Command, args []string) error {
+		if err := validResourceKey(args[0]); err != nil {
+			return err
+		}
+		if f.Changed("config-json") {
+			var cfg map[string]any
+			if err := decodeJSONFlag("config-json", config, &cfg); err != nil {
+				return err
+			}
+			if cfg == nil {
+				return fmt.Errorf("--config-json requires an object")
+			}
+			if err := checkConfig(cfg); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
 		p.AppKey, p.AgentKey = s.app, args[0]
 		if err := validResourceKey(p.AgentKey); err != nil {

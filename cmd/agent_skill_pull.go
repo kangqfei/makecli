@@ -1,9 +1,11 @@
-// 验证完整包清单摘要与逐文件哈希后，在同文件系统无符号链接父目录下暂存并原子替换目标。
+// 验证完整包清单摘要与逐文件哈希后，全程锚定在无符号链接父目录 *os.Root 句柄上暂存并原子替换目标。
 package cmd
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,12 +44,9 @@ func installSkill(out string, force bool, pkg *api.PluginPackage, fetch func(str
 	if pkg == nil || !digestPattern.MatchString(pkg.ManifestDigest) {
 		return fmt.Errorf("missing or invalid Skill package manifest digest")
 	}
-	entryPath := pkg.EntryPath
-	if entryPath == "" {
-		entryPath = skillEntry
-	}
-	if entryPath != skillEntry {
-		return fmt.Errorf("unsupported Skill entryPath %q", entryPath)
+	// 严格对齐公开契约：entryPath 必填且必须为 SKILL.md，不静默补齐。
+	if pkg.EntryPath != skillEntry {
+		return fmt.Errorf("missing or unsupported Skill entryPath %q", pkg.EntryPath)
 	}
 	var limits packageLimits
 	for _, f := range pkg.Files {
@@ -96,26 +95,87 @@ func installSkill(out string, force bool, pkg *api.PluginPackage, fetch func(str
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 			return fmt.Errorf("--out must be a directory, symlinks forbidden")
 		}
-		entries, err := os.ReadDir(dest)
+		empty, err := isRootDirEmpty(parentRoot, baseName)
 		if err != nil {
 			return err
 		}
-		if len(entries) > 0 && !force {
+		if !empty && !force {
 			return fmt.Errorf("destination not empty, use --force")
 		}
 	}
 
-	tmp, err := os.MkdirTemp(resolvedParent, ".skill-stage-*")
-	if err != nil {
+	// 暂存目录直接创建在已锚定的 parentRoot 下，全程记录并校验其文件身份。
+	stageName := ".skill-stage-" + rand.Text()
+	if err := parentRoot.Mkdir(stageName, 0700); err != nil {
 		return err
 	}
-	defer func() { _ = os.RemoveAll(tmp) }()
+	stageInfo, err := parentRoot.Lstat(stageName)
+	if err != nil {
+		_ = parentRoot.RemoveAll(stageName)
+		return err
+	}
+	cleanupStage := true
+	defer func() {
+		if !cleanupStage {
+			return
+		}
+		if cur, statErr := parentRoot.Lstat(stageName); statErr == nil && os.SameFile(stageInfo, cur) {
+			_ = parentRoot.RemoveAll(stageName)
+		}
+	}()
 
-	stageRoot, err := os.OpenRoot(tmp)
+	if err := stageSkillFiles(parentRoot, stageName, pkg, fetch); err != nil {
+		return err
+	}
+
+	// 在 Windows/Unix 替换前，stageRoot 已显式关闭并检查过关闭错误；再次确认暂存目录身份未被篡改。
+	curStage, err := parentRoot.Lstat(stageName)
+	if err != nil || !os.SameFile(stageInfo, curStage) {
+		return fmt.Errorf("staging directory changed during download")
+	}
+
+	if info == nil {
+		if _, statErr := parentRoot.Lstat(baseName); !errors.Is(statErr, os.ErrNotExist) {
+			return fmt.Errorf("destination created concurrently during download")
+		}
+		if err := parentRoot.Rename(stageName, baseName); err != nil {
+			return err
+		}
+		cleanupStage = false
+		return nil
+	}
+	current, err := parentRoot.Lstat(baseName)
+	if err != nil || !os.SameFile(info, current) {
+		return fmt.Errorf("destination changed during download")
+	}
+	if !force {
+		empty, err := isRootDirEmpty(parentRoot, baseName)
+		if err != nil || !empty {
+			return fmt.Errorf("destination no longer empty")
+		}
+	}
+	if err := swapSkillDirAt(parentRoot, stageName, baseName); err != nil {
+		return err
+	}
+	// 目录交换成功后，原旧目录位于 stageName；仅核验身份确为原目标目录后才经本句柄清理。
+	cleanupStage = false
+	if swappedOld, statErr := parentRoot.Lstat(stageName); statErr == nil && os.SameFile(info, swappedOld) {
+		_ = parentRoot.RemoveAll(stageName)
+	}
+	return nil
+}
+
+// stageSkillFiles 在独立作用域打开并显式关闭 stageRoot，确保 Windows 上重命名/交换暂存目录时无未释放句柄冲突。
+func stageSkillFiles(parentRoot *os.Root, stageName string, pkg *api.PluginPackage, fetch func(string) (*api.PluginFile, error)) (retErr error) {
+	stageRoot, err := parentRoot.OpenRoot(stageName)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = stageRoot.Close() }()
+	defer func() {
+		if closeErr := stageRoot.Close(); retErr == nil && closeErr != nil {
+			retErr = closeErr
+		}
+	}()
 
 	verified := make([]api.FileEntry, 0, len(pkg.Files))
 	for _, entry := range pkg.Files {
@@ -133,9 +193,9 @@ func installSkill(out string, force bool, pkg *api.PluginPackage, fetch func(str
 		if err != nil {
 			return err
 		}
-		if entry.Path == entryPath {
+		if entry.Path == pkg.EntryPath {
 			if err := validateMarkdownStructure(data); err != nil {
-				return fmt.Errorf("downloaded %s failed validation: %w", entryPath, err)
+				return fmt.Errorf("downloaded %s failed validation: %w", pkg.EntryPath, err)
 			}
 		}
 		if err := writeStagedFile(stageRoot, entry.Path, data); err != nil {
@@ -146,21 +206,23 @@ func installSkill(out string, force bool, pkg *api.PluginPackage, fetch func(str
 	if computeManifestDigest(verified) != pkg.ManifestDigest {
 		return fmt.Errorf("downloaded Skill manifest digest mismatch")
 	}
+	return nil
+}
 
-	if info == nil {
-		return os.Rename(tmp, dest)
+func isRootDirEmpty(parentRoot *os.Root, name string) (bool, error) {
+	f, err := parentRoot.Open(name)
+	if err != nil {
+		return false, err
 	}
-	current, err := parentRoot.Lstat(baseName)
-	if err != nil || !os.SameFile(info, current) {
-		return fmt.Errorf("destination changed during download")
+	defer func() { _ = f.Close() }()
+	entries, err := f.ReadDir(1)
+	if errors.Is(err, io.EOF) {
+		return true, nil
 	}
-	if !force {
-		entries, err := os.ReadDir(dest)
-		if err != nil || len(entries) > 0 {
-			return fmt.Errorf("destination no longer empty")
-		}
+	if err != nil {
+		return false, err
 	}
-	return swapSkillDir(tmp, dest)
+	return len(entries) == 0, nil
 }
 
 func writeStagedFile(stageRoot *os.Root, slashPath string, data []byte) error {

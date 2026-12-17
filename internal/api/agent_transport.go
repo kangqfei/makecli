@@ -115,7 +115,8 @@ func safeDetail(v any, clean func(string) string) any {
 
 func checkAgentResponse(status int, raw []byte, headers [][2]string) error {
 	var head struct {
-		Code *int `json:"code"`
+		Code *int    `json:"code"`
+		Msg  *string `json:"msg"`
 	}
 	headErr := json.Unmarshal(raw, &head)
 	if (headErr != nil || head.Code == nil) && status < 400 {
@@ -142,7 +143,7 @@ func checkAgentResponse(status int, raw []byte, headers [][2]string) error {
 		return value
 	}
 	var e AgentError
-	parsed := headErr == nil && head.Code != nil && json.Unmarshal(raw, &e) == nil
+	parsed := headErr == nil && head.Code != nil && head.Msg != nil && json.Unmarshal(raw, &e) == nil
 	if head.Code != nil {
 		e.Code = *head.Code
 	}

@@ -151,7 +151,7 @@ func WithSavedCredentialOrigin(expectedURL string) Option {
 		origin, err := canonicalOrigin(expectedURL)
 		if err != nil {
 			c.savedCredOrigin = ""
-			c.savedCredOriginErr = fmt.Errorf("invalid trusted credential origin %q: %w", expectedURL, err)
+			c.savedCredOriginErr = fmt.Errorf("invalid trusted credential origin: %w", err)
 			return
 		}
 		c.savedCredOrigin = origin

@@ -12,7 +12,6 @@ func newAgentUpdateCmd() *cobra.Command {
 	var s agentScope
 	var req api.UpdateAgentRequest
 	cmd := &cobra.Command{Use: "update <agentKey>", Short: "Patch only specified fields of an agent", Args: cobra.ExactArgs(1)}
-	s.flags(cmd)
 	f := cmd.Flags()
 	name := f.String("name", "", "display name")
 	desc := f.String("description", "", "description")
@@ -27,6 +26,44 @@ func newAgentUpdateCmd() *cobra.Command {
 	addAgentMutationFlags(cmd, &req.ExpectedConfigVersionID, &req.RequestID, &req.DryRun)
 	cmd.MarkFlagsMutuallyExclusive("description", "clear-description")
 	cmd.MarkFlagsMutuallyExclusive("prompt", "prompt-file", "clear-prompt")
+	s.flagsWithPrecheck(cmd, func(cmd *cobra.Command, args []string) error {
+		if err := validResourceKey(args[0]); err != nil {
+			return err
+		}
+		changed := cmd.Flags().Changed
+		if changed("prompt-file") {
+			if _, err := readPromptFile(*file); err != nil {
+				return fmt.Errorf("--prompt-file: %w", err)
+			}
+		} else if changed("prompt") {
+			if err := validatePromptText("--prompt", *prompt); err != nil {
+				return err
+			}
+		}
+		if changed("model") {
+			if err := rejectSecretText("--model", *model); err != nil {
+				return err
+			}
+		}
+		if changed("status") && *status != "enabled" && *status != "disabled" {
+			return fmt.Errorf("--status must be enabled or disabled")
+		}
+		if changed("plugins-json") {
+			var list []api.PluginBindingWrite
+			if err := decodeJSONFlag("plugins-json", *plugins, &list); err != nil {
+				return err
+			}
+			if list == nil {
+				return fmt.Errorf("--plugins-json must be an array")
+			}
+			for i := range list {
+				if err := validatePluginInput(list[i].CreateAgentPlugin); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
 		if err := validResourceKey(args[0]); err != nil {
 			return err
@@ -93,14 +130,18 @@ func newAgentUpdateCmd() *cobra.Command {
 			if b.Config == nil {
 				return fmt.Errorf("missing model config, use binding update")
 			}
-			b.Config["modelKey"] = *model
+			cfg := cleanConfig(b.Config, "", b).(map[string]any)
+			cfg["modelKey"] = *model
+			if err := checkConfig(cfg); err != nil {
+				return err
+			}
 			patch := api.BindingPatch{
 				BindingMutation: api.BindingMutation{
 					BindingTarget:           api.BindingTarget{AppKey: s.app, AgentKey: req.Key, BindingID: b.ID},
 					ExpectedConfigVersionID: req.ExpectedConfigVersionID,
 					RequestID:               agentRequestID(req.RequestID), DryRun: req.DryRun,
 				},
-				Config: &b.Config,
+				Config: &cfg,
 			}
 			if err := guardRevision(&patch.BindingMutation, a); err != nil {
 				return err

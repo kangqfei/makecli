@@ -92,8 +92,23 @@ func validateMarkdownStructure(raw []byte) error {
 		return fmt.Errorf("invalid or oversized SKILL.md")
 	}
 	text := strings.ReplaceAll(strings.TrimPrefix(string(raw), "\ufeff"), "\r\n", "\n")
-	front, body, ok := strings.Cut(strings.TrimPrefix(text, "---\n"), "\n---\n")
-	if !strings.HasPrefix(text, "---\n") || !ok || strings.TrimSpace(body) == "" {
+	lines := strings.Split(text, "\n")
+	if len(lines) < 3 || strings.TrimRight(lines[0], " \t") != "---" {
+		return fmt.Errorf("SKILL.md requires YAML frontmatter and nonempty instructions")
+	}
+	end := -1
+	for i := 1; i < len(lines); i++ {
+		if strings.TrimRight(lines[i], " \t") == "---" {
+			end = i
+			break
+		}
+	}
+	if end < 1 {
+		return fmt.Errorf("SKILL.md requires YAML frontmatter and nonempty instructions")
+	}
+	front := strings.Join(lines[1:end], "\n")
+	body := strings.Join(lines[end+1:], "\n")
+	if strings.TrimSpace(body) == "" {
 		return fmt.Errorf("SKILL.md requires YAML frontmatter and nonempty instructions")
 	}
 	var doc yaml.Node
@@ -234,7 +249,7 @@ func archiveSkill(root *os.Root, lockFile string) (api.PluginSource, []string, e
 		if err != nil || name == "." {
 			return err
 		}
-		if (lockEntry != "" && (name == lockEntry || name == lockEntry+".lock")) || excludedPackageName(d.Name()) {
+		if isExcludedSkillLockPath(name, lockEntry) || excludedPackageName(d.Name()) {
 			if d.IsDir() {
 				return fs.SkipDir
 			}
@@ -314,6 +329,13 @@ func archiveSkill(root *os.Root, lockFile string) (api.PluginSource, []string, e
 		}
 	}
 	return api.PluginSource{Kind: "zip_upload", FileName: "skill.zip", Archive: base64.StdEncoding.EncodeToString(buf.Bytes())}, names, nil
+}
+
+func isExcludedSkillLockPath(name, lockEntry string) bool {
+	if name == ".make/agent-skills.lock.json" || name == ".make/agent-skills.lock.json.lock" {
+		return true
+	}
+	return lockEntry != "" && (name == lockEntry || name == lockEntry+".lock")
 }
 
 func writeNewFile(path string, data []byte) error {

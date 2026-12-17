@@ -12,10 +12,14 @@ import (
 )
 
 func addAgentTarget(cmd *cobra.Command, app *string) {
+	addAgentTargetPrecheck(cmd, app, nil)
+}
+
+func addAgentTargetPrecheck(cmd *cobra.Command, app *string, precheck func(*cobra.Command, []string) error) {
 	f := cmd.Flags()
 	f.StringVar(app, "app", "", "actual environment app key (otherwise use apps/dsl/app.yaml)")
 	role := f.String("appRole", api.RoleBeta, "project environment beta|prod, or check the explicit --app role")
-	cmd.PreRunE = func(cmd *cobra.Command, _ []string) error {
+	cmd.PreRunE = func(cmd *cobra.Command, args []string) error {
 		if *role != api.RoleBeta && *role != api.RoleProd {
 			return fmt.Errorf("--appRole must be beta or prod")
 		}
@@ -37,6 +41,12 @@ func addAgentTarget(cmd *cobra.Command, app *string) {
 		}
 		if f.Changed("output") && cmd.Name() != "export" {
 			if _, err := resolveOutputFormat(f.Lookup("output").Value.String()); err != nil {
+				return err
+			}
+		}
+		// 纯本地输入/凭据/文件检查必须在任何 Meta 远端应用解析之前执行，确保违规输入零网络请求。
+		if precheck != nil {
+			if err := precheck(cmd, args); err != nil {
 				return err
 			}
 		}
@@ -113,6 +123,11 @@ func (s *agentScope) flags(cmd *cobra.Command) {
 	addOutputFlag(cmd, &s.output)
 }
 
+func (s *agentScope) flagsWithPrecheck(cmd *cobra.Command, precheck func(*cobra.Command, []string) error) {
+	addAgentTargetPrecheck(cmd, &s.app, precheck)
+	addOutputFlag(cmd, &s.output)
+}
+
 func (s *agentScope) json() bool {
 	format, _ := resolveOutputFormat(s.output)
 	return format == outputJSON
@@ -160,7 +175,7 @@ func checkConfig(v any) error {
 	case map[string]any:
 		for k, item := range obj {
 			trimmed := strings.TrimSpace(k)
-			if (secretName.MatchString(trimmed) || credentialKey.MatchString(trimmed)) && item != nil {
+			if containsSecretText(trimmed) || secretName.MatchString(trimmed) || credentialKey.MatchString(trimmed) {
 				return fmt.Errorf("credentials are not allowed in CLI configuration")
 			}
 			if err := checkConfig(item); err != nil {

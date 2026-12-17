@@ -35,7 +35,9 @@ func newAgentCreateCmd() *cobra.Command {
 			return runAgentCreate(args[0], o)
 		},
 	}
-	addAgentTarget(cmd, &o.appKey)
+	addAgentTargetPrecheck(cmd, &o.appKey, func(_ *cobra.Command, args []string) error {
+		return validateAgentCreateLocalInput(args[0], o)
+	})
 	cmd.Flags().StringVar(&o.runtime, "runtime", "", "runtime key (default selected by server)")
 	cmd.Flags().StringVar(&o.name, "name", "", "agent display name (defaults to agentKey)")
 	cmd.Flags().StringVar(&o.modelKey, "model", "", "model catalog key (required)")
@@ -75,6 +77,46 @@ func runAgentCreate(key string, o agentCreateOptions) error {
 	return nil
 }
 
+// validateAgentCreateLocalInput 在任何 Meta 应用解析前执行纯本地校验（含提示词/插件明文凭据扫描）。
+func validateAgentCreateLocalInput(key string, o agentCreateOptions) error {
+	if err := validResourceKey(key); err != nil {
+		return err
+	}
+	if strings.TrimSpace(defaultName(o.name, key)) == "" || strings.TrimSpace(o.modelKey) == "" {
+		return fmt.Errorf("--name and --model must not be blank")
+	}
+	if err := rejectSecretText("--model", o.modelKey); err != nil {
+		return err
+	}
+	if o.status != "enabled" && o.status != "disabled" {
+		return fmt.Errorf("--status must be enabled or disabled")
+	}
+	if o.promptFile != "" {
+		if _, err := readPromptFile(o.promptFile); err != nil {
+			return fmt.Errorf("--prompt-file: %w", err)
+		}
+	} else if o.prompt != "" {
+		if err := validatePromptText("--prompt", o.prompt); err != nil {
+			return err
+		}
+	}
+	if o.pluginsJSON != "" {
+		var plugins []api.CreateAgentPlugin
+		if err := decodeJSONFlag("plugins-json", o.pluginsJSON, &plugins); err != nil {
+			return err
+		}
+		if plugins == nil {
+			return fmt.Errorf("--plugins-json must be a JSON array")
+		}
+		for i := range plugins {
+			if err := validatePluginInput(plugins[i]); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // agentCreateRequest 在请求前读取文件并检查基本形态，插件 Schema 与目录权限交服务端校验。
 func agentCreateRequest(key string, o agentCreateOptions) (api.CreateAgentRequest, error) {
 	req := api.CreateAgentRequest{
@@ -90,6 +132,9 @@ func agentCreateRequest(key string, o agentCreateOptions) (api.CreateAgentReques
 	}
 	if strings.TrimSpace(req.Name) == "" || strings.TrimSpace(o.modelKey) == "" {
 		return req, fmt.Errorf("--name and --model must not be blank")
+	}
+	if err := rejectSecretText("--model", o.modelKey); err != nil {
+		return req, err
 	}
 	if o.status != "enabled" && o.status != "disabled" {
 		return req, fmt.Errorf("--status must be enabled or disabled")
@@ -116,9 +161,6 @@ func agentCreateRequest(key string, o agentCreateOptions) (api.CreateAgentReques
 	found := false
 	for i := range req.Plugins {
 		p := &req.Plugins[i]
-		if err := validatePluginInput(*p); err != nil {
-			return req, err
-		}
 		if p.PluginKey != "make_model" {
 			continue
 		}
@@ -130,6 +172,12 @@ func agentCreateRequest(key string, o agentCreateOptions) (api.CreateAgentReques
 	}
 	if !found {
 		req.Plugins = append(req.Plugins, api.CreateAgentPlugin{PluginKey: "make_model", Enabled: boolPtr(true), Config: map[string]any{"modelKey": o.modelKey}})
+	}
+	// 对最终发送的全部插件配置（包含自动补齐的 make_model）统一执行配置与凭据扫描。
+	for i := range req.Plugins {
+		if err := validatePluginInput(req.Plugins[i]); err != nil {
+			return req, err
+		}
 	}
 	return req, nil
 }

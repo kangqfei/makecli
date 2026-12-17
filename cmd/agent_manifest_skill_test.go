@@ -304,6 +304,12 @@ properties:
 			}
 			return created
 		}
+		if w.action == "ListResources" {
+			if created == nil {
+				return []any{}
+			}
+			return []any{created}
+		}
 		if w.action != "CreateResource" || s.readbacks != 1 || w.body["name"] != "assistant" {
 			t.Fatal("wrong order")
 		}
@@ -449,7 +455,7 @@ func TestManifestLockOnlySkillKeyRejectsNonSkillForBindAndUnbind(t *testing.T) {
 			dir := t.TempDir()
 			lockPath := filepath.Join(dir, "skills.lock.json")
 			// 写入一个被污染或篡改的锁条目，指向普通插件/渠道插件而非 skill。
-			scope := "dev|https://example.invalid|appID%3Dinstance-shop|shop_beta"
+			scope := "dev|https://example.invalid|appID%3Dinstance-shop_beta|shop_beta"
 			lock, err := loadSkillLock(lockPath)
 			if err != nil {
 				t.Fatal(err)
@@ -671,7 +677,7 @@ func TestManifestLockConcurrentWritersAndCrashRecovery(t *testing.T) {
 		path, _ := manifestSkillProject(t)
 		lockPath := filepath.Join(t.TempDir(), "conflict.lock.json")
 		// 预写同键锁并模拟并发写入，触发远端发布成功后本地落盘失败。
-		scope := "dev|https://example.invalid|appID%3Dinstance-shop|shop_beta"
+		scope := "dev|https://example.invalid|appID%3Dinstance-shop_beta|shop_beta"
 		s := &skillFixture{t: t}
 		h.reply = func(w waveRequest) any {
 			resp := s.reply(w)
@@ -696,7 +702,483 @@ func TestManifestLockConcurrentWritersAndCrashRecovery(t *testing.T) {
 		if merged.Stage != "skill_lock_save" || merged.PluginKey != "skill_remote" || merged.Version != 1 || merged.RequestID == "" || merged.ManifestDigest == "" {
 			t.Fatalf("missing recovery metadata on lock save failure: %+v", merged)
 		}
+		if !strings.Contains(err.Error(), merged.RequestID) || !strings.Contains(err.Error(), "skill_remote") {
+			t.Fatalf("terminal error message missing recovery requestId/pluginKey: %v", err)
+		}
 	})
+
+	t.Run("readback failure after publish preserves manifestDigest and requestId", func(t *testing.T) {
+		h := newManifestHarness(t)
+		path, _ := manifestSkillProject(t)
+		lockPath := filepath.Join(t.TempDir(), "readback.lock.json")
+		s := &skillFixture{t: t}
+		h.reply = func(w waveRequest) any {
+			if w.path == "agent/v1/plugin" && w.action == "StatusResource" {
+				return waveResponse(503, map[string]any{"reason": "service_unavailable"}, true)
+			}
+			return s.reply(w)
+		}
+		_, err := h.run("apply", path, "--lock-file", lockPath)
+		if err == nil {
+			t.Fatal("expected readback failure")
+		}
+		merged := mergeCommandErrorContext(err)
+		if merged.Stage != "skill_readback" || merged.RequestID == "" || merged.PluginKey != "skill_remote" || merged.Version != 1 || merged.ManifestDigest == "" {
+			t.Fatalf("missing readback recovery metadata (including manifestDigest): %+v", merged)
+		}
+	})
+}
+
+func TestManifestProdAndBetaDifferentAppIDNormalizeToBetaScope(t *testing.T) {
+	setup := func(t *testing.T) (*manifestHarness, string) {
+		t.Helper()
+		h := newManifestHarness(t)
+		h.meta = func(app string) map[string]any {
+			switch app {
+			case "shop":
+				return map[string]any{"key": "shop", "meta": map[string]any{"appRole": "prod", "pairAppKey": "shop_beta", "appID": "101"}}
+			case "shop_beta":
+				return map[string]any{"key": "shop_beta", "meta": map[string]any{"appRole": "beta", "pairAppKey": "shop", "appID": "202"}}
+			default:
+				t.Fatalf("unexpected GetApp(%q)", app)
+				return nil
+			}
+		}
+		lockPath := filepath.Join(t.TempDir(), "skills.lock.json")
+		lock, err := loadSkillLock(lockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// 故意在 prod appID=101 和 beta appID=202 写入不同映射；无论清单顺序如何，都必须统一命中 beta appID=202。
+		if err := lock.remember("dev|https://example.invalid|appID%3D101|shop_beta", "guide", skillLockEntry{"wrong_prod_skill", 1, strings.Repeat("a", 64)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := lock.remember("dev|https://example.invalid|appID%3D202|shop_beta", "guide", skillLockEntry{"right_beta_skill", 2, strings.Repeat("b", 64)}); err != nil {
+			t.Fatal(err)
+		}
+		return h, lockPath
+	}
+
+	orders := []struct {
+		name      string
+		firstApp  string
+		secondApp string
+	}{
+		{"prod then beta", "shop", "shop_beta"},
+		{"beta then prod", "shop_beta", "shop"},
+	}
+	for _, tc := range orders {
+		t.Run(tc.name, func(t *testing.T) {
+			h, lockPath := setup(t)
+			path := filepath.Join(t.TempDir(), "agents.yaml")
+			writeTestFile(t, path, []byte(fmt.Sprintf(`type: Make.Agent
+appKey: %s
+key: agent_a
+properties:
+  plugins:
+    - skillKey: guide
+---
+type: Make.Agent
+appKey: %s
+key: agent_b
+properties:
+  plugins:
+    - skillKey: guide
+`, tc.firstApp, tc.secondApp)))
+			var boundPlugins []string
+			h.reply = func(w waveRequest) any {
+				switch {
+				case w.path == "agent/v1/plugin" && w.action == "GetResource":
+					if w.body["key"] != "right_beta_skill" {
+						t.Fatalf("resolved wrong scope pluginKey %v instead of right_beta_skill", w.body["key"])
+					}
+					return &api.AgentPluginDefinition{Key: "right_beta_skill", Type: "skill", Version: 2}
+				case w.path == "agent/v1/agent" && w.action == "GetResource":
+					return map[string]any{"key": w.body["key"], "appKey": "shop_beta", "configVersion": map[string]any{"id": "r0"}, "plugins": []any{}}
+				case w.path == "agent/v1/agent/plugin-binding" && w.action == "UpdateResource":
+					boundPlugins = append(boundPlugins, fmt.Sprint(w.body["pluginKey"]))
+					return map[string]any{"key": w.body["agentKey"], "appKey": "shop_beta", "configVersion": map[string]any{"id": "r1"}}
+				default:
+					t.Fatalf("unexpected request: %+v", w)
+					return nil
+				}
+			}
+			h.apply(path, "--lock-file", lockPath)
+			if len(boundPlugins) != 2 || boundPlugins[0] != "right_beta_skill" || boundPlugins[1] != "right_beta_skill" {
+				t.Fatalf("expected both agents to bind right_beta_skill, got %v", boundPlugins)
+			}
+		})
+	}
+
+	t.Run("inconsistent tenant scopes for same beta app fail closed", func(t *testing.T) {
+		h := newManifestHarness(t)
+		h.meta = func(app string) map[string]any {
+			if app == "shop" {
+				return map[string]any{"key": "shop", "meta": map[string]any{"appRole": "prod", "pairAppKey": "shop_beta", "tenantID": "tenant_a"}}
+			}
+			return map[string]any{"key": "shop_beta", "meta": map[string]any{"appRole": "beta", "pairAppKey": "shop", "tenantID": "tenant_b"}}
+		}
+		lockPath := filepath.Join(t.TempDir(), "inconsistent.lock.json")
+		path := filepath.Join(t.TempDir(), "agents.yaml")
+		writeTestFile(t, path, []byte(`type: Make.Agent
+appKey: shop
+key: agent_a
+properties:
+  plugins:
+    - skillKey: guide
+---
+type: Make.Agent
+appKey: shop_beta
+key: agent_b
+properties:
+  plugins:
+    - skillKey: guide
+`))
+		writes := 0
+		h.reply = func(w waveRequest) any {
+			writes++
+			return map[string]any{}
+		}
+		if _, err := h.run("apply", path, "--lock-file", lockPath); err == nil || !strings.Contains(err.Error(), "inconsistent Skill lock scope") {
+			t.Fatalf("expected inconsistent scope rejection, got %v", err)
+		}
+		if writes != 0 {
+			t.Fatalf("expected 0 Agent writes on scope mismatch, got %d", writes)
+		}
+	})
+}
+
+func TestManifestStandaloneAgentDetectsConcurrentLockChangeBeforeUnbind(t *testing.T) {
+	h := newManifestHarness(t)
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, "skills.lock.json")
+	scope := "dev|https://example.invalid|appID%3Dinstance-shop_beta|shop_beta"
+	lock, err := loadSkillLock(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.remember(scope, "guide", skillLockEntry{"skill_old", 1, strings.Repeat("a", 64)}); err != nil {
+		t.Fatal(err)
+	}
+
+	path := filepath.Join(dir, "agent.yaml")
+	writeTestFile(t, path, []byte(`type: Make.Agent
+appKey: shop
+key: assistant
+properties:
+  plugins:
+    - skillKey: guide
+      state: absent
+`))
+	deletes := 0
+	h.reply = func(w waveRequest) any {
+		switch {
+		case w.path == "agent/v1/plugin" && w.action == "GetResource":
+			// 复现并发时序：进程 A 正在校验旧映射期间，进程 B 把磁盘锁更新为 guide -> skill_new。
+			other, lerr := loadSkillLock(lockPath)
+			if lerr != nil {
+				t.Fatal(lerr)
+			}
+			if rerr := other.remember(scope, "guide", skillLockEntry{"skill_new", 2, strings.Repeat("b", 64)}); rerr != nil {
+				t.Fatal(rerr)
+			}
+			return &api.AgentPluginDefinition{Key: "skill_old", Type: "skill", Version: 1}
+		case w.path == "agent/v1/agent" && w.action == "GetResource":
+			return json.RawMessage(`{"key":"assistant","appKey":"shop_beta","configVersion":{"id":"r0"},"plugins":[{"id":"b1","pluginKey":"skill_old","enabled":true,"config":{}}]}`)
+		case w.path == "agent/v1/agent/plugin-binding" && w.action == "DeleteResource":
+			deletes++
+			return map[string]any{"key": "assistant", "appKey": "shop_beta", "configVersion": map[string]any{"id": "r1"}}
+		default:
+			t.Fatalf("unexpected request: %+v", w)
+			return nil
+		}
+	}
+	if _, err := h.run("apply", path, "--lock-file", lockPath); err == nil || !strings.Contains(err.Error(), "changed concurrently") {
+		t.Fatalf("expected concurrent lock change rejection before unbind, got %v", err)
+	}
+	if deletes != 0 {
+		t.Fatalf("DeleteBinding called %d times despite concurrent lock change", deletes)
+	}
+}
+
+func TestManifestLockWriteSizeLimitAndUTF8Validation(t *testing.T) {
+	t.Run("invalid UTF-8 lock file rejected on load", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "bad-utf8.lock.json")
+		writeTestFile(t, p, []byte{0x7b, 0xff, 0xfe, 0x7d})
+		if _, err := loadSkillLock(p); err == nil || !strings.Contains(err.Error(), "valid UTF-8") {
+			t.Fatalf("expected UTF-8 validation error, got %v", err)
+		}
+	})
+
+	t.Run("oversized lock write rejected while preserving readable existing lock", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "big.lock.json")
+		// 构造一个略低于 1 MiB 上限的合法锁文件，再尝试追加超限长作用域条目。
+		seed := &skillLock{Version: 1, Scopes: make(map[string]map[string]skillLockEntry)}
+		digest := strings.Repeat("a", 64)
+		longScope := "dev|https://example.invalid|tenant|" + strings.Repeat("s", 120)
+		seed.Scopes[longScope] = make(map[string]skillLockEntry)
+		for i := range 5200 {
+			seed.Scopes[longScope][fmt.Sprintf("skill_%04d", i)] = skillLockEntry{
+				PluginKey:      fmt.Sprintf("plugin_%04d", i),
+				Version:        1,
+				ManifestDigest: digest,
+			}
+		}
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(seed); err != nil {
+			t.Fatal(err)
+		}
+		if buf.Len() >= maxSkillLockBytes {
+			t.Fatalf("seed lock unexpectedly exceeded limit: %d", buf.Len())
+		}
+		writeTestFile(t, p, buf.Bytes())
+
+		lock, err := loadSkillLock(p)
+		if err != nil {
+			t.Fatalf("seed lock should load cleanly: %v", err)
+		}
+		// 构造足够长的新作用域名称，使单次新增后超过 maxSkillLockBytes（1 MiB）。
+		hugeScope := "dev|https://example.invalid|t|" + strings.Repeat("z", maxSkillLockBytes-buf.Len()+1024)
+		err = lock.remember(hugeScope, "overflow_key", skillLockEntry{"plugin_overflow", 1, digest})
+		if err == nil || !strings.Contains(err.Error(), "exceeds") {
+			t.Fatalf("expected lock write size limit error, got %v", err)
+		}
+		// 核实原锁文件字节未被修改且仍可正常读取。
+		after, rerr := os.ReadFile(p)
+		if rerr != nil || !bytes.Equal(after, buf.Bytes()) {
+			t.Fatalf("existing lock file was altered after rejected oversized write")
+		}
+		if _, reloadErr := loadSkillLock(p); reloadErr != nil {
+			t.Fatalf("preserved lock file failed reload: %v", reloadErr)
+		}
+	})
+}
+
+func TestManifestLockGuardRejectsSymlinkAndHardlinkToDataFile(t *testing.T) {
+	t.Run("symlink companion lock pointing to data file is rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		lockPath := filepath.Join(dir, "skills.lock.json")
+		l, err := loadSkillLock(lockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := l.remember("dev|https://example.invalid|t|beta", "seed", skillLockEntry{"skill_seed", 1, strings.Repeat("1", 64)}); err != nil {
+			t.Fatal(err)
+		}
+		guardPath := lockPath + ".lock"
+		if err := os.Remove(guardPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("skills.lock.json", guardPath); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		origBytes, err := os.ReadFile(lockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = l.remember("dev|https://example.invalid|t|beta", "second", skillLockEntry{"skill_second", 1, strings.Repeat("2", 64)})
+		if err == nil || !strings.Contains(err.Error(), "not a symlink") {
+			t.Fatalf("expected symlink lock guard rejection, got %v", err)
+		}
+		afterBytes, err := os.ReadFile(lockPath)
+		if err != nil || !bytes.Equal(origBytes, afterBytes) {
+			t.Fatalf("data file altered despite symlink lock guard rejection")
+		}
+	})
+
+	t.Run("hardlink companion lock aliasing data file is rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		lockPath := filepath.Join(dir, "skills.lock.json")
+		l, err := loadSkillLock(lockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := l.remember("dev|https://example.invalid|t|beta", "seed", skillLockEntry{"skill_seed", 1, strings.Repeat("1", 64)}); err != nil {
+			t.Fatal(err)
+		}
+		guardPath := lockPath + ".lock"
+		if err := os.Remove(guardPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(lockPath, guardPath); err != nil {
+			t.Skipf("hardlinks unavailable: %v", err)
+		}
+		err = l.remember("dev|https://example.invalid|t|beta", "second", skillLockEntry{"skill_second", 1, strings.Repeat("2", 64)})
+		if err == nil || !strings.Contains(err.Error(), "must not alias lock data file") {
+			t.Fatalf("expected hardlink alias rejection, got %v", err)
+		}
+	})
+}
+
+func TestManifestLockRealMultiProcessContention(t *testing.T) {
+	runWorkers := func(t *testing.T, lockPath string, jobs []struct {
+		scope, key, plugin, digest string
+		version                    int
+	}) []error {
+		t.Helper()
+		syncDir := t.TempDir()
+		goFlag := filepath.Join(syncDir, "go")
+		cmds := make([]*exec.Cmd, len(jobs))
+		outs := make([]bytes.Buffer, len(jobs))
+		for i, job := range jobs {
+			ready := filepath.Join(syncDir, fmt.Sprintf("ready-%d", i))
+			cmd := exec.Command(os.Args[0], "-test.run=^TestHelperConcurrentLockWriter$")
+			cmd.Env = append(os.Environ(),
+				"MAKECLI_MP_LOCK_PATH="+lockPath,
+				"MAKECLI_MP_READY="+ready,
+				"MAKECLI_MP_GO="+goFlag,
+				"MAKECLI_MP_SCOPE="+job.scope,
+				"MAKECLI_MP_KEY="+job.key,
+				"MAKECLI_MP_PLUGIN="+job.plugin,
+				fmt.Sprintf("MAKECLI_MP_VERSION=%d", job.version),
+				"MAKECLI_MP_DIGEST="+job.digest,
+			)
+			cmd.Stdout = &outs[i]
+			cmd.Stderr = &outs[i]
+			if err := cmd.Start(); err != nil {
+				t.Fatalf("start worker %d: %v", i, err)
+			}
+			cmds[i] = cmd
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for i := range jobs {
+			ready := filepath.Join(syncDir, fmt.Sprintf("ready-%d", i))
+			for {
+				if _, err := os.Stat(ready); err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					for _, c := range cmds {
+						_ = c.Process.Kill()
+					}
+					t.Fatalf("timed out waiting for worker %d readiness", i)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+		writeTestFile(t, goFlag, []byte("go"))
+		errs := make([]error, len(jobs))
+		for i, c := range cmds {
+			if err := c.Wait(); err != nil {
+				errs[i] = fmt.Errorf("%w: %s", err, outs[i].String())
+			}
+		}
+		return errs
+	}
+
+	t.Run("four independent OS processes merge distinct scopes without lost updates", func(t *testing.T) {
+		lockPath := filepath.Join(t.TempDir(), "mp-distinct.lock.json")
+		jobs := make([]struct {
+			scope, key, plugin, digest string
+			version                    int
+		}, 4)
+		for i := range jobs {
+			jobs[i].scope = fmt.Sprintf("dev|https://example.invalid|t%d|beta_%d", i, i)
+			jobs[i].key = "guide"
+			jobs[i].plugin = fmt.Sprintf("skill_mp_%d", i)
+			jobs[i].version = i + 1
+			jobs[i].digest = strings.Repeat(fmt.Sprintf("%x", i+1), 64)
+		}
+		errs := runWorkers(t, lockPath, jobs)
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("worker %d failed: %v", i, err)
+			}
+		}
+		finalLock, err := loadSkillLock(lockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(finalLock.Scopes) != 4 {
+			t.Fatalf("expected 4 merged scopes across 4 OS processes, got %d: %+v", len(finalLock.Scopes), finalLock.Scopes)
+		}
+		for i, job := range jobs {
+			got := finalLock.Scopes[job.scope][job.key]
+			if got.PluginKey != job.plugin || got.Version != job.version || got.ManifestDigest != job.digest {
+				t.Fatalf("worker %d entry mismatch: got %+v", i, got)
+			}
+		}
+	})
+
+	t.Run("two independent OS processes racing on the same key produce one winner and one conflict", func(t *testing.T) {
+		lockPath := filepath.Join(t.TempDir(), "mp-conflict.lock.json")
+		scope := "dev|https://example.invalid|t|shop_beta"
+		seed, err := loadSkillLock(lockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := seed.remember(scope, "guide", skillLockEntry{"skill_v1", 1, strings.Repeat("1", 64)}); err != nil {
+			t.Fatal(err)
+		}
+		jobs := []struct {
+			scope, key, plugin, digest string
+			version                    int
+		}{
+			{scope, "guide", "skill_winner_a", strings.Repeat("a", 64), 2},
+			{scope, "guide", "skill_winner_b", strings.Repeat("b", 64), 3},
+		}
+		errs := runWorkers(t, lockPath, jobs)
+		successes, conflicts := 0, 0
+		for _, err := range errs {
+			switch {
+			case err == nil:
+				successes++
+			case strings.Contains(err.Error(), "changed concurrently"):
+				conflicts++
+			default:
+				t.Fatalf("unexpected worker error: %v", err)
+			}
+		}
+		if successes != 1 || conflicts != 1 {
+			t.Fatalf("expected exactly 1 winner and 1 conflict, got successes=%d conflicts=%d errs=%v", successes, conflicts, errs)
+		}
+		finalLock, err := loadSkillLock(lockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := finalLock.Scopes[scope]["guide"]
+		if got.PluginKey != "skill_winner_a" && got.PluginKey != "skill_winner_b" {
+			t.Fatalf("unexpected winning lock entry: %+v", got)
+		}
+	})
+}
+
+func TestHelperConcurrentLockWriter(t *testing.T) {
+	lockPath := os.Getenv("MAKECLI_MP_LOCK_PATH")
+	ready := os.Getenv("MAKECLI_MP_READY")
+	goFlag := os.Getenv("MAKECLI_MP_GO")
+	if lockPath == "" || ready == "" || goFlag == "" {
+		return
+	}
+	// 先在屏障前加载各自初始锁视图，保证两个同键进程共享同一初始基准。
+	l, err := loadSkillLock(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ready, []byte("ready"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(goFlag); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for go signal")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	var ver int
+	_, _ = fmt.Sscanf(os.Getenv("MAKECLI_MP_VERSION"), "%d", &ver)
+	if err := l.remember(os.Getenv("MAKECLI_MP_SCOPE"), os.Getenv("MAKECLI_MP_KEY"), skillLockEntry{
+		PluginKey:      os.Getenv("MAKECLI_MP_PLUGIN"),
+		Version:        ver,
+		ManifestDigest: os.Getenv("MAKECLI_MP_DIGEST"),
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestHelperHoldSkillLockUntilKilled(t *testing.T) {

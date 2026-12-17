@@ -2,6 +2,8 @@
 
 package cmd
 
-func swapSkillDir(tmp, dest string) error {
-	return swapSkillDirFallback(tmp, dest)
+import "os"
+
+func swapSkillDirAt(parentRoot *os.Root, stageName, destName string) error {
+	return swapSkillDirFallbackAt(parentRoot, stageName, destName)
 }

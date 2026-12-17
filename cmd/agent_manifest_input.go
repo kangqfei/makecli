@@ -63,20 +63,24 @@ func decodeManifestObject(fields map[string]any, out any, allowed ...string) err
 }
 
 // validateAgentManifestTopLevel 对 Make.Agent 和 Make.AgentSkill 的顶层 YAML 键实施严格白名单校验，
-// 防止 appkey 等拼写错误被静默忽略并误回退到 apps/dsl/app.yaml。
+// 拒绝未知键、重复键、YAML 别名/锚点、null 以及显式空 appKey（防止误回退到 apps/dsl/app.yaml）。
 func validateAgentManifestTopLevel(doc *yaml.Node, kind string) error {
 	root := doc
 	if root != nil && root.Kind == yaml.DocumentNode && len(root.Content) == 1 {
 		root = root.Content[0]
 	}
-	if root == nil || root.Kind != yaml.MappingNode {
+	if root == nil || root.Kind != yaml.MappingNode || root.Anchor != "" {
 		return fmt.Errorf("%s manifest must be a YAML mapping", kind)
 	}
 	allowed := []string{"type", "key", "name", "appKey", "properties"}
 	seen := make(map[string]bool, len(root.Content)/2)
 	for i := 0; i+1 < len(root.Content); i += 2 {
-		k := root.Content[i].Value
-		v := root.Content[i+1]
+		kn := root.Content[i]
+		vn := root.Content[i+1]
+		if kn.Kind != yaml.ScalarNode || kn.Tag != "!!str" || kn.Anchor != "" {
+			return fmt.Errorf("%s: top-level key must be a plain string", kind)
+		}
+		k := kn.Value
 		if !slices.Contains(allowed, k) {
 			return fmt.Errorf("%s: unknown top-level field %q", kind, k)
 		}
@@ -84,8 +88,21 @@ func validateAgentManifestTopLevel(doc *yaml.Node, kind string) error {
 			return fmt.Errorf("%s: duplicate top-level field %q", kind, k)
 		}
 		seen[k] = true
-		if v.Tag == "!!null" {
-			return fmt.Errorf("%s: top-level field %q must not be null", kind, k)
+		if vn.Kind == yaml.AliasNode || vn.Anchor != "" || vn.Tag == "!!null" {
+			return fmt.Errorf("%s: top-level field %q must not be null or a YAML alias", kind, k)
+		}
+		switch k {
+		case "type", "key", "name", "appKey":
+			if vn.Kind != yaml.ScalarNode || vn.Tag != "!!str" {
+				return fmt.Errorf("%s: top-level field %q must be a string", kind, k)
+			}
+			if (k == "appKey" || k == "key") && strings.TrimSpace(vn.Value) == "" {
+				return fmt.Errorf("%s: explicit %s must not be empty", kind, k)
+			}
+		case "properties":
+			if vn.Kind != yaml.MappingNode {
+				return fmt.Errorf("%s: properties must be a mapping", kind)
+			}
 		}
 	}
 	return nil
@@ -185,6 +202,11 @@ func parseAgentManifest(m ResourceManifest) (agentManifest, error) {
 		a.RuntimeKey != nil && !validPluginKey(*a.RuntimeKey) || a.Model != nil && strings.TrimSpace(*a.Model) == "" {
 		return a, fmt.Errorf("invalid name, description, prompt, runtimeKey or model")
 	}
+	if a.Model != nil {
+		if err := rejectSecretText("model", *a.Model); err != nil {
+			return a, err
+		}
+	}
 	raw, exists := m.Properties["plugins"]
 	if !exists {
 		return a, nil
@@ -245,32 +267,11 @@ func parseManifestBinding(entry map[string]any) (manifestBinding, error) {
 	return p, nil
 }
 
-var credentialValue = regexp.MustCompile(`(?i)(?:\b(?:bearer|basic)\s+\S+|\beyJ[\w-]+\.[\w-]+\.[\w-]+|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[\w-]{8,}|\b(?:password|token|secret|api[_-]?key|authorization|cookie)\s*[:=]\s*\S+|://[^\s/]+:[^\s/]+@)`)
-
 var credentialKey = regexp.MustCompile(`(?i)(?:^|[_-])(?:api[_-]?secret|secret[_-]?key|auth[_-]?token|api[_-]?token|access[_-]?key[_-]?secret|bearer[_-]?token|webhook[_-]?secret|passphrase|session[_-]?token|password|token|secret)$`)
 
 func rejectSecretConfig(cfg map[string]any) error {
 	if err := checkConfig(cfg); err != nil {
-		return err
-	}
-	if containsCredential(cfg) {
 		return fmt.Errorf("credentials are not allowed in manifest configuration")
 	}
 	return nil
-}
-
-func containsCredential(value any) bool {
-	switch v := value.(type) {
-	case map[string]any:
-		for k, item := range v {
-			if secretName.MatchString(strings.TrimSpace(k)) || credentialKey.MatchString(strings.TrimSpace(k)) || containsCredential(item) {
-				return true
-			}
-		}
-	case []any:
-		return slices.ContainsFunc(v, containsCredential)
-	case string:
-		return containsSecretText(v) || credentialValue.MatchString(v)
-	}
-	return false
 }

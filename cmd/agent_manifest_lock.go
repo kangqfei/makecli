@@ -1,9 +1,11 @@
 // Skill 的逻辑键只在同一后端、租户和实际 Beta 应用内有效。锁中不保存凭据、清单正文或服务端回执。
-// 每个待管理键在批次开始时保留独立不可变比较基准；写入通过内核文件锁序列化，进程异常退出自动释放，无残留目录锁。
+// 每个待管理键在批次开始时保留独立不可变比较基准；写入全程锚定在无符号链接父目录 *os.Root 句柄，
+// 通过独立常规伴随文件的内核文件锁（Unix flock / Windows LockFileEx）序列化，进程异常退出由内核自动释放。
 package cmd
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,12 +13,12 @@ import (
 	"maps"
 	"net/url"
 	"os"
-	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/qfeius/makecli/internal/api"
-	"github.com/qfeius/makecli/internal/config"
 )
 
 const skillLockWaitTimeout = 5 * time.Second
@@ -72,21 +74,29 @@ func skillScope(c *api.Client, endpoint clientEndpoint, meta *api.App, beta stri
 }
 
 func loadSkillLock(path string) (*skillLock, error) {
-	lock := &skillLock{
-		path:     path,
-		Version:  1,
-		Scopes:   make(map[string]map[string]skillLockEntry),
-		baseline: make(map[string]map[string]skillLockEntry),
-	}
 	root, base, _, err := openNoSymlinkParent(path, false)
 	if errors.Is(err, os.ErrNotExist) {
-		return lock, nil
+		return &skillLock{
+			path:     path,
+			Version:  1,
+			Scopes:   make(map[string]map[string]skillLockEntry),
+			baseline: make(map[string]map[string]skillLockEntry),
+		}, nil
 	}
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = root.Close() }()
+	return loadSkillLockFromRoot(root, base, path)
+}
 
+func loadSkillLockFromRoot(root *os.Root, base, displayPath string) (*skillLock, error) {
+	lock := &skillLock{
+		path:     displayPath,
+		Version:  1,
+		Scopes:   make(map[string]map[string]skillLockEntry),
+		baseline: make(map[string]map[string]skillLockEntry),
+	}
 	st, err := root.Lstat(base)
 	if errors.Is(err, os.ErrNotExist) {
 		return lock, nil
@@ -101,28 +111,31 @@ func loadSkillLock(path string) (*skillLock, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !utf8.Valid(raw) {
+		return nil, fmt.Errorf("skill lock %s must be valid UTF-8", displayPath)
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var saved skillLock
 	if dec.Decode(&saved) != nil || dec.Decode(new(any)) != io.EOF || saved.Version != 1 || saved.Scopes == nil {
-		return nil, fmt.Errorf("invalid Skill lock %s", path)
+		return nil, fmt.Errorf("invalid Skill lock %s", displayPath)
 	}
 	for scope, entries := range saved.Scopes {
 		if scope == "" || entries == nil {
-			return nil, fmt.Errorf("invalid Skill lock scope in %s", path)
+			return nil, fmt.Errorf("invalid Skill lock scope in %s", displayPath)
 		}
 		for key, entry := range entries {
 			if key == "" || !validPluginKey(entry.PluginKey) || entry.Version < 1 || !digestPattern.MatchString(entry.ManifestDigest) {
-				return nil, fmt.Errorf("invalid Skill lock entry in %s", path)
+				return nil, fmt.Errorf("invalid Skill lock entry in %s", displayPath)
 			}
 		}
 	}
-	saved.path = path
+	saved.path = displayPath
 	saved.baseline = cloneLockScopes(saved.Scopes)
 	return &saved, nil
 }
 
-// checkUnchanged 在发起远端发布前对比当前磁盘锁与本批次初始快照，避免对已被其他进程修改映射的目标继续发布。
+// checkUnchanged 在发起远端发布或 Agent 绑定/解绑前对比当前磁盘锁与本批次初始快照，避免基于陈旧映射继续操作。
 func (l *skillLock) checkUnchanged(scope, key string) error {
 	current, err := loadSkillLock(l.path)
 	if err != nil {
@@ -140,14 +153,14 @@ func (l *skillLock) remember(scope, key string, entry skillLockEntry) error {
 	if expected == entry && l.Scopes[scope][key] == entry {
 		return nil
 	}
-	parentRoot, baseName, resolvedDir, err := openNoSymlinkParent(l.path, true)
+	parentRoot, baseName, _, err := openNoSymlinkParent(l.path, true)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = parentRoot.Close() }()
 
 	lockFileName := baseName + ".lock"
-	lockFile, err := openLockGuardFile(parentRoot, lockFileName)
+	lockFile, err := openLockGuardFile(parentRoot, lockFileName, baseName)
 	if err != nil {
 		return fmt.Errorf("open Skill lock guard: %w", err)
 	}
@@ -158,9 +171,11 @@ func (l *skillLock) remember(scope, key string, entry skillLockEntry) error {
 		return err
 	}
 	defer func() { _ = unlock() }()
+	if err := verifyLockGuardIdentity(parentRoot, lockFile, lockFileName, baseName); err != nil {
+		return fmt.Errorf("verify Skill lock guard: %w", err)
+	}
 
-	resolvedPath := filepath.Join(resolvedDir, baseName)
-	current, err := loadSkillLock(resolvedPath)
+	current, err := loadSkillLockFromRoot(parentRoot, baseName, l.path)
 	if err != nil {
 		return err
 	}
@@ -173,24 +188,41 @@ func (l *skillLock) remember(scope, key string, entry skillLockEntry) error {
 	}
 	current.Scopes[scope][key] = entry
 
-	// encoding/json 按字符串键排序。CreateTemp 在同目录创建 0600 文件，替换前关闭句柄。
-	tmp, err := os.CreateTemp(resolvedDir, ".agent-skills-*")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = os.Remove(tmp.Name()) }()
-	enc := json.NewEncoder(tmp)
+	// 先在内存序列化并校验与读取一致的字节上限，避免写入后导致下一次无法读取。
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
 	enc.SetIndent("", "  ")
-	err = enc.Encode(current)
-	if closeErr := tmp.Close(); err == nil {
-		err = closeErr
+	if err := enc.Encode(current); err != nil {
+		return err
 	}
+	if buf.Len() > maxSkillLockBytes {
+		return fmt.Errorf("skill lock exceeds %d bytes limit (%d bytes); existing lock preserved", maxSkillLockBytes, buf.Len())
+	}
+
+	tmpName := ".agent-skills-" + rand.Text()
+	tmp, err := parentRoot.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
-	if err := config.ReplaceFile(tmp.Name(), resolvedPath); err != nil {
+	removeTmp := true
+	defer func() {
+		if removeTmp {
+			_ = parentRoot.Remove(tmpName)
+		}
+	}()
+	_, writeErr := tmp.Write(buf.Bytes())
+	closeErr := tmp.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if err := replaceLockFileInRoot(parentRoot, tmpName, baseName); err != nil {
 		return err
 	}
+	removeTmp = false
+
 	// 仅推进当前键的基准与内存映射，绝不覆盖同批次尚未处理的其他键基准。
 	if l.Scopes[scope] == nil {
 		l.Scopes[scope] = make(map[string]skillLockEntry)
@@ -203,17 +235,65 @@ func (l *skillLock) remember(scope, key string, entry skillLockEntry) error {
 	return nil
 }
 
-// openLockGuardFile 在部分系统（如 macOS APFS）并发执行 openat(O_CREAT|O_NOFOLLOW)
-// 首次创建同名锁文件时可能短暂返回 ENOENT，对短暂 ENOENT 重试以稳定打开锁文件。
-func openLockGuardFile(parentRoot *os.Root, name string) (*os.File, error) {
+// replaceLockFileInRoot 锚定在 parentRoot 上执行原子替换，避免绝对路径重解析竞态；
+// Windows 上若短暂命中共享冲突做有界重试。
+func replaceLockFileInRoot(parentRoot *os.Root, tmpName, targetName string) error {
+	attempts := 1
+	if runtime.GOOS == "windows" {
+		attempts = 10
+	}
+	var err error
+	for i := range attempts {
+		if i > 0 {
+			time.Sleep(15 * time.Millisecond)
+		}
+		err = parentRoot.Rename(tmpName, targetName)
+		if err == nil {
+			return nil
+		}
+	}
+	return err
+}
+
+// openLockGuardFile 确保伴随锁是独立常规文件（禁止符号链接，且不得通过符号链接或硬链接别名为数据文件）。
+// 在部分系统（如 macOS APFS）并发执行 openat(O_CREAT|O_NOFOLLOW) 首次创建时可能短暂返回 ENOENT，做有限重试。
+func openLockGuardFile(parentRoot *os.Root, lockName, dataName string) (*os.File, error) {
+	if st, err := parentRoot.Lstat(lockName); err == nil {
+		if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+			return nil, fmt.Errorf("skill lock guard %q must be a regular file, not a symlink", lockName)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+
 	var f *os.File
 	var err error
 	for range 5 {
-		f, err = parentRoot.OpenFile(name, os.O_CREATE|os.O_RDWR, 0600)
+		f, err = parentRoot.OpenFile(lockName, os.O_CREATE|os.O_RDWR, 0600)
 		if err == nil || !errors.Is(err, os.ErrNotExist) {
-			return f, err
+			break
 		}
 		time.Sleep(time.Millisecond)
 	}
-	return f, err
+	if err != nil {
+		return nil, err
+	}
+
+	if err := verifyLockGuardIdentity(parentRoot, f, lockName, dataName); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func verifyLockGuardIdentity(parentRoot *os.Root, f *os.File, lockName, dataName string) error {
+	fdInfo, statErr := f.Stat()
+	pathInfo, lstatErr := parentRoot.Lstat(lockName)
+	if statErr != nil || lstatErr != nil || !fdInfo.Mode().IsRegular() || !pathInfo.Mode().IsRegular() || !os.SameFile(fdInfo, pathInfo) {
+		return fmt.Errorf("skill lock guard %q identity verification failed", lockName)
+	}
+	if dataInfo, dErr := parentRoot.Lstat(dataName); dErr == nil && os.SameFile(fdInfo, dataInfo) {
+		return fmt.Errorf("skill lock guard %q must not alias lock data file %q", lockName, dataName)
+	}
+	return nil
 }

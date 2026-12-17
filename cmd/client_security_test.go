@@ -247,3 +247,121 @@ func TestConfigureSetValidatesServerURLs(t *testing.T) {
 		t.Fatalf("sampleConfig must use full https:// URLs:\n%s", sampleConfig)
 	}
 }
+
+func TestGitTransportBlocksInitialRedirectAndSanitizesError(t *testing.T) {
+	var attackerHits atomic.Int32
+	attacker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attackerHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer attacker.Close()
+
+	// 同主机不同端口的首次 /info/refs 重定向（模拟 go-git 默认 FollowInitialRedirects 泄露 Basic Auth 的场景）
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, attacker.URL+"/steal/repo.git?token=git-redir-canary#frag-canary", http.StatusFound)
+	}))
+	defer origin.Close()
+
+	dir := t.TempDir()
+	chdir(t, dir)
+	writeTestFile(t, "readme.txt", []byte("hi"))
+	gitCommitAll(t)
+	repo, err := git.PlainOpen(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, err := repo.Head()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const gitToken = "secret-git-token-canary"
+	cloneURL := origin.URL + "/org/myapp_beta_.git"
+
+	pushErr := pushHead(repo, head.Hash().String(), cloneURL, gitToken, false)
+	if pushErr == nil {
+		t.Fatal("pushHead must reject initial HTTP redirect")
+	}
+	for _, canary := range []string{"git-redir-canary", "frag-canary", gitToken} {
+		if strings.Contains(pushErr.Error(), canary) {
+			t.Fatalf("pushHead error leaked sensitive string %q: %v", canary, pushErr)
+		}
+	}
+
+	_, fetchErr := fetchDeployBranch(repo, cloneURL, gitToken)
+	if fetchErr == nil {
+		t.Fatal("fetchDeployBranch must reject initial HTTP redirect")
+	}
+	for _, canary := range []string{"git-redir-canary", "frag-canary", gitToken} {
+		if strings.Contains(fetchErr.Error(), canary) {
+			t.Fatalf("fetchDeployBranch error leaked sensitive string %q: %v", canary, fetchErr)
+		}
+	}
+
+	if attackerHits.Load() != 0 {
+		t.Fatalf("redirect target received %d requests; Basic Auth must never follow redirects", attackerHits.Load())
+	}
+}
+
+func TestSensitiveProfileURLsAreNotEchoedInErrorsOrVerifyJSON(t *testing.T) {
+	validJWT := fakeJWTWithClaims(t, map[string]any{"sub": "url-leak-test"})
+	cfgDir := t.TempDir()
+	t.Setenv("MAKE_CLI_CONFIG_DIR", cfgDir)
+	t.Setenv(EnvAccessToken, "")
+	t.Setenv(EnvMetaServerURL, "")
+	t.Setenv(EnvRepoServerURL, "")
+	t.Setenv(EnvContext, "")
+
+	const (
+		userCanary  = "uinfo-canary-999"
+		queryCanary = "qtok-canary-888"
+		fragCanary  = "frag-canary-777"
+	)
+	badURL := "https://u:" + userCanary + "@meta.dev.example.com?token=" + queryCanary + "#" + fragCanary
+	if err := os.WriteFile(filepath.Join(cfgDir, "credentials"), []byte("[default]\naccess_token = "+validJWT+"\ncontext = dev\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "config"), []byte("[default]\nmeta-server-url = "+badURL+"\nrepo-server-url = "+badURL+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	oldProfile, oldToken, oldURL, oldCtx := Profile, AccessToken, MetaServerURL, Context
+	oldTransport := http.DefaultTransport
+	t.Cleanup(func() {
+		Profile, AccessToken, MetaServerURL, Context = oldProfile, oldToken, oldURL, oldCtx
+		http.DefaultTransport = oldTransport
+	})
+	Profile, AccessToken, MetaServerURL, Context = "default", "", "", "dev"
+
+	var hits atomic.Int32
+	http.DefaultTransport = waveTransport(func(r *http.Request) (*http.Response, error) {
+		hits.Add(1)
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+	})
+
+	client, _, err := profileClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, callErr := client.ListAgentModels(1, 10)
+	if callErr == nil {
+		t.Fatal("expected invalid trusted origin / URL error")
+	}
+
+	var res *verifyResult
+	out := captureStdout(t, func() {
+		res, err = runConfigureVerify(outputJSON)
+	})
+	if err != nil || res == nil || res.Valid {
+		t.Fatalf("expected invalid configure verify result, got res=%+v err=%v", res, err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected 0 HTTP requests, got %d", hits.Load())
+	}
+	combined := callErr.Error() + "\n" + res.Message + "\n" + res.MetaServerURL + "\n" + out
+	for _, canary := range []string{userCanary, queryCanary, fragCanary} {
+		if strings.Contains(combined, canary) {
+			t.Fatalf("sensitive URL canary %q leaked:\n%s", canary, combined)
+		}
+	}
+}

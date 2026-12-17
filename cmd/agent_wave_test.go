@@ -2,6 +2,7 @@
 package cmd
 
 import (
+	"archive/zip"
 	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
@@ -784,6 +785,176 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 		got, err := os.ReadFile(filepath.Join(dest, "keep.txt"))
 		if err != nil || !bytes.Equal(got, orig) {
 			t.Fatalf("original destination altered after rejected pull: %q %v", got, err)
+		}
+	})
+
+	t.Run("skill pull blocks logical $PWD symlink pointing into real ancestor directory", func(t *testing.T) {
+		realBase := t.TempDir()
+		project := filepath.Join(realBase, "project")
+		work := filepath.Join(project, "work")
+		if err := os.MkdirAll(work, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		keepFile := filepath.Join(project, "keep.txt")
+		writeTestFile(t, keepFile, []byte("must-survive"))
+
+		linkBase := t.TempDir()
+		linkCurrent := filepath.Join(linkBase, "current")
+		if err := os.Symlink(work, linkCurrent); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		t.Chdir(work)
+		t.Setenv("PWD", linkCurrent)
+
+		raw := []byte("---\nname: demo-skill\ndescription: Pull test\n---\n\n# Demo\n")
+		entry := api.FileEntry{Path: skillEntry, MediaType: "text/markdown", Size: len(raw), Digest: fmt.Sprintf("%x", sha256.Sum256(raw))}
+		pkg := &api.PluginPackage{
+			SourceType:     "zip_upload",
+			EntryPath:      skillEntry,
+			ManifestDigest: computeManifestDigest([]api.FileEntry{entry}),
+			Files:          []api.FileEntry{entry},
+		}
+		fetched := 0
+		err := installSkill(project, true, pkg, func(string) (*api.PluginFile, error) {
+			fetched++
+			return &api.PluginFile{FileEntry: entry, Encoding: "utf8", Content: string(raw)}, nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "working directory") {
+			t.Fatalf("pull --force into real ancestor under logical $PWD should be blocked, got %v", err)
+		}
+		if fetched != 0 {
+			t.Fatalf("expected 0 fetches, got %d", fetched)
+		}
+		got, readErr := os.ReadFile(keepFile)
+		if readErr != nil || string(got) != "must-survive" {
+			t.Fatalf("real ancestor directory was altered: %q %v", got, readErr)
+		}
+	})
+
+	t.Run("skill pull rejects staging directory tampered during fetch without removing replacement", func(t *testing.T) {
+		parent := t.TempDir()
+		dest := filepath.Join(parent, "dest")
+		if err := os.Mkdir(dest, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(dest, "keep.txt"), []byte("orig"))
+
+		raw := []byte("---\nname: demo-skill\ndescription: Pull test\n---\n\n# Demo\n")
+		entry := api.FileEntry{Path: skillEntry, MediaType: "text/markdown", Size: len(raw), Digest: fmt.Sprintf("%x", sha256.Sum256(raw))}
+		pkg := &api.PluginPackage{
+			SourceType:     "zip_upload",
+			EntryPath:      skillEntry,
+			ManifestDigest: computeManifestDigest([]api.FileEntry{entry}),
+			Files:          []api.FileEntry{entry},
+		}
+		var decoyPath string
+		err := installSkill(dest, true, pkg, func(string) (*api.PluginFile, error) {
+			entries, err := os.ReadDir(parent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range entries {
+				if strings.HasPrefix(e.Name(), ".skill-stage-") {
+					stagePath := filepath.Join(parent, e.Name())
+					movedPath := filepath.Join(parent, "moved-stage")
+					if err := os.Rename(stagePath, movedPath); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Mkdir(stagePath, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					decoyPath = filepath.Join(stagePath, "decoy.txt")
+					writeTestFile(t, decoyPath, []byte("keep-decoy"))
+					break
+				}
+			}
+			return &api.PluginFile{FileEntry: entry, Encoding: "utf8", Content: string(raw)}, nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "staging directory changed") {
+			t.Fatalf("expected staging directory identity rejection, got %v", err)
+		}
+		if got, rerr := os.ReadFile(filepath.Join(dest, "keep.txt")); rerr != nil || string(got) != "orig" {
+			t.Fatalf("destination was modified: %q %v", got, rerr)
+		}
+		if decoyPath == "" {
+			t.Fatal("staging directory not located during fetch")
+		}
+		if got, rerr := os.ReadFile(decoyPath); rerr != nil || string(got) != "keep-decoy" {
+			t.Fatalf("cleanup removed tampered replacement directory instead of checking identity: %q %v", got, rerr)
+		}
+	})
+
+	t.Run("skill pull requires explicit entryPath and accepts trailing spaces on frontmatter delimiters", func(t *testing.T) {
+		raw := []byte("---   \nname: demo-skill\ndescription: Pull test\n---\t \n\n# Demo\n")
+		entry := api.FileEntry{Path: skillEntry, MediaType: "text/markdown", Size: len(raw), Digest: fmt.Sprintf("%x", sha256.Sum256(raw))}
+		digest := computeManifestDigest([]api.FileEntry{entry})
+
+		missingEntryPkg := &api.PluginPackage{
+			SourceType:     "zip_upload",
+			EntryPath:      "",
+			ManifestDigest: digest,
+			Files:          []api.FileEntry{entry},
+		}
+		if err := installSkill(filepath.Join(t.TempDir(), "out"), false, missingEntryPkg, func(string) (*api.PluginFile, error) {
+			t.Fatal("must not fetch when entryPath is empty")
+			return nil, nil
+		}); err == nil || !strings.Contains(err.Error(), "entryPath") {
+			t.Fatalf("expected missing entryPath error, got %v", err)
+		}
+
+		dest := filepath.Join(t.TempDir(), "ok")
+		validPkg := &api.PluginPackage{
+			SourceType:     "zip_upload",
+			EntryPath:      skillEntry,
+			ManifestDigest: digest,
+			Files:          []api.FileEntry{entry},
+		}
+		if err := installSkill(dest, false, validPkg, func(string) (*api.PluginFile, error) {
+			return &api.PluginFile{FileEntry: entry, Encoding: "utf8", Content: string(raw)}, nil
+		}); err != nil {
+			t.Fatalf("trailing spaces on frontmatter delimiters should be accepted: %v", err)
+		}
+		if _, _, err := skillSource(dest); err != nil {
+			t.Fatalf("skillSource should also accept trailing spaces on frontmatter delimiters: %v", err)
+		}
+	})
+
+	t.Run("imperative skillSource excludes default lock file and companion lock", func(t *testing.T) {
+		dir := testSkillDir(t)
+		writeTestFile(t, filepath.Join(dir, "helper.txt"), []byte("hello"))
+		makeDir := filepath.Join(dir, ".make")
+		if err := os.MkdirAll(makeDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(makeDir, "agent-skills.lock.json"), []byte(`{"version":1,"scopes":{}}`))
+		writeTestFile(t, filepath.Join(makeDir, "agent-skills.lock.json.lock"), []byte(""))
+
+		src, files, err := skillSource(dir)
+		if err != nil {
+			t.Fatalf("skillSource failed: %v", err)
+		}
+		for _, f := range files {
+			if strings.HasPrefix(f, ".make/") {
+				t.Fatalf("default lock files must be excluded from skillSource file list: %v", files)
+			}
+		}
+		rawZip, err := base64.StdEncoding.DecodeString(src.Archive)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zr, err := zip.NewReader(bytes.NewReader(rawZip), int64(len(rawZip)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		names := make(map[string]bool, len(zr.File))
+		for _, f := range zr.File {
+			names[f.Name] = true
+		}
+		if !names[skillEntry] || !names["helper.txt"] {
+			t.Fatalf("expected skill files missing from zip: %+v", names)
+		}
+		if names[".make/agent-skills.lock.json"] || names[".make/agent-skills.lock.json.lock"] {
+			t.Fatalf("default lock files must be excluded from imperative skillSource zip: %+v", names)
 		}
 	})
 }

@@ -20,10 +20,20 @@ import (
 
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/config"
+	"github.com/go-git/go-git/v5/plumbing/transport/client"
 	"github.com/go-git/go-git/v5/plumbing/transport/http"
 	"github.com/qfeius/makecli/internal/api"
 	"github.com/spf13/cobra"
 )
+
+func init() {
+	// 禁止 go-git 在首次 /info/refs 或后续请求跟随 HTTP 重定向，防止 Basic Auth 发往其他端口/主机/协议。
+	strictGitHTTP := http.NewClientWithOptions(nil, &http.ClientOptions{
+		RedirectPolicy: http.NoFollowRedirects,
+	})
+	client.InstallProtocol("http", strictGitHTTP)
+	client.InstallProtocol("https", strictGitHTTP)
+}
 
 // deploy 只推 beta：production 没有本地 push 入口，只能经 app promote 从 beta 发布——
 // 「先 beta 后 production」由此成为结构约束（词汇 beta ⇄ 服务端 preview 的翻译收口在 internal/api）
@@ -491,7 +501,7 @@ func pushHead(repo *git.Repository, sha, cloneURL, token string, force bool) err
 		Progress:   os.Stdout,
 	})
 	if err != nil && !errors.Is(err, git.NoErrAlreadyUpToDate) {
-		return fmt.Errorf("git push 失败: %w", err)
+		return fmt.Errorf("git push 失败: %w", api.SanitizeTransportError(err))
 	}
 	return nil
 }

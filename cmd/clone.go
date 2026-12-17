@@ -199,7 +199,7 @@ func fetchDeployBranch(repo *git.Repository, cloneURL, token string) (plumbing.H
 	case errors.Is(err, transport.ErrEmptyRemoteRepository), errors.Is(err, git.NoMatchingRefSpecError{}):
 		return plumbing.ZeroHash, fmt.Errorf("remote has no '%s' branch yet: nothing deployed; run `makecli app deploy` first", deployBranch)
 	case err != nil && !errors.Is(err, git.NoErrAlreadyUpToDate):
-		return plumbing.ZeroHash, fmt.Errorf("git fetch 失败: %w", err)
+		return plumbing.ZeroHash, fmt.Errorf("git fetch 失败: %w", api.SanitizeTransportError(err))
 	}
 	ref, err := repo.Reference(cloneTrackingRef, true)
 	if err != nil {

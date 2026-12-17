@@ -1,5 +1,17 @@
 package cmd
 
-import "golang.org/x/sys/unix"
+import (
+	"os"
 
-func exchangeSkillDir(tmp, dest string) error { return unix.RenamexNp(tmp, dest, unix.RENAME_SWAP) }
+	"golang.org/x/sys/unix"
+)
+
+func exchangeSkillDirAt(parentRoot *os.Root, stageName, destName string) error {
+	dirFile, err := parentRoot.Open(".")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dirFile.Close() }()
+	fd := int(dirFile.Fd())
+	return unix.RenameatxNp(fd, stageName, fd, destName, unix.RENAME_SWAP)
+}

@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -33,10 +34,11 @@ var (
 	secretJWTPattern       = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b`)
 	secretPrefixPattern    = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|glpat-[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{16})\b`)
 	secretURLCredPattern   = regexp.MustCompile(`(?i)https?://[^\s/@:]+:[^\s/@]+@[^\s/]+`)
-	secretAssignPattern    = regexp.MustCompile(`(?i)(?:^|[\s{,"'])(?:password|passwd|token|access[_-]?token|refresh[_-]?token|auth[_-]?token|api[_-]?token|api[_-]?key|api[_-]?secret|secret|secret[_-]?key|client[_-]?secret|app[_-]?secret|private[_-]?key|signing[_-]?secret|verification[_-]?token|encrypt[_-]?key|webhook[_-]?secret|session[_-]?token|passphrase)["']?\s*[:=]\s*["']?[A-Za-z0-9._~+/=!@#$%^&*-]{4,}["']?`)
+	secretURLPattern       = regexp.MustCompile(`(?i)https?://[^\s"'<>]+`)
+	secretAssignPattern    = regexp.MustCompile(`(?i)(?:^|[\s{,"'?&])(?:password|passwd|token|access[_-]?token|refresh[_-]?token|auth[_-]?token|api[_-]?token|api[_-]?key|api[_-]?secret|secret|secret[_-]?key|client[_-]?secret|app[_-]?secret|private[_-]?key|signing[_-]?secret|verification[_-]?token|encrypt[_-]?key|webhook[_-]?secret|session[_-]?token|passphrase)["']?\s*[:=]\s*["']?[A-Za-z0-9._~+/=!@#$%^&*-]{4,}["']?`)
 )
 
-// containsSecretText 检测文本（配置值、Markdown 正文、普通文本附件、提示词）中是否包含常见明文凭据。
+// containsSecretText 检测文本（配置键/值、Markdown 正文、普通文本附件、提示词、URL 查询参数）中是否包含常见明文凭据。
 func containsSecretText(text string) bool {
 	return privateKeyPattern.MatchString(text) ||
 		secretBearerPattern.MatchString(text) ||
@@ -46,7 +48,44 @@ func containsSecretText(text string) bool {
 		secretJWTPattern.MatchString(text) ||
 		secretPrefixPattern.MatchString(text) ||
 		secretURLCredPattern.MatchString(text) ||
-		secretAssignPattern.MatchString(text)
+		secretAssignPattern.MatchString(text) ||
+		containsSensitiveURLQuery(text)
+}
+
+func containsSensitiveURLQuery(text string) bool {
+	for _, raw := range secretURLPattern.FindAllString(text, -1) {
+		raw = strings.TrimRight(raw, ".,;)]}")
+		u, err := url.Parse(raw)
+		if err != nil {
+			continue
+		}
+		if u.User != nil {
+			return true
+		}
+		if u.RawQuery == "" {
+			continue
+		}
+		for k, vals := range u.Query() {
+			if !isSensitiveQueryKey(k) {
+				continue
+			}
+			for _, v := range vals {
+				if strings.TrimSpace(v) != "" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isSensitiveQueryKey(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	switch lower {
+	case "token", "access_token", "refresh_token", "id_token", "auth_token", "api_token", "api_key", "apikey", "secret", "client_secret", "app_secret", "password", "passwd", "auth", "authorization", "cookie", "signature", "sig", "key":
+		return true
+	}
+	return strings.Contains(lower, "token") || strings.Contains(lower, "secret") || strings.Contains(lower, "password") || strings.Contains(lower, "apikey") || strings.Contains(lower, "api_key")
 }
 
 // rejectSecretText 返回不含敏感原文的安全错误，确保凭据 canary 不会出现在错误消息或网络请求中。
@@ -189,8 +228,9 @@ func stepNoSymlink(cur *os.Root, resolved, part string, createMissing bool) (*os
 	return next, filepath.Join(resolved, part), nil
 }
 
-// isCWDOrAncestor 通过 os.SameFile 逐级比对当前工作目录及其全部祖先，
-// 覆盖大小写不敏感文件系统与目录别名场景。
+// isCWDOrAncestor 通过 os.SameFile 同时核对当前进程真实物理目录链（. / .. / ../..）与逻辑路径祖先，
+// 防止逻辑 $PWD 符号链接别名、大小写不敏感文件系统或父目录别名绕过保护。
+// 若祖先检查本身无法完成，按 fail-closed 返回错误阻止破坏性覆盖。
 func isCWDOrAncestor(target string) (bool, error) {
 	clean := filepath.Clean(target)
 	if clean == filepath.Dir(clean) {
@@ -203,18 +243,47 @@ func isCWDOrAncestor(target string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	cwd, err := os.Getwd()
-	if err != nil {
-		return false, err
-	}
-	for dir := filepath.Clean(cwd); ; dir = filepath.Dir(dir) {
-		ancInfo, statErr := os.Stat(dir)
-		if statErr == nil && os.SameFile(destInfo, ancInfo) {
+
+	// 1) 从真实打开的当前工作目录出发沿物理 ".." 逐级向上枚举至卷根，不依赖逻辑 $PWD。
+	rel := "."
+	var prevInfo os.FileInfo
+	for depth := 0; depth < 4096; depth++ {
+		ancInfo, statErr := os.Stat(rel)
+		if statErr != nil {
+			return true, fmt.Errorf("verify physical working directory ancestry: %w", statErr)
+		}
+		if os.SameFile(destInfo, ancInfo) {
 			return true, nil
 		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
+		if prevInfo != nil && os.SameFile(prevInfo, ancInfo) {
 			break
+		}
+		prevInfo = ancInfo
+		rel = filepath.Join(rel, "..")
+	}
+
+	// 2) 同时比对逻辑 cwd 与 EvalSymlinks 解析后的物理路径祖先，覆盖任意路径别名。
+	cwd, err := os.Getwd()
+	if err != nil {
+		return true, fmt.Errorf("resolve current working directory: %w", err)
+	}
+	rootsToCheck := []string{filepath.Clean(cwd)}
+	if realCWD, evalErr := filepath.EvalSymlinks(cwd); evalErr == nil {
+		rootsToCheck = append(rootsToCheck, filepath.Clean(realCWD))
+	}
+	for _, start := range rootsToCheck {
+		for dir := start; ; dir = filepath.Dir(dir) {
+			ancInfo, statErr := os.Stat(dir)
+			if statErr != nil {
+				return true, fmt.Errorf("verify working directory ancestor %q: %w", dir, statErr)
+			}
+			if os.SameFile(destInfo, ancInfo) {
+				return true, nil
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
 		}
 	}
 	return false, nil

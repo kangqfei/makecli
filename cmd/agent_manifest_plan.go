@@ -10,8 +10,9 @@ import (
 )
 
 type bindingChange struct {
-	patch  api.BindingPatch
-	remove bool
+	patch    api.BindingPatch
+	remove   bool
+	skillKey string
 }
 
 type agentPlan struct {
@@ -22,18 +23,21 @@ type agentPlan struct {
 	actions    []string
 }
 
-func reconcileAgent(c *api.Client, target *manifestTarget, a *agentManifest, mode manifestMode) (AgentDiff, error) {
+func reconcileAgent(c *api.Client, lock *skillLock, target *manifestTarget, a *agentManifest, mode manifestMode) (AgentDiff, error) {
 	d := AgentDiff{Key: a.key, Status: diffUnchanged}
-	plugins, pending, err := resolveManifestBindings(c, a, target)
+	plugins, pending, skillKeys, err := resolveManifestBindings(c, a, target)
 	if err != nil {
 		return d, err
 	}
 	current, err := c.GetAgent(a.key, target.beta)
 	if err != nil {
-		// 只允许完整解析且 HTTP/code/reason 一致的真实业务 404 触发创建，
-		// 禁止把网关 HTML 404、空 JSON、200 空对象或 403 当成资源不存在。
+		// 只允许完整解析且 HTTP/code/reason 一致的真实业务 404 进入二次消歧；
+		// 因平台网关/路由/应用解析层同样返回 404/not_found，必须再经 ListAgents 确认路由与应用可用且目标确实不存在。
 		var remote *api.AgentError
 		if !errors.As(err, &remote) || !remote.IsNotFound() || remote.HTTPStatus != 404 {
+			return d, err
+		}
+		if err := confirmAgentAbsent(c, target.beta, a.key); err != nil {
 			return d, err
 		}
 		req, err := createFromManifest(a, target.beta, plugins)
@@ -49,6 +53,9 @@ func reconcileAgent(c *api.Client, target *manifestTarget, a *agentManifest, mod
 			// Wave 1A AgentCreate 禁止 dryRun，调用即真实落库。
 			d.Detail += " (local plan only: AgentCreate does not support dryRun)"
 		case manifestApply:
+			if err := verifyAgentLockMappings(lock, target.scope, skillKeys); err != nil {
+				return d, err
+			}
 			_, err = c.CreateAgent(req)
 			return d, err
 		}
@@ -64,20 +71,50 @@ func reconcileAgent(c *api.Client, target *manifestTarget, a *agentManifest, mod
 	}
 	d.Status, d.Detail = diffChanged, strings.Join(plan.actions, ", ")
 	if mode != manifestDiff {
-		err = plan.execute(c, current.ConfigVersion.ID, mode == manifestPreview)
+		err = plan.execute(c, lock, target.scope, current.ConfigVersion.ID, mode == manifestPreview)
 	}
 	return d, err
 }
 
-func resolveManifestBindings(c *api.Client, a *agentManifest, target *manifestTarget) ([]manifestBinding, []string, error) {
+func confirmAgentAbsent(c *api.Client, appKey, agentKey string) error {
+	filter := fmt.Sprintf("appKey == %s && key == %s", celString(appKey), celString(agentKey))
+	items, _, err := c.ForApp(appKey).ListAgents(1, 20, filter)
+	if err != nil {
+		return fmt.Errorf("cannot confirm agent %q absence in %q before creation: %w", agentKey, appKey, err)
+	}
+	for i := range items {
+		if items[i].Key == agentKey && items[i].AppKey == appKey {
+			return fmt.Errorf("agent %q exists in ListAgents despite GetAgent 404; refusing to create", agentKey)
+		}
+	}
+	return nil
+}
+
+func verifyAgentLockMappings(lock *skillLock, scope string, skillKeys []string) error {
+	if lock == nil || scope == "" {
+		return nil
+	}
+	for _, sk := range skillKeys {
+		if sk == "" {
+			continue
+		}
+		if err := lock.checkUnchanged(scope, sk); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func resolveManifestBindings(c *api.Client, a *agentManifest, target *manifestTarget) ([]manifestBinding, []string, []string, error) {
 	var plugins []manifestBinding
 	var pending []string
+	var skillKeys []string
 	seen := make(map[string]bool)
 	for _, p := range a.plugins {
 		if p.SkillKey != "" {
 			key, ok := target.skills[p.SkillKey]
 			if !ok {
-				return nil, nil, fmt.Errorf("unmapped skillKey %q: supply Make.AgentSkill or the matching scoped lock", p.SkillKey)
+				return nil, nil, nil, fmt.Errorf("unmapped skillKey %q: supply Make.AgentSkill or the matching scoped lock", p.SkillKey)
 			}
 			if key == "" {
 				// 预检不会分配 pluginKey，不能发送占位键或猜测同名插件。
@@ -90,22 +127,23 @@ func resolveManifestBindings(c *api.Client, a *agentManifest, target *manifestTa
 			if !target.verifiedSkills[p.SkillKey] {
 				remote, err := c.GetPlugin(target.beta, key, 0)
 				if err != nil {
-					return nil, nil, fmt.Errorf("verify skillKey %q mapping %q: %w", p.SkillKey, key, err)
+					return nil, nil, nil, fmt.Errorf("verify skillKey %q mapping %q: %w", p.SkillKey, key, err)
 				}
 				if remote.Type != "skill" {
-					return nil, nil, fmt.Errorf("skillKey %q lock mapping %q points to non-skill plugin type %q", p.SkillKey, key, remote.Type)
+					return nil, nil, nil, fmt.Errorf("skillKey %q lock mapping %q points to non-skill plugin type %q", p.SkillKey, key, remote.Type)
 				}
 				target.verifiedSkills[p.SkillKey] = true
 			}
 			p.PluginKey = key
+			skillKeys = append(skillKeys, p.SkillKey)
 		}
 		if seen[p.PluginKey] || a.Model != nil && p.PluginKey == "make_model" {
-			return nil, nil, fmt.Errorf("duplicate or conflicting binding for %q", p.PluginKey)
+			return nil, nil, nil, fmt.Errorf("duplicate or conflicting binding for %q", p.PluginKey)
 		}
 		seen[p.PluginKey] = true
 		plugins = append(plugins, p)
 	}
-	return plugins, pending, nil
+	return plugins, pending, skillKeys, nil
 }
 
 func createFromManifest(a *agentManifest, app string, plugins []manifestBinding) (api.CreateAgentRequest, error) {
@@ -226,7 +264,7 @@ func (plan *agentPlan) addBinding(a *api.Agent, p *manifestBinding) error {
 		}
 		existing = b
 	}
-	change := bindingChange{remove: p.State == "absent"}
+	change := bindingChange{remove: p.State == "absent", skillKey: p.SkillKey}
 	patch := &change.patch
 	action := "update"
 	switch {
@@ -277,7 +315,7 @@ func (plan *agentPlan) addBinding(a *api.Agent, p *manifestBinding) error {
 	return nil
 }
 
-func (plan *agentPlan) execute(c *api.Client, revision string, dryRun bool) error {
+func (plan *agentPlan) execute(c *api.Client, lock *skillLock, scope, revision string, dryRun bool) error {
 	// 每个预检都基于同一个已持久化版本，不能将预检投影当作下一次 CAS 的依据。
 	advance := func(saved *api.Agent, err error) error {
 		if err != nil {
@@ -301,6 +339,11 @@ func (plan *agentPlan) execute(c *api.Client, revision string, dryRun bool) erro
 	for i := range plan.bindings {
 		if revision == "" {
 			return fmt.Errorf("cannot change binding without configVersion.id")
+		}
+		if !dryRun && plan.bindings[i].skillKey != "" {
+			if err := verifyAgentLockMappings(lock, scope, []string{plan.bindings[i].skillKey}); err != nil {
+				return err
+			}
 		}
 		p := plan.bindings[i].patch
 		p.AppKey, p.AgentKey = req.AppKey, req.Key

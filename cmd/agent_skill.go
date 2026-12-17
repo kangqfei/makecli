@@ -72,7 +72,10 @@ type skillPush struct {
 func skillPushCommand() *cobra.Command {
 	var o skillPush
 	cmd := &cobra.Command{Use: "push <path>", Short: "Preview then publish a directory or replace SKILL.md", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error { return o.run(args[0]) }}
-	o.flags(cmd)
+	o.flagsWithPrecheck(cmd, func(_ *cobra.Command, args []string) error {
+		_, _, err := skillSource(args[0])
+		return err
+	})
 	f := cmd.Flags()
 	f.StringVar(&o.key, "key", "", "update this Skill instead of creating one")
 	f.IntVar(&o.version, "expected-version", 0, "required current version for updates")
@@ -181,41 +184,45 @@ func publishSkill(c *api.Client, req api.PluginWrite) (*api.PluginWriteResult, e
 	saved, err := c.WriteSkill(req)
 	if err != nil {
 		return nil, &commandErrorContext{
-			Stage:       "skill_publish",
-			ResourceKey: req.Key,
-			RequestID:   req.RequestID,
-			Message:     fmt.Sprintf("publication requestId=%s", req.RequestID),
-			Err:         err,
+			Stage:          "skill_publish",
+			ResourceKey:    req.Key,
+			RequestID:      req.RequestID,
+			ManifestDigest: req.Source.ExpectedManifestDigest,
+			Message:        fmt.Sprintf("publication requestId=%s", req.RequestID),
+			Err:            err,
 		}
 	}
 	if !saved.Accepts(api.PluginPackageV1) || !publishedSkill(saved, &req) {
 		return nil, &commandErrorContext{
-			Stage:       "skill_publish",
-			ResourceKey: req.Key,
-			RequestID:   req.RequestID,
-			Message:     fmt.Sprintf("unexpected publication receipt, check skill status %s", req.RequestID),
+			Stage:          "skill_publish",
+			ResourceKey:    req.Key,
+			RequestID:      req.RequestID,
+			ManifestDigest: req.Source.ExpectedManifestDigest,
+			Message:        fmt.Sprintf("unexpected publication receipt, check skill status %s", req.RequestID),
 		}
 	}
 	receipt, err := c.SkillStatus(req.AppKey, req.RequestID)
 	if err != nil {
 		return nil, &commandErrorContext{
-			Stage:       "skill_readback",
-			ResourceKey: req.Key,
-			RequestID:   req.RequestID,
-			PluginKey:   saved.Plugin.Key,
-			Version:     saved.Plugin.Version,
-			Message:     fmt.Sprintf("publication submitted, check skill status %s", req.RequestID),
-			Err:         err,
+			Stage:          "skill_readback",
+			ResourceKey:    req.Key,
+			RequestID:      req.RequestID,
+			PluginKey:      saved.Plugin.Key,
+			Version:        saved.Plugin.Version,
+			ManifestDigest: req.Source.ExpectedManifestDigest,
+			Message:        fmt.Sprintf("publication submitted, check skill status %s", req.RequestID),
+			Err:            err,
 		}
 	}
 	if !receipt.Accepts(api.PluginPackageV1) || !publishedSkill(receipt, &req) || receipt.Plugin.Key != saved.Plugin.Key || receipt.Plugin.Version != saved.Plugin.Version {
 		return nil, &commandErrorContext{
-			Stage:       "skill_readback",
-			ResourceKey: req.Key,
-			RequestID:   req.RequestID,
-			PluginKey:   saved.Plugin.Key,
-			Version:     saved.Plugin.Version,
-			Message:     fmt.Sprintf("skill readback mismatch, check skill status %s", req.RequestID),
+			Stage:          "skill_readback",
+			ResourceKey:    req.Key,
+			RequestID:      req.RequestID,
+			PluginKey:      saved.Plugin.Key,
+			Version:        saved.Plugin.Version,
+			ManifestDigest: req.Source.ExpectedManifestDigest,
+			Message:        fmt.Sprintf("skill readback mismatch, check skill status %s", req.RequestID),
 		}
 	}
 	return receipt, nil

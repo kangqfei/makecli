@@ -30,6 +30,9 @@ func newManifestHarness(t *testing.T) *manifestHarness {
 	t.Helper()
 	agentCreateTestRoot(t, "https://example.invalid")
 	h := &manifestHarness{t: t, meta: func(app string) map[string]any {
+		if strings.HasSuffix(app, "_beta") {
+			return map[string]any{"key": app, "meta": map[string]any{"appRole": "beta", "pairAppKey": strings.TrimSuffix(app, "_beta"), "appID": "instance-" + app}}
+		}
 		return map[string]any{"key": app, "meta": map[string]any{"appRole": "prod", "pairAppKey": app + "_beta", "appID": "instance-" + app}}
 	}}
 	raw, err := os.ReadFile("../internal/api/testdata/public.wave1a.openapi.json")
@@ -64,8 +67,12 @@ func newManifestHarness(t *testing.T) *manifestHarness {
 			if path == "/plugin" || path == "/plugin/file" {
 				wantCap = api.PluginPackageV1
 			}
+			headerApp := r.Header.Get("X-Make-App-Key")
+			bodyApp, hasBodyApp := w.body["appKey"]
 			if r.URL.RawQuery != "" || r.Header.Values("X-Dry-Run") != nil || r.Header.Get("X-Make-Agent-Capabilities") != wantCap ||
-				r.Header.Get("X-Make-App-Key") != w.body["appKey"] || !strings.HasSuffix(fmt.Sprint(w.body["appKey"]), "_beta") {
+				!strings.HasSuffix(headerApp, "_beta") ||
+				(hasBodyApp && headerApp != fmt.Sprint(bodyApp)) ||
+				(!hasBodyApp && (path != "/agent" || w.action != "ListResources")) {
 				t.Fatalf("unsafe Agent route: %s %s (cap=%q want=%q)", w.path, w.action, r.Header.Get("X-Make-Agent-Capabilities"), wantCap)
 			}
 			allowedHeaders := []string{"Content-Type", "Authorization", "X-Make-Target", "X-Make-Source", "X-Make-App-Key", "X-Tenant-Id", "Traceparent", "X-Log-Id"}
@@ -271,6 +278,12 @@ properties:
 			}
 			return current
 		}
+		if w.action == "ListResources" && w.path == "agent/v1/agent" {
+			if current == nil {
+				return []any{}
+			}
+			return []any{current}
+		}
 		if w.action == "CreateResource" {
 			if dry || current != nil || w.body["status"] != "disabled" || w.body["prompt"] != "hello\n" || w.body["name"] != "客服助手" || len(w.body["plugins"].([]any)) != 2 {
 				t.Fatalf("unexpected create %+v", w)
@@ -308,7 +321,7 @@ properties:
 	}
 	h.compare(path, DiffSummary{Added: 1})
 	dry = true
-	if out := h.apply(path, "--dry-run"); !strings.Contains(out, "local plan only") || len(h.calls) != 2 {
+	if out := h.apply(path, "--dry-run"); !strings.Contains(out, "local plan only") || len(h.calls) != 3 {
 		t.Fatal(out)
 	}
 	dry = false
@@ -659,6 +672,11 @@ func TestManifestRejectsTopLevelTyposWithoutFallingBackToProjectApp(t *testing.T
 	}{
 		{"appkey lowercase typo on Agent", "type: Make.Agent\nappkey: other_app\nkey: assistant\nproperties:\n  status: disabled\n"},
 		{"appKey null on Agent", "type: Make.Agent\nappKey: null\nkey: assistant\nproperties:\n  status: disabled\n"},
+		{"explicit empty appKey on Agent", "type: Make.Agent\nappKey: \"\"\nkey: assistant\nproperties:\n  status: disabled\n"},
+		{"whitespace appKey on Agent", "type: Make.Agent\nappKey: \"   \"\nkey: assistant\nproperties:\n  status: disabled\n"},
+		{"YAML null alias on Agent appKey", "properties:\n  description: &nil_val null\ntype: Make.Agent\nappKey: *nil_val\nkey: assistant\n"},
+		{"YAML alias on Agent key", "type: Make.Agent\nappKey: &app_val shop\nkey: *app_val\nproperties: {}\n"},
+		{"explicit empty appKey on Skill", "type: Make.AgentSkill\nappKey: \"\"\nkey: guide\nproperties:\n  path: ./guide.md\n"},
 		{"unknown top-level field on Skill", "type: Make.AgentSkill\nextra: foo\nkey: guide\nproperties:\n  path: ./guide.md\n"},
 		{"duplicate top-level key", "type: Make.Agent\nappKey: shop\nappKey: other\nkey: assistant\nproperties: {}\n"},
 	}
@@ -843,9 +861,16 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 			{"create", "demo", "--app", "shop", "--model", "m", "--prompt-file", nonUTF8Prompt},
 			{"create", "demo", "--app", "shop", "--model", "m", "--prompt-file", oversizedPrompt},
 			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"note":"Bearer ` + canary + `"}}]`},
+			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"endpoint":"https://demo.invalid/callback?token=CANARY987654"}}]`},
+			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"endpoint":"https://demo.invalid/callback?access_token=CANARY987654"}}]`},
+			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"Bearer ` + canary + `":"ok"}}]`},
+			{"create", "demo", "--app", "shop", "--model", canary},
 			{"update", "demo", "--app", "shop", "--prompt-file", secretPrompt},
+			{"update", "demo", "--app", "shop", "--model", canary},
 			{"update", "demo", "--app", "shop", "--plugins-json", `[{"pluginKey":"custom","config":{"custom_auth":"` + canary + `"}}]`},
 			{"binding", "update", "demo", "--app", "shop", "--binding", "b1", "--config-json", `{"endpoint":"https://u:` + canary + `@example.com"}`},
+			{"binding", "update", "demo", "--app", "shop", "--binding", "b1", "--config-json", `{"endpoint":"https://demo.invalid/cb?access_token=CANARY987654"}`},
+			{"binding", "update", "demo", "--app", "shop", "--binding", "b1", "--config-json", `{"token":null}`},
 		}
 		for _, args := range cases {
 			hits := 0
@@ -860,9 +885,170 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 			if hits != 0 {
 				t.Errorf("args %v: sent %d network requests despite local violation", args, hits)
 			}
-			if strings.Contains(err.Error(), canary) {
+			if strings.Contains(err.Error(), canary) || strings.Contains(err.Error(), "CANARY987654") {
 				t.Errorf("args %v: leaked secret canary in error: %v", args, err)
 			}
+		}
+	})
+
+	t.Run("declarative URL query params, secret map keys, and model secrets rejected with zero network", func(t *testing.T) {
+		yamlCases := []struct {
+			name string
+			body string
+		}{
+			{"URL ?token= query param", "type: Make.Agent\nappKey: shop\nkey: a\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        endpoint: https://demo.invalid/cb?token=CANARY987654\n"},
+			{"URL ?access_token= query param", "type: Make.Agent\nappKey: shop\nkey: a\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        endpoint: https://demo.invalid/cb?foo=1&access_token=CANARY987654\n"},
+			{"secret-bearing dynamic map key", "type: Make.Agent\nappKey: shop\nkey: a\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        \"Bearer CANARY987654\": ok\n"},
+			{"secret in properties.model", "type: Make.Agent\nappKey: shop\nkey: a\nproperties:\n  model: " + canary + "\n"},
+		}
+		for _, tc := range yamlCases {
+			t.Run(tc.name, func(t *testing.T) {
+				h := newManifestHarness(t)
+				p := filepath.Join(t.TempDir(), "agent.yaml")
+				writeTestFile(t, p, []byte(tc.body))
+				_, err := h.run("apply", p)
+				if err == nil || len(h.calls) != 0 {
+					t.Fatalf("%s: expected 0 requests and error, err=%v calls=%d", tc.name, err, len(h.calls))
+				}
+				if strings.Contains(err.Error(), canary) || strings.Contains(err.Error(), "CANARY987654") {
+					t.Fatalf("%s: leaked canary in error: %v", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("imperative project default app and explicit appRole run local precheck before Meta GetApp", func(t *testing.T) {
+		projectDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(projectDir, "apps", "dsl"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(projectDir, appDSLPath), []byte("type: Make.App\nkey: shop\nname: Shop\n"))
+		secretPrompt := filepath.Join(projectDir, "secret.txt")
+		writeTestFile(t, secretPrompt, []byte("https://demo.invalid/cb?access_token=CANARY987654"))
+		secretSkillDir := filepath.Join(projectDir, "bad-skill")
+		if err := os.MkdirAll(secretSkillDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(secretSkillDir, skillEntry), []byte("---\nname: bad\ndescription: Bad\n---\n\nhttps://demo.invalid/cb?token=CANARY987654\n"))
+		t.Chdir(projectDir)
+
+		cases := [][]string{
+			{"create", "demo", "--model", "m", "--prompt-file", secretPrompt},
+			{"update", "demo", "--app", "shop", "--appRole", "prod", "--prompt-file", secretPrompt},
+			{"binding", "update", "demo", "--binding", "b1", "--config-json", `{"endpoint":"https://demo.invalid/cb?token=CANARY987654"}`},
+			{"skill", "push", secretSkillDir, "--dry-run"},
+		}
+		for _, args := range cases {
+			hits := 0
+			_, err := runWave(t, func(w waveRequest) any {
+				hits++
+				return map[string]any{}
+			}, args...)
+			if err == nil {
+				t.Errorf("args %v: expected local precheck rejection before Meta lookup", args)
+				continue
+			}
+			if hits != 0 {
+				t.Errorf("args %v: made %d HTTP requests (Meta GetApp must not run before local precheck)", args, hits)
+			}
+			if strings.Contains(err.Error(), "CANARY987654") {
+				t.Errorf("args %v: leaked canary in error: %v", args, err)
+			}
+		}
+	})
+}
+
+func TestManifestRouting404RequiresListAgentsConfirmation(t *testing.T) {
+	t.Run("platform routing 404/not_found stops when ListAgents fails", func(t *testing.T) {
+		h := newManifestHarness(t)
+		path := filepath.Join(t.TempDir(), "agent.yaml")
+		writeTestFile(t, path, []byte("type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  model: small\n"))
+		created := 0
+		h.reply = func(w waveRequest) any {
+			switch {
+			case w.path == "agent/v1/agent" && w.action == "GetResource":
+				return &http.Response{
+					StatusCode: http.StatusNotFound,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"code":404,"msg":"请求的资源操作不存在","data":{"reason":"not_found"}}`)),
+				}
+			case w.path == "agent/v1/agent" && w.action == "ListResources":
+				return &http.Response{
+					StatusCode: http.StatusNotFound,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"code":404,"msg":"请求的资源操作不存在","data":{"reason":"not_found"}}`)),
+				}
+			case w.path == "agent/v1/agent" && w.action == "CreateResource":
+				created++
+				return map[string]any{"key": "assistant", "appKey": "shop_beta"}
+			default:
+				t.Fatalf("unexpected request: %+v", w)
+				return nil
+			}
+		}
+		if _, err := h.run("apply", path); err == nil || !strings.Contains(err.Error(), "cannot confirm agent") {
+			t.Fatalf("expected absence confirmation failure, got %v", err)
+		}
+		if created != 0 {
+			t.Fatalf("CreateAgent called %d times despite failed ListAgents", created)
+		}
+	})
+
+	t.Run("GetAgent 404/not_found stops when ListAgents finds existing agent", func(t *testing.T) {
+		h := newManifestHarness(t)
+		path := filepath.Join(t.TempDir(), "agent.yaml")
+		writeTestFile(t, path, []byte("type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  model: small\n"))
+		created := 0
+		h.reply = func(w waveRequest) any {
+			switch {
+			case w.path == "agent/v1/agent" && w.action == "GetResource":
+				return waveResponse(404, nil, false)
+			case w.path == "agent/v1/agent" && w.action == "ListResources":
+				return []any{map[string]any{"key": "assistant", "appKey": "shop_beta", "name": "Assistant", "status": "enabled"}}
+			case w.path == "agent/v1/agent" && w.action == "CreateResource":
+				created++
+				return map[string]any{"key": "assistant", "appKey": "shop_beta"}
+			default:
+				t.Fatalf("unexpected request: %+v", w)
+				return nil
+			}
+		}
+		if _, err := h.run("apply", path); err == nil || !strings.Contains(err.Error(), "refusing to create") {
+			t.Fatalf("expected refusal when ListAgents finds agent, got %v", err)
+		}
+		if created != 0 {
+			t.Fatalf("CreateAgent called %d times despite ListAgents returning agent", created)
+		}
+	})
+
+	t.Run("JSON 404 missing msg field stops before ListAgents or CreateAgent", func(t *testing.T) {
+		h := newManifestHarness(t)
+		path := filepath.Join(t.TempDir(), "agent.yaml")
+		writeTestFile(t, path, []byte("type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  model: small\n"))
+		listed, created := 0, 0
+		h.reply = func(w waveRequest) any {
+			switch w.action {
+			case "GetResource":
+				return &http.Response{
+					StatusCode: http.StatusNotFound,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"code":404,"data":{"reason":"not_found"}}`)),
+				}
+			case "ListResources":
+				listed++
+				return []any{}
+			case "CreateResource":
+				created++
+				return map[string]any{"key": "assistant", "appKey": "shop_beta"}
+			default:
+				return nil
+			}
+		}
+		if _, err := h.run("apply", path); err == nil {
+			t.Fatal("expected error for JSON 404 missing msg")
+		}
+		if listed != 0 || created != 0 {
+			t.Fatalf("expected 0 ListAgents and 0 CreateAgent calls, got listed=%d created=%d", listed, created)
 		}
 	})
 }
