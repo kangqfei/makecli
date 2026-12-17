@@ -1,0 +1,234 @@
+// [INPUT]: 本地文件路径、结构化配置、提示词/Skill 文本及远端包清单。
+// [OUTPUT]: 统一明文凭据检测、逐级无符号链接父目录打开、CWD/祖先 os.SameFile 保护、有界常规文件读取与服务端一致的 manifestDigest 计算。
+// [POS]: cmd 模块 Agent/Skill 本地安全与文件边界共享工具层，确保命令式与声明式入口执行同一套本地前置防线。
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
+package cmd
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"slices"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/qfeius/makecli/internal/api"
+)
+
+const (
+	maxPromptBytes    = 32768 * utf8.UTFMax
+	maxSkillLockBytes = 1 << 20
+)
+
+var (
+	secretBearerPattern    = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{6,}`)
+	secretAuthHdrPattern   = regexp.MustCompile(`(?i)\bauthorization\s*[:=]\s*["']?(?:bearer|basic|token)\s+[^\s"',;]+`)
+	secretBasicB64Pattern  = regexp.MustCompile(`(?i)\bbasic\s+[A-Za-z0-9+/]{16,}={0,2}\b`)
+	secretCookieHdrPattern = regexp.MustCompile(`(?i)\bcookie\s*:\s*[^;\r\n=]+=[^;\r\n]+`)
+	secretJWTPattern       = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b`)
+	secretPrefixPattern    = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|glpat-[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{16})\b`)
+	secretURLCredPattern   = regexp.MustCompile(`(?i)https?://[^\s/@:]+:[^\s/@]+@[^\s/]+`)
+	secretAssignPattern    = regexp.MustCompile(`(?i)(?:^|[\s{,"'])(?:password|passwd|token|access[_-]?token|refresh[_-]?token|auth[_-]?token|api[_-]?token|api[_-]?key|api[_-]?secret|secret|secret[_-]?key|client[_-]?secret|app[_-]?secret|private[_-]?key|signing[_-]?secret|verification[_-]?token|encrypt[_-]?key|webhook[_-]?secret|session[_-]?token|passphrase)["']?\s*[:=]\s*["']?[A-Za-z0-9._~+/=!@#$%^&*-]{4,}["']?`)
+)
+
+// containsSecretText 检测文本（配置值、Markdown 正文、普通文本附件、提示词）中是否包含常见明文凭据。
+func containsSecretText(text string) bool {
+	return privateKeyPattern.MatchString(text) ||
+		secretBearerPattern.MatchString(text) ||
+		secretAuthHdrPattern.MatchString(text) ||
+		secretBasicB64Pattern.MatchString(text) ||
+		secretCookieHdrPattern.MatchString(text) ||
+		secretJWTPattern.MatchString(text) ||
+		secretPrefixPattern.MatchString(text) ||
+		secretURLCredPattern.MatchString(text) ||
+		secretAssignPattern.MatchString(text)
+}
+
+// rejectSecretText 返回不含敏感原文的安全错误，确保凭据 canary 不会出现在错误消息或网络请求中。
+func rejectSecretText(location, text string) error {
+	if containsSecretText(text) {
+		return fmt.Errorf("plaintext credential detected in %s", location)
+	}
+	return nil
+}
+
+func validatePromptText(location, prompt string) error {
+	if !utf8.ValidString(prompt) || strings.IndexByte(prompt, 0) >= 0 {
+		return fmt.Errorf("%s must be valid UTF-8 text", location)
+	}
+	if utf8.RuneCountInString(prompt) > 32768 {
+		return fmt.Errorf("%s exceeds 32768 characters", location)
+	}
+	return rejectSecretText(location, prompt)
+}
+
+func readRegularFileBounded(path string, maxBytes int) ([]byte, error) {
+	root, base, _, err := openNoSymlinkParent(path, false)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	return readPackageInput(root, base, maxBytes)
+}
+
+func readPromptFile(path string) (string, error) {
+	raw, err := readRegularFileBounded(path, maxPromptBytes)
+	if err != nil {
+		return "", err
+	}
+	if !utf8.Valid(raw) || bytes.IndexByte(raw, 0) >= 0 {
+		return "", fmt.Errorf("prompt file must be valid UTF-8 text")
+	}
+	prompt := string(raw)
+	if err := validatePromptText("prompt file", prompt); err != nil {
+		return "", err
+	}
+	return prompt, nil
+}
+
+// openNoSymlinkParent 从卷根逐级检查并打开 path 的父目录为 *os.Root，拒绝任意中间符号链接。
+// 在 macOS 上仅豁免系统顶层别名 /var -> private/var、/tmp -> private/tmp、/etc -> private/etc，
+// 其余所有用户可见的父目录符号链接一律拒绝。
+func openNoSymlinkParent(path string, createMissing bool) (*os.Root, string, string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, "", "", err
+	}
+	clean := filepath.Clean(abs)
+	parentDir := filepath.Dir(clean)
+	baseName := filepath.Base(clean)
+	if clean == parentDir {
+		return nil, "", "", fmt.Errorf("unsafe root path %q", path)
+	}
+	root, resolvedDir, err := openNoSymlinkDir(parentDir, createMissing)
+	if err != nil {
+		return nil, "", "", err
+	}
+	return root, baseName, resolvedDir, nil
+}
+
+// openNoSymlinkDir 从卷根逐级打开目录 dir 为 *os.Root，禁止任何路径分量经过符号链接。
+func openNoSymlinkDir(dir string, createMissing bool) (*os.Root, string, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, "", err
+	}
+	clean := filepath.Clean(abs)
+	vol := filepath.VolumeName(clean)
+	rootPath := vol + string(os.PathSeparator)
+	rest := strings.TrimPrefix(clean, rootPath)
+
+	cur, err := os.OpenRoot(rootPath)
+	if err != nil {
+		return nil, "", err
+	}
+	resolved := rootPath
+	if rest == "" {
+		return cur, resolved, nil
+	}
+
+	parts := strings.Split(rest, string(os.PathSeparator))
+	for i, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		if i == 0 && runtime.GOOS == "darwin" && isDarwinRootAlias(part) {
+			next, nextResolved, err := stepNoSymlink(cur, resolved, "private", false)
+			if err != nil {
+				_ = cur.Close()
+				return nil, "", err
+			}
+			_ = cur.Close()
+			cur, resolved = next, nextResolved
+		}
+		next, nextResolved, err := stepNoSymlink(cur, resolved, part, createMissing)
+		if err != nil {
+			_ = cur.Close()
+			return nil, "", err
+		}
+		_ = cur.Close()
+		cur, resolved = next, nextResolved
+	}
+	return cur, resolved, nil
+}
+
+func isDarwinRootAlias(top string) bool {
+	if top != "var" && top != "tmp" && top != "etc" {
+		return false
+	}
+	target, err := os.Readlink("/" + top)
+	return err == nil && target == "private/"+top
+}
+
+func stepNoSymlink(cur *os.Root, resolved, part string, createMissing bool) (*os.Root, string, error) {
+	info, err := cur.Lstat(part)
+	if errors.Is(err, os.ErrNotExist) && createMissing {
+		if mkErr := cur.Mkdir(part, 0700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+			return nil, "", mkErr
+		}
+		info, err = cur.Lstat(part)
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, "", fmt.Errorf("symlink rejected in path: %q", part)
+	}
+	if !info.IsDir() {
+		return nil, "", fmt.Errorf("expected directory in path: %q", part)
+	}
+	next, err := cur.OpenRoot(part)
+	if err != nil {
+		return nil, "", err
+	}
+	return next, filepath.Join(resolved, part), nil
+}
+
+// isCWDOrAncestor 通过 os.SameFile 逐级比对当前工作目录及其全部祖先，
+// 覆盖大小写不敏感文件系统与目录别名场景。
+func isCWDOrAncestor(target string) (bool, error) {
+	clean := filepath.Clean(target)
+	if clean == filepath.Dir(clean) {
+		return true, nil
+	}
+	destInfo, err := os.Lstat(clean)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return false, err
+	}
+	for dir := filepath.Clean(cwd); ; dir = filepath.Dir(dir) {
+		ancInfo, statErr := os.Stat(dir)
+		if statErr == nil && os.SameFile(destInfo, ancInfo) {
+			return true, nil
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+	}
+	return false, nil
+}
+
+// computeManifestDigest 与服务端 agent-context-service 的 ComputeManifestDigest 完全一致。
+func computeManifestDigest(files []api.FileEntry) string {
+	sorted := slices.Clone(files)
+	slices.SortFunc(sorted, func(a, b api.FileEntry) int {
+		return strings.Compare(a.Path, b.Path)
+	})
+	h := sha256.New()
+	for _, file := range sorted {
+		_, _ = fmt.Fprintf(h, "%s\x00%s\x00%d\x00%s\n", file.Path, file.MediaType, file.Size, file.Digest)
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
+}

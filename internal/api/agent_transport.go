@@ -33,13 +33,26 @@ type AgentError struct {
 		RequestID       string `json:"requestId,omitempty"`
 		Details         any    `json:"details,omitempty"`
 	} `json:"data"`
+	parsedEnvelope bool
+}
+
+// IsNotFound 仅在响应为合法业务错误信封（code == 404 且含 not_found reason）时成立；
+// 网关/代理原始 HTML 404、空对象或缺少 reason 的残缺响应不会误判为业务资源不存在。
+func (e *AgentError) IsNotFound() bool {
+	if !e.parsedEnvelope || e.Code != 404 || strings.TrimSpace(e.Data.Reason) == "" {
+		return false
+	}
+	if e.HTTPStatus != 404 && e.HTTPStatus != 200 {
+		return false
+	}
+	return strings.EqualFold(e.Data.Reason, "not_found")
 }
 
 func (e *AgentError) Unwrap() error {
 	switch {
 	case e.Code == 401 || e.Code == authFailedCode || e.HTTPStatus == 401:
 		return ErrAuthFailed
-	case e.Code == 404 || e.HTTPStatus == 404:
+	case e.IsNotFound():
 		return ErrNotFound
 	}
 	return nil
@@ -102,12 +115,16 @@ func safeDetail(v any, clean func(string) string) any {
 
 func checkAgentResponse(status int, raw []byte, headers [][2]string) error {
 	var head struct {
-		Code int `json:"code"`
+		Code *int `json:"code"`
 	}
-	if err := json.Unmarshal(raw, &head); err != nil && status < 400 {
-		return fmt.Errorf("无效的 Agent 响应: %w", err)
+	headErr := json.Unmarshal(raw, &head)
+	if (headErr != nil || head.Code == nil) && status < 400 {
+		if headErr != nil {
+			return fmt.Errorf("无效的 Agent 响应: %w", headErr)
+		}
+		return fmt.Errorf("无效的 Agent 响应: 缺少 code")
 	}
-	if status >= 200 && status < 300 && head.Code == 200 {
+	if status >= 200 && status < 300 && head.Code != nil && *head.Code == 200 {
 		return nil
 	}
 	clean := func(value string) string {
@@ -125,9 +142,12 @@ func checkAgentResponse(status int, raw []byte, headers [][2]string) error {
 		return value
 	}
 	var e AgentError
-	_ = json.Unmarshal(raw, &e)
-	e.Code = head.Code
+	parsed := headErr == nil && head.Code != nil && json.Unmarshal(raw, &e) == nil
+	if head.Code != nil {
+		e.Code = *head.Code
+	}
 	e.HTTPStatus = status
+	e.parsedEnvelope = parsed
 	e.Message = clean(e.Message)
 	e.Data.Reason = clean(e.Data.Reason)
 	e.Data.RequestID = clean(e.Data.RequestID)

@@ -60,14 +60,23 @@ func reconcileSkill(c *api.Client, lock *skillLock, target *manifestTarget, s *s
 	}
 	d.Detail = skillChangeSummary(remote, candidate, preview.Warnings)
 	target.skills[s.key] = key
+	if key != "" {
+		target.verifiedSkills[s.key] = true
+	}
 	if mode != manifestApply {
 		return d, nil
 	}
 
+	if err := lock.checkUnchanged(target.scope, s.key); err != nil {
+		return d, err
+	}
+
 	entry := skillLockEntry{PluginKey: key, Version: req.ExpectedVersion, ManifestDigest: candidate.ManifestDigest}
+	publishedReqID := ""
 	if d.Status != diffUnchanged {
 		req.Source.ExpectedManifestDigest = candidate.ManifestDigest
 		req.RequestID, req.DryRun = agentRequestID(""), false
+		publishedReqID = req.RequestID
 		receipt, err := publishSkill(c, req)
 		if err != nil {
 			return d, err
@@ -75,9 +84,19 @@ func reconcileSkill(c *api.Client, lock *skillLock, target *manifestTarget, s *s
 		entry.PluginKey, entry.Version = receipt.Plugin.Key, receipt.Plugin.Version
 	}
 	if err := lock.remember(target.scope, s.key, entry); err != nil {
-		return d, fmt.Errorf("verified pluginKey=%s version=%d but could not save Skill lock: %w", entry.PluginKey, entry.Version, err)
+		return d, &commandErrorContext{
+			Stage:          "skill_lock_save",
+			ResourceKey:    s.key,
+			RequestID:      publishedReqID,
+			PluginKey:      entry.PluginKey,
+			Version:        entry.Version,
+			ManifestDigest: entry.ManifestDigest,
+			Message:        fmt.Sprintf("verified pluginKey=%s version=%d digest=%s but could not save Skill lock", entry.PluginKey, entry.Version, entry.ManifestDigest),
+			Err:            err,
+		}
 	}
 	target.skills[s.key] = entry.PluginKey
+	target.verifiedSkills[s.key] = true
 	return d, nil
 }
 

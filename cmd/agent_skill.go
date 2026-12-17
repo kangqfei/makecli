@@ -28,13 +28,12 @@ func newAgentSkillCmd() *cobra.Command {
 		if !packageNamePattern.MatchString(name) || len(name) > 64 {
 			name = "my-skill"
 		}
-		if err := os.MkdirAll(dir, 0700); err != nil {
+		root, _, err := openNoSymlinkDir(dir, true)
+		if err != nil {
 			return err
 		}
-		if st, err := os.Lstat(dir); err != nil || !st.IsDir() {
-			return fmt.Errorf("expected a directory, not a symlink")
-		}
-		return writeNewFile(filepath.Join(dir, skillEntry), []byte(fmt.Sprintf("---\nname: %s\ndescription: Describe when to use this skill.\n---\n\n# %s\n\nDescribe the steps and expected result.\n", name, name)))
+		defer func() { _ = root.Close() }()
+		return writeNewFileAt(root, skillEntry, []byte(fmt.Sprintf("---\nname: %s\ndescription: Describe when to use this skill.\n---\n\n# %s\n\nDescribe the steps and expected result.\n", name, name)))
 	}})
 	group.AddCommand(&cobra.Command{Use: "validate <dir>", Short: "Check local package format, paths and upload limits", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		source, files, err := skillSource(args[0])
@@ -181,17 +180,43 @@ func previewSkill(c *api.Client, req api.PluginWrite) (*api.PluginWriteResult, e
 func publishSkill(c *api.Client, req api.PluginWrite) (*api.PluginWriteResult, error) {
 	saved, err := c.WriteSkill(req)
 	if err != nil {
-		return nil, fmt.Errorf("publication requestId=%s: %w", req.RequestID, err)
+		return nil, &commandErrorContext{
+			Stage:       "skill_publish",
+			ResourceKey: req.Key,
+			RequestID:   req.RequestID,
+			Message:     fmt.Sprintf("publication requestId=%s", req.RequestID),
+			Err:         err,
+		}
 	}
 	if !saved.Accepts(api.PluginPackageV1) || !publishedSkill(saved, &req) {
-		return nil, fmt.Errorf("unexpected publication receipt, check skill status %s", req.RequestID)
+		return nil, &commandErrorContext{
+			Stage:       "skill_publish",
+			ResourceKey: req.Key,
+			RequestID:   req.RequestID,
+			Message:     fmt.Sprintf("unexpected publication receipt, check skill status %s", req.RequestID),
+		}
 	}
 	receipt, err := c.SkillStatus(req.AppKey, req.RequestID)
 	if err != nil {
-		return nil, fmt.Errorf("publication submitted, check skill status %s: %w", req.RequestID, err)
+		return nil, &commandErrorContext{
+			Stage:       "skill_readback",
+			ResourceKey: req.Key,
+			RequestID:   req.RequestID,
+			PluginKey:   saved.Plugin.Key,
+			Version:     saved.Plugin.Version,
+			Message:     fmt.Sprintf("publication submitted, check skill status %s", req.RequestID),
+			Err:         err,
+		}
 	}
 	if !receipt.Accepts(api.PluginPackageV1) || !publishedSkill(receipt, &req) || receipt.Plugin.Key != saved.Plugin.Key || receipt.Plugin.Version != saved.Plugin.Version {
-		return nil, fmt.Errorf("skill readback mismatch, check skill status %s", req.RequestID)
+		return nil, &commandErrorContext{
+			Stage:       "skill_readback",
+			ResourceKey: req.Key,
+			RequestID:   req.RequestID,
+			PluginKey:   saved.Plugin.Key,
+			Version:     saved.Plugin.Version,
+			Message:     fmt.Sprintf("skill readback mismatch, check skill status %s", req.RequestID),
+		}
 	}
 	return receipt, nil
 }

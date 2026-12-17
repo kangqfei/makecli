@@ -1,13 +1,15 @@
-# Agent 配置 Wave 1B
+# Agent 与 Skill 声明式 diff / apply 变更说明
 
 ## 行为与协议
 
-- 在原有 YAML 入口处理 Make.AgentSkill 和 Make.Agent，按 App、Entity、Relation、AgentSkill、Agent 的依赖顺序执行。只含旧资源时保持原输出。仅声明 Agent 或 Skill 时跳过实体、关系枚举。
-- 按 YAML 所在目录限制本地文件读取，整批检查绑定凭据后才发起请求。通过 Meta 配对定位实际 Beta 键。Agent 请求沿用公开动作和既有请求头。
-- Skill 复用确定性归档及发布回执。服务端按排序后的文件路径、媒体类型、长度和文件摘要计算 manifestDigest，单 Markdown 更新会先合并保留的文件。因此比较使用只读预检候选。无变化只刷新作用域锁，发布必须核对新请求 ID、版本和摘要。
-- 已有 Agent 只提交漂移标量及声明的单条绑定。每次真实变更沿用上一回执的配置版本。预检使用当前已持久化版本。遇到歧义或 409 停止，不自动重试。
-- 公开 Wave 1A 的 AgentCreate 未定义 dryRun，且禁止额外属性。新 Skill 的候选也没有远端键。因此预检时这两类依赖只报告本地计划，不调用真实创建或使用占位键。示例见 [内嵌操作指南](../internal/skillcontent/agent-management.md)。
+- 复用现有 `makecli diff -f` 与 `makecli apply -f` 入口支持 `Make.AgentSkill` 与 `Make.Agent`，按 `Make.App` → `Make.Entity` → `Make.Relation` → `Make.AgentSkill` → `Make.Agent` 依赖顺序执行；仅含旧资源时保持原行为和输出不变；仅声明 Agent 或 Skill 时跳过 Entity/Relation 枚举。
+- `Make.Agent` 与 `Make.AgentSkill` 的顶层 YAML 字段执行严格白名单校验（仅允许 `type`、`key`、`name`、`appKey`、`properties`，拒绝拼写错误或 null 键回退至本地 `app.yaml`）；相对路径输入逐级拒绝符号链接，并在发起任何网络请求前完成整批明文凭据扫描。
+- 写入前完成全部目标 Beta 应用身份解析与去重（拦截主/Beta 别名指向同一 Agent、或多逻辑 `skillKey` 指向同一远端插件的冲突宣言）；仅从作用域锁文件解析的 `skillKey` 在绑定或 `state: absent` 解绑前均先经远端 `GetPlugin` 核验其类型为 `skill`。
+- `Make.Agent` 创建仅在收到合法 JSON 业务 404 信封（`HTTP 404` + `code == 404` + `data.reason == not_found`）时触发，网关 HTML 404 或残缺错误响应一律停止；已有 Agent 更新按「停用优先 → 标量与绑定变更 → 启用置后」执行，每步串联上一次回执的 `configVersion.id`，绑定失败时不会提前启用 Agent。
+- 作用域锁文件（默认 `.make/agent-skills.lock.json`）为批次内每个待管理键维护独立不可变比较基准，写入时通过内核文件锁（Unix `flock` / Windows `LockFileEx`，进程异常退出自动释放）序列化合并并原子替换，落盘失败时保留已发布 `pluginKey`、`version`、`manifestDigest` 与 `requestId` 供人工恢复。
+- `AgentCreate` 公开契约不支持 `dryRun`，新建 Agent 与尚未发布的同批新 Skill 在 `--dry-run` 下仅输出本地计划，不触发真实创建或使用占位键。示例见 [内嵌操作指南](../internal/skillcontent/agent-management.md)。
 
 ## 验证范围
 
-新增命令测试走进程内 HTTP 传输，对照公开 Wave 1A OpenAPI 校验 Agent 请求。覆盖旧 JSON 和执行顺序、局部管理、显式解绑、版本冲突、路径与明文防护、锁隔离、失败回执和重复应用。沙箱禁止 TCP 监听，全量竞态测试使用仓库外临时 Go overlay 将测试回环连接替换为管道。真实 Gateway 和 PostgreSQL 未在本轮调用。
+- 进程内 HTTP 传输单测对照公开 OpenAPI 契约验证所有声明式请求 Schema 与逐路径请求头白名单。
+- 覆盖混合清单顺序、非业务 404 拦截、顶层字段拼写拦截、跨主/Beta 别名及多逻辑键远端去重、非 Skill 锁映射拒绝解绑、先绑后启顺序、明文凭据零外发、同批次多键交错并发冲突、多进程竞争与 `SIGKILL` 崩溃后锁自动恢复，以及远端发布成功后本地锁写入失败的恢复元数据保留。

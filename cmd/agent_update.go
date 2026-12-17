@@ -3,7 +3,6 @@ package cmd
 
 import (
 	"fmt"
-	"os"
 
 	"github.com/qfeius/makecli/internal/api"
 	"github.com/spf13/cobra"
@@ -41,11 +40,15 @@ func newAgentUpdateCmd() *cobra.Command {
 			req.Description = desc
 		}
 		if changed("prompt-file") {
-			raw, err := os.ReadFile(*file)
+			loaded, err := readPromptFile(*file)
 			if err != nil {
+				return fmt.Errorf("--prompt-file: %w", err)
+			}
+			*prompt = loaded
+		} else if changed("prompt") {
+			if err := validatePromptText("--prompt", *prompt); err != nil {
 				return err
 			}
-			*prompt = string(raw)
 		}
 		if changed("prompt") || *clearPrompt || changed("prompt-file") {
 			req.Prompt = prompt

@@ -9,7 +9,6 @@ package cmd
 
 import (
 	"fmt"
-	"os"
 	"strings"
 
 	"github.com/qfeius/makecli/internal/api"
@@ -96,11 +95,15 @@ func agentCreateRequest(key string, o agentCreateOptions) (api.CreateAgentReques
 		return req, fmt.Errorf("--status must be enabled or disabled")
 	}
 	if o.promptFile != "" {
-		raw, err := os.ReadFile(o.promptFile)
+		prompt, err := readPromptFile(o.promptFile)
 		if err != nil {
 			return req, fmt.Errorf("--prompt-file: %w", err)
 		}
-		req.Prompt = string(raw)
+		req.Prompt = prompt
+	} else if o.prompt != "" {
+		if err := validatePromptText("--prompt", o.prompt); err != nil {
+			return req, err
+		}
 	}
 	if o.pluginsJSON != "" {
 		if err := decodeJSONFlag("plugins-json", o.pluginsJSON, &req.Plugins); err != nil {

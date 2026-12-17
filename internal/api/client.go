@@ -100,15 +100,16 @@ func writeStatusErr(code int, msg string, data json.RawMessage) error {
 
 // Client 封装 Make Meta Service 的 HTTP 调用
 type Client struct {
-	baseURL         string
-	token           string
-	httpClient      *http.Client
-	debug           *debugSink // nil 即关闭
-	dryRun          bool
-	headers         map[string]string
-	appKey          string // 当前调用的应用身份，仅用于请求头
-	appRole         string // 非空时非 Agent 请求带 ?appRole=，选中 App 对里的哪一半（prod / beta）
-	savedCredOrigin string // 非空时限制已保存凭据只能发往该可信源（或 loopback）
+	baseURL            string
+	token              string
+	httpClient         *http.Client
+	debug              *debugSink // nil 即关闭
+	dryRun             bool
+	headers            map[string]string
+	appKey             string // 当前调用的应用身份，仅用于请求头
+	appRole            string // 非空时非 Agent 请求带 ?appRole=，选中 App 对里的哪一半（prod / beta）
+	savedCredOrigin    string // 非空时限制已保存凭据只能发往该可信源
+	savedCredOriginErr error  // 可信源配置畸形时 fail-closed，拒绝发送已保存凭据
 }
 
 // Option 是 Client 的功能选项
@@ -144,9 +145,18 @@ func WithAppRole(role string) Option {
 }
 
 // WithSavedCredentialOrigin 在复用 profile 保存的本地凭据且命令行/环境变量覆写服务端地址时，
-// 限制 Authorization 头仅发往可信源（或本机回环地址），防止恶意参数诱导窃取本机 Token。
+// 限制 Authorization 头仅发往可信源；可信源格式异常时 fail-closed 拒绝外发。
 func WithSavedCredentialOrigin(expectedURL string) Option {
-	return func(c *Client) { c.savedCredOrigin = canonicalOrigin(expectedURL) }
+	return func(c *Client) {
+		origin, err := canonicalOrigin(expectedURL)
+		if err != nil {
+			c.savedCredOrigin = ""
+			c.savedCredOriginErr = fmt.Errorf("invalid trusted credential origin %q: %w", expectedURL, err)
+			return
+		}
+		c.savedCredOrigin = origin
+		c.savedCredOriginErr = nil
+	}
 }
 
 // New 创建新的 API 客户端，30s 超时
@@ -708,7 +718,8 @@ func (c *Client) requestContext(ctx context.Context, method, target, path string
 		[2]string{"X-Log-Id", logID},
 	)
 	agent := strings.HasPrefix(path, "/agent/v1/")
-	if agent {
+	pluginPackageEndpoint := path == "/agent/v1/plugin" || path == "/agent/v1/plugin/file"
+	if pluginPackageEndpoint {
 		headers = append(headers, [2]string{agentCapabilitiesHeader, PluginPackageV1})
 	}
 	if c.dryRun && !agent {
@@ -740,12 +751,15 @@ func (c *Client) requestContext(ctx context.Context, method, target, path string
 	if err != nil {
 		return err
 	}
+	if err := c.validateRequestURL(req.URL); err != nil {
+		return fmt.Errorf("请求失败: %w", err)
+	}
 	for _, h := range headers {
 		req.Header.Set(h[0], h[1])
 	}
 	debug := c.debug.forRequest(agent)
 	if debug != nil {
-		debug.request(debugRequest{Method: method, URL: fullURL, Headers: headers, Body: data})
+		debug.request(debugRequest{Method: method, URL: sanitizeURL(req.URL), Headers: headers, Body: data})
 	}
 
 	resp, err := c.doHTTP(req)
@@ -754,7 +768,12 @@ func (c *Client) requestContext(ctx context.Context, method, target, path string
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	raw, err := readResponse(resp.Body)
+	var raw []byte
+	if agent {
+		raw, err = readResponse(resp.Body)
+	} else {
+		raw, err = io.ReadAll(resp.Body)
+	}
 	if err != nil {
 		return fmt.Errorf("读取响应失败: %w", err)
 	}

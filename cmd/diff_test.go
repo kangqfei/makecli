@@ -54,7 +54,12 @@ func TestRunDiff(t *testing.T) {
 		defer srv.Close()
 		t.Setenv("HOME", t.TempDir())
 		saveDiffToken(t)
-		MetaServerURL = srv.URL
+		if err := config.SaveConfig(config.Config{
+			"default": config.ConfigProfile{MetaServerURL: srv.URL},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		stubMetaServer(t, "")
 		dir := writeDiffYAML(t, entityYAML("Task", "myapp", "title", "Make.Field.Text"))
 
 		err := runDiff(dir, outputTable, 2)
@@ -90,7 +95,12 @@ func TestRunDiffExitContract(t *testing.T) {
 		t.Cleanup(srv.Close)
 		t.Setenv("HOME", t.TempDir())
 		saveDiffToken(t)
-		MetaServerURL = srv.URL
+		if err := config.SaveConfig(config.Config{
+			"default": config.ConfigProfile{MetaServerURL: srv.URL},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		stubMetaServer(t, "")
 		return writeDiffYAML(t, entityYAML("Task", "myapp", "title", "Make.Field.Text"))
 	}
 

@@ -45,7 +45,7 @@ func TestRunPullCurrentProject(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-	if p.cloneURL != "https://repo.example/org/myapp_beta_.git" || p.token == "" {
+	if !strings.HasSuffix(p.cloneURL, "/org/myapp_beta_.git") || p.token == "" {
 		t.Fatalf("wrong repository or missing credentials: %s", p.cloneURL)
 	}
 	if !strings.Contains(out, "Pulled 'myapp' from beta") {

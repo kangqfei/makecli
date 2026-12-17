@@ -77,7 +77,8 @@ func gitCommitAll(t *testing.T) {
 // newMockRepoServer 启动返回双环境仓库响应的代码仓库服务 mock
 func newMockRepoServer(t *testing.T) *httptest.Server {
 	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			AppKey string `json:"appKey"`
 		}
@@ -88,7 +89,7 @@ func newMockRepoServer(t *testing.T) *httptest.Server {
 			"data": map[string]any{
 				"appKey": body.AppKey, "type": "Make.Code.Repository",
 				"properties": map[string]any{
-					"env": map[string]any{"repository": map[string]any{"cloneUrl": "https://repo.example/org/" + body.AppKey + ".git"}},
+					"env": map[string]any{"repository": map[string]any{"cloneUrl": srv.URL + "/org/" + body.AppKey + ".git"}},
 				},
 			},
 		})
@@ -157,7 +158,7 @@ func TestRunDeploy(t *testing.T) {
 			}
 		})
 
-		if p.cloneURL != "https://repo.example/org/myapp_beta_.git" {
+		if !strings.HasSuffix(p.cloneURL, "/org/myapp_beta_.git") {
 			t.Errorf("clone url = %q, want the beta pair app repo", p.cloneURL)
 		}
 		if p.force {
@@ -411,7 +412,7 @@ func TestDeployTargetsBeta(t *testing.T) {
 		}
 	})
 
-	if p.cloneURL != "https://repo.example/org/myapp_beta_.git" {
+	if !strings.HasSuffix(p.cloneURL, "/org/myapp_beta_.git") {
 		t.Errorf("deploy target = %q, want the beta pair app repo", p.cloneURL)
 	}
 	if !strings.Contains(out, "Pushed 'myapp' to beta") || strings.Contains(out, "Deployed") {
@@ -1310,7 +1311,8 @@ func newMetaWithRole(t *testing.T, role, pair string) *httptest.Server {
 // newCapturingRepoServer 答仓库地址并把请求体里的 appKey 抓到 *got
 func newCapturingRepoServer(t *testing.T, got *string) *httptest.Server {
 	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			AppKey string `json:"appKey"`
 		}
@@ -1320,7 +1322,7 @@ func newCapturingRepoServer(t *testing.T, got *string) *httptest.Server {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"code": 200, "msg": "ok",
 			"data": map[string]any{"properties": map[string]any{"env": map[string]any{
-				"repository": map[string]any{"cloneUrl": "https://repo.example/" + body.AppKey + ".git"},
+				"repository": map[string]any{"cloneUrl": srv.URL + "/" + body.AppKey + ".git"},
 			}}},
 		})
 	}))

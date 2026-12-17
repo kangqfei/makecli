@@ -144,7 +144,8 @@ func prepareAgentBatch(resources []ResourceManifest, path, lockFile string, dryR
 type manifestTarget struct {
 	beta, scope string
 	// 空值表示同批新 Skill 尚无远端 key。只允许在 diff 或预检计划中使用。
-	skills map[string]string
+	skills         map[string]string
+	verifiedSkills map[string]bool
 }
 
 func resolveManifestTarget(c *api.Client, endpoint clientEndpoint, app string, lock *skillLock) (*manifestTarget, error) {
@@ -163,7 +164,7 @@ func resolveManifestTarget(c *api.Client, endpoint clientEndpoint, app string, l
 	if meta.Role() != api.RoleBeta && beta == app || strings.TrimSpace(beta) != beta || validAgentAppKey(beta) != nil {
 		return nil, fmt.Errorf("invalid beta pairing for %q", app)
 	}
-	target := &manifestTarget{beta: beta, skills: make(map[string]string)}
+	target := &manifestTarget{beta: beta, skills: make(map[string]string), verifiedSkills: make(map[string]bool)}
 	if lock != nil {
 		target.scope, err = skillScope(c, endpoint, meta, beta)
 		if err != nil {
@@ -176,7 +177,7 @@ func resolveManifestTarget(c *api.Client, endpoint clientEndpoint, app string, l
 	return target, nil
 }
 
-// 比较只累加结果，预检仅执行契约支持的 dryRun。真实应用依次发布 Skill 再解析绑定。
+// 比较只累加结果，预检仅执行契约支持的 dryRun。真实应用前先完成全部远端目标解析与去重，再依次发布 Skill 并解析绑定。
 func (b *agentBatch) reconcile(c *api.Client, endpoint clientEndpoint, result *DiffResult, dryRun bool) error {
 	mode := manifestApply
 	if result != nil {
@@ -184,39 +185,86 @@ func (b *agentBatch) reconcile(c *api.Client, endpoint clientEndpoint, result *D
 	} else if dryRun {
 		mode = manifestPreview
 	}
-	targets := make(map[string]*manifestTarget)
+	targetsByApp := make(map[string]*manifestTarget)
+	targetsByBeta := make(map[string]*manifestTarget)
 	resolve := func(app string) (*manifestTarget, error) {
-		if t := targets[app]; t != nil {
+		if t := targetsByApp[app]; t != nil {
 			return t, nil
 		}
 		t, err := resolveManifestTarget(c, endpoint, app, b.lock)
 		if err != nil {
 			return nil, err
 		}
-		targets[app] = t
+		if existing := targetsByBeta[t.beta]; existing != nil {
+			targetsByApp[app] = existing
+			return existing, nil
+		}
+		targetsByApp[app] = t
+		targetsByBeta[t.beta] = t
 		return t, nil
 	}
+
+	// 写入前完成全部目标 Beta 身份解析，并对实际远端对象统一去重。
+	skillTargets := make([]*manifestTarget, len(b.skills))
+	seenSkillLogical := make(map[[2]string]bool, len(b.skills))
+	seenSkillRemote := make(map[[2]string]string, len(b.skills))
 	for i := range b.skills {
 		s := &b.skills[i]
 		target, err := resolve(s.app)
 		if err != nil {
 			return err
 		}
-		d, err := reconcileSkill(c, b.lock, target, s, mode)
-		if err != nil {
-			return fmt.Errorf("Make.AgentSkill %q: %w", s.key, err)
+		skillTargets[i] = target
+		logicalID := [2]string{target.beta, s.key}
+		if seenSkillLogical[logicalID] {
+			return fmt.Errorf("duplicate Make.AgentSkill %q targeting beta app %q", s.key, target.beta)
 		}
-		reportManifest(result, agentSkillType, s.app, d, dryRun)
+		seenSkillLogical[logicalID] = true
+		if remoteKey := firstNonEmpty(s.pluginKey, target.skills[s.key]); remoteKey != "" {
+			remoteID := [2]string{target.beta, remoteKey}
+			if prev, exists := seenSkillRemote[remoteID]; exists {
+				return fmt.Errorf("duplicate Make.AgentSkill remote target %q in beta app %q (declared by %q and %q)", remoteKey, target.beta, prev, s.key)
+			}
+			seenSkillRemote[remoteID] = s.key
+		}
 	}
+	agentTargets := make([]*manifestTarget, len(b.agents))
+	seenAgentRemote := make(map[[2]string]bool, len(b.agents))
 	for i := range b.agents {
 		a := &b.agents[i]
 		target, err := resolve(a.app)
 		if err != nil {
 			return err
 		}
-		d, err := reconcileAgent(c, target, a, mode)
+		agentTargets[i] = target
+		remoteID := [2]string{target.beta, a.key}
+		if seenAgentRemote[remoteID] {
+			return fmt.Errorf("duplicate Make.Agent %q targeting beta app %q", a.key, target.beta)
+		}
+		seenAgentRemote[remoteID] = true
+	}
+
+	for i := range b.skills {
+		s := &b.skills[i]
+		d, err := reconcileSkill(c, b.lock, skillTargets[i], s, mode)
 		if err != nil {
-			return fmt.Errorf("Make.Agent %q: %w", a.key, err)
+			return &commandErrorContext{
+				ResourceKey: s.key,
+				Message:     fmt.Sprintf("Make.AgentSkill %q", s.key),
+				Err:         err,
+			}
+		}
+		reportManifest(result, agentSkillType, s.app, d, dryRun)
+	}
+	for i := range b.agents {
+		a := &b.agents[i]
+		d, err := reconcileAgent(c, agentTargets[i], a, mode)
+		if err != nil {
+			return &commandErrorContext{
+				ResourceKey: a.key,
+				Message:     fmt.Sprintf("Make.Agent %q", a.key),
+				Err:         err,
+			}
 		}
 		reportManifest(result, agentType, a.app, d, dryRun)
 	}

@@ -545,7 +545,8 @@ func stubRepoServer(t *testing.T, url string) {
 	t.Setenv(EnvRepoServerURL, url)
 }
 
-// saveDefaultToken 在当前 HOME 下写入 default profile 的测试 JWT
+// saveDefaultToken 在当前 HOME 下写入 default profile 的测试 JWT，
+// 并同时通过环境变量提供显式测试凭据，使测试用 httptest 回环地址在严格保存凭据源校验下显式生效。
 func saveDefaultToken(t *testing.T) {
 	t.Helper()
 	// 合法 JWT 格式（三段 base64url），validateJWT 校验通过
@@ -555,4 +556,5 @@ func saveDefaultToken(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv(EnvAccessToken, fakeToken)
 }

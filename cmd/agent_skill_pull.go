@@ -1,4 +1,4 @@
-// 验证完整清单后下载到同一文件系统的临时目录，再替换目标。
+// 验证完整包清单摘要与逐文件哈希后，在同文件系统无符号链接父目录下暂存并原子替换目标。
 package cmd
 
 import (
@@ -33,14 +33,24 @@ func skillPullCommand() *cobra.Command {
 		if p.Type != "skill" || p.Package == nil {
 			return fmt.Errorf("missing Skill package")
 		}
-		return installSkill(*out, *force, p.Package.Files, func(path string) (*api.PluginFile, error) { return c.GetPluginFile(app, p.Key, p.Version, path) })
+		return installSkill(*out, *force, p.Package, func(path string) (*api.PluginFile, error) { return c.GetPluginFile(app, p.Key, p.Version, path) })
 	}
 	return cmd
 }
 
-func installSkill(out string, force bool, files []api.FileEntry, fetch func(string) (*api.PluginFile, error)) error {
+func installSkill(out string, force bool, pkg *api.PluginPackage, fetch func(string) (*api.PluginFile, error)) error {
+	if pkg == nil || !digestPattern.MatchString(pkg.ManifestDigest) {
+		return fmt.Errorf("missing or invalid Skill package manifest digest")
+	}
+	entryPath := pkg.EntryPath
+	if entryPath == "" {
+		entryPath = skillEntry
+	}
+	if entryPath != skillEntry {
+		return fmt.Errorf("unsupported Skill entryPath %q", entryPath)
+	}
 	var limits packageLimits
-	for _, f := range files {
+	for _, f := range pkg.Files {
 		if err := limits.add(f.Path, f.Size); err != nil {
 			return err
 		}
@@ -51,34 +61,39 @@ func installSkill(out string, force bool, files []api.FileEntry, fetch func(stri
 	if !limits.entry {
 		return fmt.Errorf("missing root SKILL.md")
 	}
-	dest, err := filepath.Abs(out)
+	if got := computeManifestDigest(pkg.Files); got != pkg.ManifestDigest {
+		return fmt.Errorf("skill manifest digest mismatch (expected %s, computed %s)", pkg.ManifestDigest, got)
+	}
+
+	rawDest, err := filepath.Abs(out)
 	if err != nil {
 		return err
 	}
-	cwd, err := os.Getwd()
-	if err != nil {
-		return err
-	}
-	if dest == filepath.Dir(dest) || cwd == dest || strings.HasPrefix(cwd, dest+string(os.PathSeparator)) || strings.EqualFold(filepath.Base(dest), ".git") {
+	if rawDest == filepath.Dir(rawDest) || strings.EqualFold(filepath.Base(rawDest), ".git") {
 		return fmt.Errorf("unsafe output directory")
 	}
-	if err := os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
-		return err
-	}
-	parent, err := filepath.EvalSymlinks(filepath.Dir(dest))
+	// 逐级检查父路径拒绝符号链接，并在固定父目录句柄上创建缺失的中间目录。
+	parentRoot, baseName, resolvedParent, err := openNoSymlinkParent(rawDest, true)
 	if err != nil {
 		return err
 	}
-	dest = filepath.Join(parent, filepath.Base(dest))
-	if cwd == dest || strings.HasPrefix(cwd, dest+string(os.PathSeparator)) {
+	defer func() { _ = parentRoot.Close() }()
+	dest := filepath.Join(resolvedParent, baseName)
+
+	blocked, err := isCWDOrAncestor(dest)
+	if err != nil {
+		return err
+	}
+	if blocked {
 		return fmt.Errorf("cannot replace working directory or its ancestors")
 	}
-	info, err := os.Lstat(dest)
+
+	info, err := parentRoot.Lstat(baseName)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if info != nil {
-		if !info.IsDir() {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 			return fmt.Errorf("--out must be a directory, symlinks forbidden")
 		}
 		entries, err := os.ReadDir(dest)
@@ -89,12 +104,21 @@ func installSkill(out string, force bool, files []api.FileEntry, fetch func(stri
 			return fmt.Errorf("destination not empty, use --force")
 		}
 	}
-	tmp, err := os.MkdirTemp(filepath.Dir(dest), ".skill-stage-*")
+
+	tmp, err := os.MkdirTemp(resolvedParent, ".skill-stage-*")
 	if err != nil {
 		return err
 	}
 	defer func() { _ = os.RemoveAll(tmp) }()
-	for _, entry := range files {
+
+	stageRoot, err := os.OpenRoot(tmp)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stageRoot.Close() }()
+
+	verified := make([]api.FileEntry, 0, len(pkg.Files))
+	for _, entry := range pkg.Files {
 		file, err := fetch(entry.Path)
 		if err != nil {
 			return err
@@ -102,22 +126,31 @@ func installSkill(out string, force bool, files []api.FileEntry, fetch func(stri
 		if file.Path != entry.Path || file.Size != entry.Size || file.Digest != entry.Digest {
 			return fmt.Errorf("manifest mismatch: %q", entry.Path)
 		}
+		if entry.MediaType != "" && file.MediaType != "" && file.MediaType != entry.MediaType {
+			return fmt.Errorf("mediaType mismatch: %q", entry.Path)
+		}
 		data, err := decodePluginFile(file)
 		if err != nil {
 			return err
 		}
-		path := filepath.Join(tmp, filepath.FromSlash(entry.Path))
-		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		if entry.Path == entryPath {
+			if err := validateMarkdownStructure(data); err != nil {
+				return fmt.Errorf("downloaded %s failed validation: %w", entryPath, err)
+			}
+		}
+		if err := writeStagedFile(stageRoot, entry.Path, data); err != nil {
 			return err
 		}
-		if err := writeNewFile(path, data); err != nil {
-			return err
-		}
+		verified = append(verified, entry)
 	}
+	if computeManifestDigest(verified) != pkg.ManifestDigest {
+		return fmt.Errorf("downloaded Skill manifest digest mismatch")
+	}
+
 	if info == nil {
 		return os.Rename(tmp, dest)
 	}
-	current, err := os.Lstat(dest)
+	current, err := parentRoot.Lstat(baseName)
 	if err != nil || !os.SameFile(info, current) {
 		return fmt.Errorf("destination changed during download")
 	}
@@ -128,4 +161,27 @@ func installSkill(out string, force bool, files []api.FileEntry, fetch func(stri
 		}
 	}
 	return swapSkillDir(tmp, dest)
+}
+
+func writeStagedFile(stageRoot *os.Root, slashPath string, data []byte) error {
+	parts := strings.Split(slashPath, "/")
+	cur := stageRoot
+	var opened []*os.Root
+	defer func() {
+		for i := len(opened) - 1; i >= 0; i-- {
+			_ = opened[i].Close()
+		}
+	}()
+	for _, dirPart := range parts[:len(parts)-1] {
+		if err := cur.Mkdir(dirPart, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		next, err := cur.OpenRoot(dirPart)
+		if err != nil {
+			return err
+		}
+		opened = append(opened, next)
+		cur = next
+	}
+	return writeNewFileAt(cur, parts[len(parts)-1], data)
 }

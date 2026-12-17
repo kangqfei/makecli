@@ -132,6 +132,9 @@ func (c *Client) OCR(filename string, content io.Reader, opts OCROptions) (map[s
 	if err != nil {
 		return nil, err
 	}
+	if err := c.validateRequestURL(req.URL); err != nil {
+		return nil, fmt.Errorf("请求失败: %w", err)
+	}
 	for _, h := range headers {
 		req.Header.Set(h[0], h[1])
 	}
@@ -144,7 +147,7 @@ func (c *Client) OCR(filename string, content io.Reader, opts OCROptions) (map[s
 		if opts.VerifyVAT != nil {
 			form = append(form, [2]string{"verify_vat", strconv.FormatBool(*opts.VerifyVAT)})
 		}
-		debug.request(debugRequest{Method: http.MethodPost, URL: endpoint, Headers: headers, Form: form})
+		debug.request(debugRequest{Method: http.MethodPost, URL: sanitizeURL(req.URL), Headers: headers, Form: form})
 	}
 
 	resp, err := c.doHTTP(req)
@@ -153,7 +156,7 @@ func (c *Client) OCR(filename string, content io.Reader, opts OCROptions) (map[s
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	raw, err := readResponse(resp.Body)
+	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("读取响应失败: %w", err)
 	}

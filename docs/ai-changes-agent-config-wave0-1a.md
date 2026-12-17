@@ -1,24 +1,31 @@
-# Agent 配置 Wave 0 与 Wave 1A
+# Agent 配置与 Skill 管理变更说明
 
-## 范围
+## 功能范围
 
-- 统一控制面实际应用解析、请求级能力协商、16 MiB 响应读取上限和结构化错误。普通调试隐藏凭据头，Agent 额外隐藏请求与响应正文。
-- 修正创建与列表协议，添加按字段更新、版本前置条件、只读检查和移除只读字段的导出。单绑定删除使用标准 DeleteResource。渠道投影只展示状态。
-- 应用 Skill 目录包先检查路径、入口、文件及归档上限。发布先预检，验证能力回显与候选摘要，再确认提交并按请求 ID 回读。下载先校验，再同文件系统替换。macOS、Linux 优先使用目录交换，文件系统不支持时及其他平台使用可回滚的重命名。
-- 内置操作说明由 `internal/skillcontent` 提供。未调整平台技能子模块版本，未引入内网依赖，未修改应用 promote 或本地聊天路径。
+- **控制面传输与安全边界**：统一 Agent 控制面的实际环境 `appKey` 解析、Agent 接口 16 MiB 响应上限（不影响既有 Meta/Data/Integration 大响应）及结构化错误脱敏；`--debug` 隐藏所有凭据头并在 Agent 路径隐藏请求与响应正文；`configure verify`、Repo API、Git 推送/拉取与常规请求共享可信源与禁止自动重定向守卫。
+- **协议对齐**：严格使用 `MakeService.CreateResource / GetResource / ListResources / UpdateResource / DeleteResource / StatusResource` 六个标准动作；仅在 OpenAPI 声明了能力协商的 `/agent/v1/plugin` 与 `/agent/v1/plugin/file` 携带 `X-Make-Agent-Capabilities: plugin-package-v1`，`/agent`、`/agent/plugin-binding`、`/model`、`/runtime` 零新增请求头，且所有 Agent 请求不继承 `X-Dry-Run` 与 `?appRole=`。
+- **Agent 命令式管理**：支持按字段增量更新、基于 `configVersion.id` 的乐观锁前置条件、只读检查（`agent doctor`）、移除只读及敏感字段的配置导出（`agent export`）、单绑定增删改启停核验（`agent binding`）与渠道状态只读查看（`agent channel`）。
+- **应用级 Skill 生命周期**：本地打包前逐级拒绝父目录与包内符号链接、统一扫描明文凭据并校验路径/入口/单文件/整包与压缩率上限；发布先走只读预检并核验能力回显与候选摘要，确认提交后按 `requestId` 回读核验；下载先核验整包 `manifestDigest`、入口文件及逐文件 SHA-256，再于同文件系统暂存并原子替换（macOS/Linux 优先使用目录交换，不支持时降级为可回滚重命名，并用 `os.SameFile` 禁止覆盖当前工作目录或其祖先）。
+- **内置操作指南**：由 `internal/skillcontent` 提供。未调整 `skills` 子模块指针，未引入私有 Go 模块依赖，未改动应用 `promote` 或本地聊天路径。
 
-## 交叉评审修复
+## 与旧版 Agent 命令的行为与输出变化
 
-- CLI-M1、CLI-m2：Agent 请求不继承 `WithAppRole`，模型和运行服务目录复用统一状态检查和结构化错误。双份契约覆盖无查询参数，混合调用检查 Meta 和代码仓库仍携带角色。
-- CLI-M2：允许无变化更新返回原版本，创建仍要求正版本。发布及状态回读都检查版本、请求 ID、插件身份和摘要。
-- CLI-M3：保留普通字段校验消息，过滤凭据赋值、Bearer、长 Base64、JWT 和私钥。回归检查消息、原因和结构化明细。
-- CLI-M4：按插件读取后修改绑定、停用 WebChat 时带配置版本。Agent 和 WebChat 启停支持显式版本、预检和请求 ID。覆盖缺少版本时禁止写入及显式版本优先。
-- CLI-M5：注入不支持目录交换的系统错误，验证降级及权限错误透传。模拟安装失败并回读旧文件验证回滚。降级期间目标路径可能短暂不存在。
-- CLI-M6：先应用排除与忽略规则，再拒绝会入包的符号链接。测试覆盖反向规则重新包含文件。
-- CLI-m1：帮助和 README 统一使用 `agent info <agentKey> --app <appKey>`，测试逐条解析并执行帮助示例。
+以下变化随新版 Agent 控制面协议引入，脚本调用方升级时需同步适配：
 
-## 验证边界
+- `agent plugin list` 现需要通过 `--app` 或本地工程上下文指定所属应用作用域。
+- `agent list` 表格列将 `MODEL` 调整为 `VERSION`；Agent JSON 不再包含顶层 `modelKey`，模型配置统一由 `make_model` 插件绑定表达。
+- 插件目录响应结构切换为新版应用级插件投影（不再包含旧版 `capabilities` 字段）。
+- `agent create` 不再强制指定默认 runtime，默认由服务端根据应用选择。
 
-`internal/api/agent_contract_test.go` 使用公开 master 和 Wave 1A 快照。两版共同操作验证双份 Schema，新绑定、包结构、文件路由和新增字段按 Wave 1A 验证。命令测试用进程内 HTTP 传输检查真实序列化、应用选择、冲突、回读、只读与落盘保护。测试使用虚构数据，不代表服务端已部署或通过 Dev 验收。
+## 关键修复与加固
 
-完整检查使用 `make vet && make test`、`golangci-lint run ./...`、`go test -race ./...` 和根包编译。依赖仓库钉住的 skills 子模块及本机回环监听权限。
+- Agent 请求与既有 Meta/Data/Repo 彻底隔离 `appRole` 与 `X-Dry-Run`；目录接口（`model`/`runtime`）统一使用结构化错误和凭据脱敏。
+- 允许无内容变化更新沿用原版本，创建仍要求正版本号；发布及状态回读同时核验 `requestId`、插件身份、版本与 `manifestDigest`。
+- 保留字段校验可读错误消息，同时在错误消息、reason 与结构化 details 中过滤 Bearer、凭据赋值、长 Base64、JWT 与私钥块；JSON 错误输出保留 `stage`、`resourceKey`、`requestId`、`pluginKey`、`version` 以便发布或落盘异常时恢复排查。
+- 统一命令式（`--prompt`、`--prompt-file`、`--config-json`、`--plugins-json`、`skill push`）与声明式输入的明文凭据前置检查及有界常规文件读取。
+
+## 验证范围
+
+- `internal/api/agent_contract_test.go` 基于公开契约快照校验全部公开动作的请求/响应 Schema 与逐路径请求头白名单。
+- 传输与命令单测覆盖跨源/回环凭据覆写拦截、`configure verify`、Repo/Git `cloneUrl` 校验、同源跨路径重定向拒绝、大响应兼容性、路径符号链接拒绝、明文凭据零外发、目录交换降级回滚以及帮助示例解析。
+- 常规校验命令：`go vet ./...`、`go test -race -count=1 ./...`、`golangci-lint run ./...`。

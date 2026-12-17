@@ -258,6 +258,18 @@ func newClientFromProfile(extra ...api.Option) (*api.Client, error) {
 // 与请求共享一次配置解析，避免锁文件和实际请求选择不同的环境。
 type clientEndpoint struct{ context, server, tenant string }
 
+// buildProfileClient 是 Meta / Repo / configure verify 共用的安全客户端构造函数：
+// 当凭据来自本地保存的 credentials 文件且服务端地址被命令行或环境变量覆写时，强制绑定预期可信源（fail-closed）。
+func buildProfileClient(rawServer, expectedServer, token, tokenSource string, overridden bool, headers map[string]string, extra ...api.Option) *api.Client {
+	server := withGateway(rawServer)
+	opts := []api.Option{debugOption(), api.WithHeaders(headers)}
+	if overridden && tokenSource == tokenSourceCredentials {
+		opts = append(opts, api.WithSavedCredentialOrigin(expectedServer))
+	}
+	opts = append(opts, extra...)
+	return api.New(server, token, opts...)
+}
+
 func profileClient(extra ...api.Option) (*api.Client, clientEndpoint, error) {
 	token, cp, headers, err := resolveProfile()
 	if err != nil {
@@ -270,13 +282,8 @@ func profileClient(extra ...api.Option) (*api.Client, clientEndpoint, error) {
 	rawServer := metaServerURL(cp, c)
 	expectedServer := firstNonEmpty(cp.MetaServerURL, c.MetaServerURL)
 	overridden := MetaServerURL != "" || os.Getenv(EnvMetaServerURL) != ""
-	server := withGateway(rawServer)
-	opts := []api.Option{debugOption(), api.WithHeaders(headers)}
-	if overridden && accessTokenSource() == tokenSourceCredentials && expectedServer != "" {
-		opts = append(opts, api.WithSavedCredentialOrigin(expectedServer))
-	}
-	opts = append(opts, extra...)
-	return api.New(server, token, opts...), clientEndpoint{name, server, cp.XTenantID}, nil
+	client := buildProfileClient(rawServer, expectedServer, token, accessTokenSource(), overridden, headers, extra...)
+	return client, clientEndpoint{name, withGateway(rawServer), cp.XTenantID}, nil
 }
 
 // debugOption 把全局 --debug 与被调命令的 --output 合成 api 的调试选项：
@@ -290,16 +297,19 @@ func debugOption() api.Option {
 }
 
 // newRepoClientFromProfile 构建指向代码仓库服务（make-repo）的 API 客户端。
-// 额外返回裸 token，供 deploy 的 git push HTTP Basic 认证使用。
-func newRepoClientFromProfile() (*api.Client, string, error) {
+// 额外返回裸 token 与已解析的仓库服务基址，供 deploy/clone 校验 cloneUrl 并进行 git HTTP Basic 认证。
+func newRepoClientFromProfile() (*api.Client, string, string, error) {
 	token, cp, headers, err := resolveProfile()
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 	_, c, err := resolveContext()
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
-	server := withGateway(repoServerURL(cp, c))
-	return api.New(server, token, debugOption(), api.WithHeaders(headers)), token, nil
+	rawServer := repoServerURL(cp, c)
+	expectedServer := firstNonEmpty(cp.RepoServerURL, c.RepoServerURL)
+	overridden := os.Getenv(EnvRepoServerURL) != ""
+	client := buildProfileClient(rawServer, expectedServer, token, accessTokenSource(), overridden, headers)
+	return client, token, rawServer, nil
 }

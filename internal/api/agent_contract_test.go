@@ -99,8 +99,31 @@ func TestAgentPublicContracts(t *testing.T) {
 				if r.URL.RawQuery != "" {
 					t.Fatalf("%s %s: unexpected query %q", path, action, r.URL.RawQuery)
 				}
-				if r.Method != "POST" || r.Header.Get("Content-Type") != "application/json" || r.Header.Get("Authorization") != "Bearer private-test-token" || r.Header.Get("X-Dry-Run") != "" || r.Header.Get(agentCapabilitiesHeader) != PluginPackageV1 {
+				if r.Method != "POST" || r.Header.Get("Content-Type") != "application/json" || r.Header.Get("Authorization") != "Bearer private-test-token" || r.Header.Get("X-Dry-Run") != "" {
 					t.Fatal("unexpected protocol headers")
+				}
+				wantCap := ""
+				if path == "/plugin" || path == "/plugin/file" {
+					wantCap = PluginPackageV1
+				}
+				if gotCap := r.Header.Get(agentCapabilitiesHeader); gotCap != wantCap {
+					t.Fatalf("%s %s: %s = %q, want %q", path, action, agentCapabilitiesHeader, gotCap, wantCap)
+				}
+				for k := range r.Header {
+					allowed := []string{"Content-Type", "Authorization", "X-Make-Target", "X-Make-Source", "X-Make-App-Key", "Traceparent", "X-Log-Id"}
+					if wantCap != "" {
+						allowed = append(allowed, agentCapabilitiesHeader)
+					}
+					found := false
+					for _, a := range allowed {
+						if strings.EqualFold(k, a) {
+							found = true
+							break
+						}
+					}
+					if !found {
+						t.Fatalf("%s %s: unexpected header %q", path, action, k)
+					}
 				}
 				raw, err := io.ReadAll(r.Body)
 				if err != nil {

@@ -15,23 +15,25 @@ type bindingChange struct {
 }
 
 type agentPlan struct {
-	update   api.UpdateAgentRequest
-	scalars  []string
-	bindings []bindingChange
-	actions  []string
+	update     api.UpdateAgentRequest
+	scalars    []string
+	bindings   []bindingChange
+	postEnable *string
+	actions    []string
 }
 
 func reconcileAgent(c *api.Client, target *manifestTarget, a *agentManifest, mode manifestMode) (AgentDiff, error) {
 	d := AgentDiff{Key: a.key, Status: diffUnchanged}
-	plugins, pending, err := resolveManifestBindings(a, target)
+	plugins, pending, err := resolveManifestBindings(c, a, target)
 	if err != nil {
 		return d, err
 	}
 	current, err := c.GetAgent(a.key, target.beta)
 	if err != nil {
-		// 只允许真实 404 触发创建，不能把 200 空对象、网络错误或 403 当成不存在。
+		// 只允许完整解析且 HTTP/code/reason 一致的真实业务 404 触发创建，
+		// 禁止把网关 HTML 404、空 JSON、200 空对象或 403 当成资源不存在。
 		var remote *api.AgentError
-		if !errors.As(err, &remote) || !errors.Is(err, api.ErrNotFound) {
+		if !errors.As(err, &remote) || !remote.IsNotFound() || remote.HTTPStatus != 404 {
 			return d, err
 		}
 		req, err := createFromManifest(a, target.beta, plugins)
@@ -67,7 +69,7 @@ func reconcileAgent(c *api.Client, target *manifestTarget, a *agentManifest, mod
 	return d, err
 }
 
-func resolveManifestBindings(a *agentManifest, target *manifestTarget) ([]manifestBinding, []string, error) {
+func resolveManifestBindings(c *api.Client, a *agentManifest, target *manifestTarget) ([]manifestBinding, []string, error) {
 	var plugins []manifestBinding
 	var pending []string
 	seen := make(map[string]bool)
@@ -83,6 +85,17 @@ func resolveManifestBindings(a *agentManifest, target *manifestTarget) ([]manife
 					pending = append(pending, "bind "+p.SkillKey+" (local plan only: awaiting Skill publication)")
 				}
 				continue
+			}
+			// 仅从锁文件解析出的 skillKey 必须先核验远端资源类型确实为 skill，防止误绑或误解绑普通/渠道插件。
+			if !target.verifiedSkills[p.SkillKey] {
+				remote, err := c.GetPlugin(target.beta, key, 0)
+				if err != nil {
+					return nil, nil, fmt.Errorf("verify skillKey %q mapping %q: %w", p.SkillKey, key, err)
+				}
+				if remote.Type != "skill" {
+					return nil, nil, fmt.Errorf("skillKey %q lock mapping %q points to non-skill plugin type %q", p.SkillKey, key, remote.Type)
+				}
+				target.verifiedSkills[p.SkillKey] = true
 			}
 			p.PluginKey = key
 		}
@@ -147,10 +160,8 @@ func planAgentUpdate(a *agentManifest, current *api.Agent, plugins []manifestBin
 	req.Description = field("description", a.Description, current.Description)
 	req.Prompt = field("prompt", a.Prompt, current.Prompt)
 	req.RuntimeKey = field("runtimeKey", a.RuntimeKey, current.RuntimeKey)
-	req.Status = field("status", a.Status, current.Status)
-	if len(plan.scalars) > 0 {
-		plan.actions = append(plan.actions, "update "+strings.Join(plan.scalars, "/"))
-	}
+
+	var bindingActions []string
 	if a.Model != nil {
 		b, err := uniqueBinding(current, "make_model")
 		if err != nil {
@@ -168,13 +179,34 @@ func planAgentUpdate(a *agentManifest, current *api.Agent, plugins []manifestBin
 			patch := api.BindingPatch{Config: &cfg}
 			patch.BindingID = b.ID
 			plan.bindings = append(plan.bindings, bindingChange{patch: patch})
-			plan.actions = append(plan.actions, "update model")
+			bindingActions = append(bindingActions, "update model")
 		}
 	}
 	for i := range plugins {
+		before := len(plan.actions)
 		if err := plan.addBinding(current, &plugins[i]); err != nil {
 			return nil, err
 		}
+		if len(plan.actions) > before {
+			bindingActions = append(bindingActions, plan.actions[before:]...)
+			plan.actions = plan.actions[:before]
+		}
+	}
+
+	// 停用操作优先随标量先行执行；启用操作若有绑定变更，延后至全部绑定成功后再执行，防止绑定失败留下已启用的旧配置。
+	if a.Status != nil && *a.Status != current.Status {
+		if *a.Status == "enabled" && len(plan.bindings) > 0 {
+			plan.postEnable = a.Status
+		} else {
+			req.Status = field("status", a.Status, current.Status)
+		}
+	}
+	if len(plan.scalars) > 0 {
+		plan.actions = append(plan.actions, "update "+strings.Join(plan.scalars, "/"))
+	}
+	plan.actions = append(plan.actions, bindingActions...)
+	if plan.postEnable != nil {
+		plan.actions = append(plan.actions, "update status")
 	}
 	return plan, nil
 }
@@ -280,6 +312,22 @@ func (plan *agentPlan) execute(c *api.Client, revision string, dryRun bool) erro
 			err = advance(c.PatchBinding(p))
 		}
 		if err != nil {
+			return err
+		}
+	}
+	if plan.postEnable != nil {
+		if revision == "" {
+			return fmt.Errorf("cannot enable agent without configVersion.id")
+		}
+		enableReq := api.UpdateAgentRequest{
+			Key:                     req.Key,
+			AppKey:                  req.AppKey,
+			Status:                  plan.postEnable,
+			ExpectedConfigVersionID: revision,
+			RequestID:               agentRequestID(""),
+			DryRun:                  dryRun,
+		}
+		if err := advance(c.UpdateAgent(enableReq)); err != nil {
 			return err
 		}
 	}

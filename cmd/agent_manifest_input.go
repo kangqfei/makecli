@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/qfeius/makecli/internal/api"
+	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -61,12 +62,41 @@ func decodeManifestObject(fields map[string]any, out any, allowed ...string) err
 	return nil
 }
 
-// 相对路径逐段拒绝符号链接（包括目录），再用 os.Root 约束后续真实读取。
+// validateAgentManifestTopLevel 对 Make.Agent 和 Make.AgentSkill 的顶层 YAML 键实施严格白名单校验，
+// 防止 appkey 等拼写错误被静默忽略并误回退到 apps/dsl/app.yaml。
+func validateAgentManifestTopLevel(doc *yaml.Node, kind string) error {
+	root := doc
+	if root != nil && root.Kind == yaml.DocumentNode && len(root.Content) == 1 {
+		root = root.Content[0]
+	}
+	if root == nil || root.Kind != yaml.MappingNode {
+		return fmt.Errorf("%s manifest must be a YAML mapping", kind)
+	}
+	allowed := []string{"type", "key", "name", "appKey", "properties"}
+	seen := make(map[string]bool, len(root.Content)/2)
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		k := root.Content[i].Value
+		v := root.Content[i+1]
+		if !slices.Contains(allowed, k) {
+			return fmt.Errorf("%s: unknown top-level field %q", kind, k)
+		}
+		if seen[k] {
+			return fmt.Errorf("%s: duplicate top-level field %q", kind, k)
+		}
+		seen[k] = true
+		if v.Tag == "!!null" {
+			return fmt.Errorf("%s: top-level field %q must not be null", kind, k)
+		}
+	}
+	return nil
+}
+
+// 相对路径逐段拒绝符号链接（包括父目录及目录分量），再用 os.Root 约束后续真实读取。
 func manifestInput(source, path string) (*os.Root, string, error) {
 	if !filepath.IsLocal(path) || strings.ContainsAny(path, "\\:") || slices.Contains(strings.Split(path, "/"), "..") {
 		return nil, "", fmt.Errorf("unsafe path: use a relative path below the manifest directory")
 	}
-	root, err := os.OpenRoot(filepath.Dir(source))
+	root, _, err := openNoSymlinkDir(filepath.Dir(source), false)
 	if err != nil {
 		return nil, "", err
 	}
@@ -137,7 +167,14 @@ func parseAgentManifest(m ResourceManifest) (agentManifest, error) {
 			return a, fmt.Errorf("promptFile must be UTF-8")
 		}
 		prompt := string(raw)
+		if err := validatePromptText("promptFile", prompt); err != nil {
+			return a, err
+		}
 		a.Prompt = &prompt
+	} else if a.Prompt != nil {
+		if err := validatePromptText("prompt", *a.Prompt); err != nil {
+			return a, err
+		}
 	}
 	if a.Status != nil && *a.Status != "enabled" && *a.Status != "disabled" {
 		return a, fmt.Errorf("status must be enabled or disabled")
@@ -233,7 +270,7 @@ func containsCredential(value any) bool {
 	case []any:
 		return slices.ContainsFunc(v, containsCredential)
 	case string:
-		return privateKeyPattern.MatchString(v) || credentialValue.MatchString(v)
+		return containsSecretText(v) || credentialValue.MatchString(v)
 	}
 	return false
 }

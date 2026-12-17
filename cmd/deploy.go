@@ -170,7 +170,7 @@ func betaRepoURL(appKey string) (cloneURL, token string, err error) {
 	if err != nil {
 		return "", "", err
 	}
-	client, token, err := newRepoClientFromProfile()
+	client, token, repoServer, err := newRepoClientFromProfile()
 	if err != nil {
 		return "", "", err
 	}
@@ -181,6 +181,9 @@ func betaRepoURL(appKey string) (cloneURL, token string, err error) {
 	cloneURL = repoInfo.CloneURL()
 	if cloneURL == "" {
 		return "", "", fmt.Errorf("服务端未返回 app '%s'（%s 环境）的仓库地址", targetKey, envBeta)
+	}
+	if err := api.ValidateGitCloneURL(cloneURL, repoServer); err != nil {
+		return "", "", err
 	}
 	return cloneURL, token, nil
 }
@@ -466,6 +469,11 @@ func assertAppRegistered(appKey string) (*api.App, error) {
 // 用匿名 remote 承载 cloneUrl（不落 .git/config）；token 走 HTTP BasicAuth(make:<token>)；
 // up-to-date（远端已是该提交）视为成功，不当错误。
 func pushHead(repo *git.Repository, sha, cloneURL, token string, force bool) error {
+	if token != "" {
+		if err := api.ValidateGitCloneURL(cloneURL, ""); err != nil {
+			return fmt.Errorf("准备推送目标失败: %w", err)
+		}
+	}
 	remote, err := repo.CreateRemoteAnonymous(&config.RemoteConfig{
 		Name: anonymousRemote,
 		URLs: []string{cloneURL},

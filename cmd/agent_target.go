@@ -159,7 +159,8 @@ func checkConfig(v any) error {
 	switch obj := v.(type) {
 	case map[string]any:
 		for k, item := range obj {
-			if secretName.MatchString(k) && item != nil {
+			trimmed := strings.TrimSpace(k)
+			if (secretName.MatchString(trimmed) || credentialKey.MatchString(trimmed)) && item != nil {
 				return fmt.Errorf("credentials are not allowed in CLI configuration")
 			}
 			if err := checkConfig(item); err != nil {
@@ -171,6 +172,10 @@ func checkConfig(v any) error {
 			if err := checkConfig(item); err != nil {
 				return err
 			}
+		}
+	case string:
+		if containsSecretText(obj) {
+			return fmt.Errorf("credentials are not allowed in CLI configuration")
 		}
 	}
 	return nil

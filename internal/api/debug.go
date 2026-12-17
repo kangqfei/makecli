@@ -114,6 +114,7 @@ func (d *debugSink) paint(color, s string) string {
 
 // request 记录出站起点；文本模式立即渲染摘要头与 curl 命令，JSON 模式暂存等响应一起出
 func (d *debugSink) request(r debugRequest) {
+	r.URL = sanitizeDebugURL(r.URL)
 	if d.hideBody {
 		r.Body = debugSummary(len(r.Body))
 	}

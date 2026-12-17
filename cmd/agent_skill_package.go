@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -86,9 +87,9 @@ func excludedPackageName(name string) bool {
 	return strings.HasPrefix(lower, ".env") || slices.Contains([]string{".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"}, filepath.Ext(lower))
 }
 
-func validateMarkdown(raw []byte) error {
-	if len(raw) > maxSkillEntry || !utf8.Valid(raw) || bytes.IndexByte(raw, 0) >= 0 || privateKeyPattern.Match(raw) {
-		return fmt.Errorf("invalid, sensitive or oversized SKILL.md")
+func validateMarkdownStructure(raw []byte) error {
+	if len(raw) > maxSkillEntry || !utf8.Valid(raw) || bytes.IndexByte(raw, 0) >= 0 {
+		return fmt.Errorf("invalid or oversized SKILL.md")
 	}
 	text := strings.ReplaceAll(strings.TrimPrefix(string(raw), "\ufeff"), "\r\n", "\n")
 	front, body, ok := strings.Cut(strings.TrimPrefix(text, "---\n"), "\n---\n")
@@ -102,6 +103,16 @@ func validateMarkdown(raw []byte) error {
 	var meta struct{ Name, Description string }
 	if err := doc.Decode(&meta); err != nil || len(meta.Name) > 64 || !packageNamePattern.MatchString(meta.Name) || strings.TrimSpace(meta.Description) == "" || utf8.RuneCountInString(meta.Description) > 4096 {
 		return fmt.Errorf("SKILL.md requires a lowercase hyphenated name (1–64) and description (1–4096)")
+	}
+	return nil
+}
+
+func validateMarkdown(raw []byte) error {
+	if err := validateMarkdownStructure(raw); err != nil {
+		return err
+	}
+	if err := rejectSecretText(skillEntry, string(raw)); err != nil {
+		return fmt.Errorf("invalid, sensitive or oversized SKILL.md")
 	}
 	return nil
 }
@@ -142,16 +153,12 @@ func readPackageInput(root *os.Root, name string, limit int) ([]byte, error) {
 }
 
 func skillSource(path string) (api.PluginSource, []string, error) {
-	path, err := filepath.Abs(path)
-	if err != nil {
-		return api.PluginSource{}, nil, err
-	}
-	root, err := os.OpenRoot(filepath.Dir(path))
+	root, base, _, err := openNoSymlinkParent(path, false)
 	if err != nil {
 		return api.PluginSource{}, nil, err
 	}
 	defer func() { _ = root.Close() }()
-	return skillSourceAt(root, filepath.Base(path), "")
+	return skillSourceAt(root, base, "")
 }
 
 // 声明式清单以 YAML 所在目录为根，检查后仍通过同一个 Root 读取，避免重新按绝对路径打开。
@@ -195,7 +202,7 @@ func archiveSkill(root *os.Root, lockFile string) (api.PluginSource, []string, e
 	if err != nil {
 		return source, nil, err
 	}
-	// YAML 可以把当前目录作为包根，不能把上次 apply 产生的锁文件打进下一版包。
+	// YAML 可以把当前目录作为包根，不能把上次 apply 产生的锁文件或其伴随 .lock 打进下一版包。
 	var lockEntry string
 	if lockFile != "" {
 		dir, err := filepath.Abs(root.Name())
@@ -205,6 +212,14 @@ func archiveSkill(root *os.Root, lockFile string) (api.PluginSource, []string, e
 		lock, err := filepath.Abs(lockFile)
 		if err != nil {
 			return source, nil, err
+		}
+		if runtime.GOOS == "darwin" {
+			for _, pfx := range []string{"/var/", "/tmp/", "/etc/"} {
+				if strings.HasPrefix(lock, pfx) && strings.HasPrefix(dir, "/private"+pfx) {
+					lock = "/private" + lock
+					break
+				}
+			}
 		}
 		if rel, err := filepath.Rel(dir, lock); err == nil {
 			lockEntry = filepath.ToSlash(rel)
@@ -219,7 +234,7 @@ func archiveSkill(root *os.Root, lockFile string) (api.PluginSource, []string, e
 		if err != nil || name == "." {
 			return err
 		}
-		if name == lockEntry || excludedPackageName(d.Name()) {
+		if (lockEntry != "" && (name == lockEntry || name == lockEntry+".lock")) || excludedPackageName(d.Name()) {
 			if d.IsDir() {
 				return fs.SkipDir
 			}
@@ -251,6 +266,11 @@ func archiveSkill(root *os.Root, lockFile string) (api.PluginSource, []string, e
 		}
 		if privateKeyPattern.Match(data) {
 			return fmt.Errorf("private key detected in %q", name)
+		}
+		if utf8.Valid(data) && bytes.IndexByte(data, 0) < 0 {
+			if err := rejectSecretText(fmt.Sprintf("%q", name), string(data)); err != nil {
+				return err
+			}
 		}
 		if err := limits.add(name, len(data)); err != nil {
 			return err
@@ -297,7 +317,16 @@ func archiveSkill(root *os.Root, lockFile string) (api.PluginSource, []string, e
 }
 
 func writeNewFile(path string, data []byte) error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	root, base, _, err := openNoSymlinkParent(path, false)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	return writeNewFileAt(root, base, data)
+}
+
+func writeNewFileAt(root *os.Root, name string, data []byte) error {
+	f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
@@ -306,7 +335,7 @@ func writeNewFile(path string, data []byte) error {
 		err = closeErr
 	}
 	if err != nil {
-		_ = os.Remove(path)
+		_ = root.Remove(name)
 	}
 	return err
 }

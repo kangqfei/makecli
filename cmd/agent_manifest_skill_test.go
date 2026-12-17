@@ -7,12 +7,17 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/qfeius/makecli/internal/api"
 )
@@ -68,7 +73,7 @@ func (s *skillFixture) reply(w waveRequest) any {
 		t.Fatalf("unexpected Skill route: %s %s", w.path, w.action)
 	}
 	if w.action == "GetResource" {
-		if s.current == nil || w.body["key"] != s.current.Key || w.body["version"] != nil || !jsonDeepEqual(w.body["expand"], []string{"files"}) {
+		if s.current == nil || w.body["key"] != s.current.Key || w.body["version"] != nil || (w.body["expand"] != nil && !jsonDeepEqual(w.body["expand"], []string{"files"})) {
 			t.Fatalf("wrong Skill lookup: %+v", w)
 		}
 		return s.current
@@ -435,4 +440,281 @@ func TestManifestScopedLockMergesDistinctWriters(t *testing.T) {
 	if current := load(); len(current.Scopes) != 2 || current.Scopes["dev"]["guide"].Version != 1 {
 		t.Fatal(current)
 	}
+}
+
+func TestManifestLockOnlySkillKeyRejectsNonSkillForBindAndUnbind(t *testing.T) {
+	for _, state := range []string{"present", "absent"} {
+		t.Run("state_"+state, func(t *testing.T) {
+			h := newManifestHarness(t)
+			dir := t.TempDir()
+			lockPath := filepath.Join(dir, "skills.lock.json")
+			// 写入一个被污染或篡改的锁条目，指向普通插件/渠道插件而非 skill。
+			scope := "dev|https://example.invalid|appID%3Dinstance-shop|shop_beta"
+			lock, err := loadSkillLock(lockPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := lock.remember(scope, "refund_guide", skillLockEntry{
+				PluginKey:      "channel_feishu",
+				Version:        1,
+				ManifestDigest: strings.Repeat("a", 64),
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			path := filepath.Join(dir, "agent.yaml")
+			writeTestFile(t, path, []byte(fmt.Sprintf(`type: Make.Agent
+appKey: shop
+key: assistant
+properties:
+  plugins:
+    - skillKey: refund_guide
+      state: %s
+`, state)))
+			agentWrites := 0
+			h.reply = func(w waveRequest) any {
+				if w.path == "agent/v1/plugin" && w.action == "GetResource" {
+					return &api.AgentPluginDefinition{
+						Key:     "channel_feishu",
+						Type:    "channel",
+						Version: 1,
+						Status:  "available",
+					}
+				}
+				agentWrites++
+				return waveData()
+			}
+			if _, err := h.run("apply", path, "--lock-file", lockPath); err == nil || !strings.Contains(err.Error(), "non-skill") {
+				t.Fatalf("state=%s: expected non-skill rejection, got %v", state, err)
+			}
+			if agentWrites != 0 {
+				t.Fatalf("state=%s: agent endpoint called %d times for non-skill lock mapping", state, agentWrites)
+			}
+		})
+	}
+}
+
+func TestManifestRejectsDuplicateRemoteSkillKeysBeforeWrite(t *testing.T) {
+	h := newManifestHarness(t)
+	dir := t.TempDir()
+	for _, sub := range []string{"pkg_a", "pkg_b"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(dir, sub, skillEntry), []byte(testSkillText))
+	}
+	path := filepath.Join(dir, "dup-skills.yaml")
+	writeTestFile(t, path, []byte(`type: Make.AgentSkill
+appKey: shop
+key: logical_one
+properties:
+  path: ./pkg_a
+  pluginKey: shared_remote_skill
+---
+type: Make.AgentSkill
+appKey: shop
+key: logical_two
+properties:
+  path: ./pkg_b
+  pluginKey: shared_remote_skill
+`))
+	writes := 0
+	h.reply = func(w waveRequest) any {
+		writes++
+		return map[string]any{}
+	}
+	if _, err := h.run("apply", path); err == nil || !strings.Contains(err.Error(), "duplicate Make.AgentSkill remote target") {
+		t.Fatalf("expected duplicate remote skill rejection, got %v", err)
+	}
+	if writes != 0 {
+		t.Fatalf("expected 0 Skill API requests before duplicate rejection, got %d", writes)
+	}
+}
+
+func TestManifestLockInterleavedMultiKeyConcurrency(t *testing.T) {
+	// 复现 M13：进程 A 读取 {X, Y}，进程 B 修改 Y，进程 A 先写 X 再尝试检查/写 Y 时必须识别并发冲突并保护 B 的 Y。
+	path := filepath.Join(t.TempDir(), "interleaved.lock.json")
+	scope := "dev|https://example.invalid|tenant|shop_beta"
+	d1 := strings.Repeat("1", 64)
+	d2 := strings.Repeat("2", 64)
+	d3 := strings.Repeat("3", 64)
+	d4 := strings.Repeat("4", 64)
+
+	initLock, err := loadSkillLock(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := initLock.remember(scope, "skill_x", skillLockEntry{"remote_x", 1, d1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := initLock.remember(scope, "skill_y", skillLockEntry{"remote_y", 1, d1}); err != nil {
+		t.Fatal(err)
+	}
+
+	procA, err := loadSkillLock(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	procB, err := loadSkillLock(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 进程 B 率先修改 skill_y
+	if err := procB.remember(scope, "skill_y", skillLockEntry{"remote_y", 2, d2}); err != nil {
+		t.Fatal(err)
+	}
+	// 进程 A 正常保存 skill_x（合并磁盘上的 skill_y，但不应刷新 procA 对 skill_y 的初始比较基准）
+	if err := procA.remember(scope, "skill_x", skillLockEntry{"remote_x", 2, d3}); err != nil {
+		t.Fatalf("procA remember X failed: %v", err)
+	}
+	// 进程 A 准备发布 skill_y 前检查必须发现并发变更
+	if err := procA.checkUnchanged(scope, "skill_y"); err == nil || !strings.Contains(err.Error(), "changed concurrently") {
+		t.Fatalf("expected checkUnchanged to detect concurrent Y update, got %v", err)
+	}
+	// 即使直接调用 remember("skill_y") 也必须拒绝覆盖 B 的修改
+	if err := procA.remember(scope, "skill_y", skillLockEntry{"remote_y", 3, d4}); err == nil || !strings.Contains(err.Error(), "changed concurrently") {
+		t.Fatalf("expected remember(Y) to reject stale baseline overwrite, got %v", err)
+	}
+	finalLock, err := loadSkillLock(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finalLock.Scopes[scope]["skill_x"].Version != 2 || finalLock.Scopes[scope]["skill_y"].Version != 2 || finalLock.Scopes[scope]["skill_y"].ManifestDigest != d2 {
+		t.Fatalf("unexpected final lock state: %+v", finalLock.Scopes[scope])
+	}
+}
+
+func TestManifestLockConcurrentWritersAndCrashRecovery(t *testing.T) {
+	t.Run("concurrent writers across distinct scopes all succeed", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "concurrent.lock.json")
+		const n = 8
+		var wg sync.WaitGroup
+		errs := make(chan error, n)
+		for i := range n {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				l, err := loadSkillLock(path)
+				if err != nil {
+					errs <- err
+					return
+				}
+				scope := fmt.Sprintf("dev|https://example.invalid|t%d|beta_%d", idx, idx)
+				if err := l.remember(scope, "guide", skillLockEntry{
+					PluginKey:      fmt.Sprintf("skill_%d", idx),
+					Version:        1,
+					ManifestDigest: strings.Repeat(fmt.Sprintf("%x", idx%16), 64),
+				}); err != nil {
+					errs <- err
+				}
+			}(i)
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("concurrent writer failed: %v", err)
+		}
+		finalLock, err := loadSkillLock(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(finalLock.Scopes) != n {
+			t.Fatalf("expected %d merged scopes, got %d", n, len(finalLock.Scopes))
+		}
+	})
+
+	t.Run("killed subprocess holding lock releases automatically via kernel", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("SIGKILL helper test targets Unix flock semantics")
+		}
+		dir := t.TempDir()
+		lockPath := filepath.Join(dir, "crash.lock.json")
+		readyFile := filepath.Join(dir, "ready")
+
+		cmd := exec.Command(os.Args[0], "-test.run=^TestHelperHoldSkillLockUntilKilled$")
+		cmd.Env = append(os.Environ(),
+			"MAKECLI_HOLD_LOCK_PATH="+lockPath,
+			"MAKECLI_HOLD_LOCK_READY="+readyFile,
+		)
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start lock holder subprocess: %v", err)
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if _, err := os.Stat(readyFile); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				_ = cmd.Process.Kill()
+				t.Fatal("timed out waiting for child to acquire flock")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		// 强制 SIGKILL 模拟进程异常崩溃，内核应自动释放 flock。
+		if err := cmd.Process.Kill(); err != nil {
+			t.Fatalf("kill child: %v", err)
+		}
+		_, _ = cmd.Process.Wait()
+
+		l, err := loadSkillLock(lockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := l.remember("dev|https://example.invalid|t|beta", "guide", skillLockEntry{"skill_ok", 1, strings.Repeat("c", 64)}); err != nil {
+			t.Fatalf("lock remained blocked after child crash: %v", err)
+		}
+	})
+
+	t.Run("lock save failure after remote publish preserves recovery metadata", func(t *testing.T) {
+		h := newManifestHarness(t)
+		path, _ := manifestSkillProject(t)
+		lockPath := filepath.Join(t.TempDir(), "conflict.lock.json")
+		// 预写同键锁并模拟并发写入，触发远端发布成功后本地落盘失败。
+		scope := "dev|https://example.invalid|appID%3Dinstance-shop|shop_beta"
+		s := &skillFixture{t: t}
+		h.reply = func(w waveRequest) any {
+			resp := s.reply(w)
+			// 在真正发布（CreateResource dryRun=false）返回前，模拟另一进程改写锁文件
+			if w.path == "agent/v1/plugin" && w.action == "CreateResource" && w.body["dryRun"] == false {
+				other, err := loadSkillLock(lockPath)
+				if err == nil {
+					_ = other.remember(scope, "refund_guide", skillLockEntry{"other_remote", 9, strings.Repeat("e", 64)})
+				}
+			}
+			return resp
+		}
+		_, err := h.run("apply", path, "--lock-file", lockPath)
+		if err == nil {
+			t.Fatal("expected lock save conflict after concurrent write during publish")
+		}
+		var ctxErr *commandErrorContext
+		if !errors.As(err, &ctxErr) {
+			t.Fatalf("expected commandErrorContext, got %T: %v", err, err)
+		}
+		merged := mergeCommandErrorContext(err)
+		if merged.Stage != "skill_lock_save" || merged.PluginKey != "skill_remote" || merged.Version != 1 || merged.RequestID == "" || merged.ManifestDigest == "" {
+			t.Fatalf("missing recovery metadata on lock save failure: %+v", merged)
+		}
+	})
+}
+
+func TestHelperHoldSkillLockUntilKilled(t *testing.T) {
+	lockPath := os.Getenv("MAKECLI_HOLD_LOCK_PATH")
+	readyFile := os.Getenv("MAKECLI_HOLD_LOCK_READY")
+	if lockPath == "" || readyFile == "" {
+		return
+	}
+	f, err := os.OpenFile(lockPath+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	if _, err := lockSkillFile(f, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(readyFile, []byte("locked"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {}
 }

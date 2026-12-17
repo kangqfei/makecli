@@ -60,13 +60,21 @@ func newManifestHarness(t *testing.T) *manifestHarness {
 		switch {
 		case strings.HasPrefix(w.path, "agent/v1/"):
 			path := strings.TrimPrefix(w.path, "agent/v1")
-			if r.URL.RawQuery != "" || r.Header.Values("X-Dry-Run") != nil || r.Header.Get("X-Make-Agent-Capabilities") != api.PluginPackageV1 ||
+			wantCap := ""
+			if path == "/plugin" || path == "/plugin/file" {
+				wantCap = api.PluginPackageV1
+			}
+			if r.URL.RawQuery != "" || r.Header.Values("X-Dry-Run") != nil || r.Header.Get("X-Make-Agent-Capabilities") != wantCap ||
 				r.Header.Get("X-Make-App-Key") != w.body["appKey"] || !strings.HasSuffix(fmt.Sprint(w.body["appKey"]), "_beta") {
-				t.Fatalf("unsafe Agent route: %s %s", w.path, w.action)
+				t.Fatalf("unsafe Agent route: %s %s (cap=%q want=%q)", w.path, w.action, r.Header.Get("X-Make-Agent-Capabilities"), wantCap)
+			}
+			allowedHeaders := []string{"Content-Type", "Authorization", "X-Make-Target", "X-Make-Source", "X-Make-App-Key", "X-Tenant-Id", "Traceparent", "X-Log-Id"}
+			if wantCap != "" {
+				allowedHeaders = append(allowedHeaders, "X-Make-Agent-Capabilities")
 			}
 			for k := range r.Header {
-				if !slices.Contains([]string{"Content-Type", "Authorization", "X-Make-Target", "X-Make-Agent-Capabilities", "X-Make-Source", "X-Make-App-Key", "X-Tenant-Id", "Traceparent", "X-Log-Id"}, k) {
-					t.Fatalf("unexpected header %s", k)
+				if !slices.Contains(allowedHeaders, k) {
+					t.Fatalf("unexpected header %s on %s", k, path)
 				}
 			}
 			target := doc
@@ -598,4 +606,263 @@ properties:
 	if !strings.Contains(out, "awaiting Skill publication") || !slices.Equal(previews, []string{"agent/v1/agent", "agent/v1/agent/plugin-binding"}) || s.published != 0 {
 		t.Fatal(previews, out)
 	}
+}
+
+func TestManifestNonBusiness404DoesNotTriggerCreate(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"gateway HTML 404", "<html><body>404 Not Found</body></html>"},
+		{"empty JSON 404", "{}"},
+		{"incomplete envelope missing reason", `{"code":404,"msg":"not found"}`},
+		{"wrong reason", `{"code":404,"msg":"route missing","data":{"reason":"route_not_found"}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newManifestHarness(t)
+			path := filepath.Join(t.TempDir(), "agent.yaml")
+			writeTestFile(t, path, []byte("type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  model: small\n"))
+			created := 0
+			h.reply = func(w waveRequest) any {
+				if w.path == "agent/v1/agent" && w.action == "CreateResource" {
+					created++
+					return map[string]any{"key": "assistant", "appKey": "shop_beta"}
+				}
+				return &http.Response{
+					StatusCode: http.StatusNotFound,
+					Status:     "404 Not Found",
+					Header:     http.Header{"Content-Type": []string{"text/html"}},
+					Body:       io.NopCloser(strings.NewReader(tc.body)),
+				}
+			}
+			if _, err := h.run("apply", path); err == nil {
+				t.Fatalf("%s: expected error instead of falling into CreateAgent", tc.name)
+			}
+			if created != 0 {
+				t.Fatalf("%s: CreateAgent called %d times on non-business 404", tc.name, created)
+			}
+		})
+	}
+}
+
+func TestManifestRejectsTopLevelTyposWithoutFallingBackToProjectApp(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "apps", "dsl"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(root, appDSLPath), []byte("type: Make.App\nkey: local_app\nname: Local\n"))
+
+	cases := []struct {
+		name string
+		yaml string
+	}{
+		{"appkey lowercase typo on Agent", "type: Make.Agent\nappkey: other_app\nkey: assistant\nproperties:\n  status: disabled\n"},
+		{"appKey null on Agent", "type: Make.Agent\nappKey: null\nkey: assistant\nproperties:\n  status: disabled\n"},
+		{"unknown top-level field on Skill", "type: Make.AgentSkill\nextra: foo\nkey: guide\nproperties:\n  path: ./guide.md\n"},
+		{"duplicate top-level key", "type: Make.Agent\nappKey: shop\nappKey: other\nkey: assistant\nproperties: {}\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newManifestHarness(t)
+			path := filepath.Join(root, "bad.yaml")
+			writeTestFile(t, path, []byte(tc.yaml))
+			for _, verb := range []string{"diff", "apply"} {
+				if _, err := h.run(verb, path); err == nil {
+					t.Fatalf("%s (%s): expected top-level validation error", tc.name, verb)
+				}
+				if len(h.calls) != 0 {
+					t.Fatalf("%s (%s): expected 0 HTTP requests, got %d", tc.name, verb, len(h.calls))
+				}
+			}
+		})
+	}
+}
+
+func TestManifestRejectsDuplicateRemoteAgentAcrossProdAndBetaAliases(t *testing.T) {
+	h := newManifestHarness(t)
+	h.meta = func(app string) map[string]any {
+		if app == "shop_beta" {
+			return map[string]any{"key": "shop_beta", "meta": map[string]any{"appRole": "beta", "pairAppKey": "shop", "appID": "instance-shop"}}
+		}
+		return map[string]any{"key": app, "meta": map[string]any{"appRole": "prod", "pairAppKey": app + "_beta", "appID": "instance-" + app}}
+	}
+	path := filepath.Join(t.TempDir(), "dup.yaml")
+	writeTestFile(t, path, []byte(`type: Make.Agent
+appKey: shop
+key: assistant
+properties:
+  description: first
+---
+type: Make.Agent
+appKey: shop_beta
+key: assistant
+properties:
+  description: second
+`))
+	writes := 0
+	h.reply = func(w waveRequest) any {
+		if w.path == "agent/v1/agent" {
+			writes++
+		}
+		return map[string]any{"key": "assistant", "appKey": "shop_beta"}
+	}
+	if _, err := h.run("apply", path); err == nil || !strings.Contains(err.Error(), "duplicate Make.Agent") {
+		t.Fatalf("expected duplicate remote Agent error, got %v", err)
+	}
+	if writes != 0 {
+		t.Fatalf("expected 0 Agent writes before duplicate rejection, got %d", writes)
+	}
+}
+
+func TestManifestEnableRunsAfterBindingsAndStaysDisabledOnBindingFailure(t *testing.T) {
+	t.Run("binding failure keeps disabled agent disabled", func(t *testing.T) {
+		h := newManifestHarness(t)
+		path := filepath.Join(t.TempDir(), "enable.yaml")
+		writeTestFile(t, path, []byte(`type: Make.Agent
+appKey: shop
+key: assistant
+properties:
+  description: updated
+  status: enabled
+  model: large
+  plugins:
+    - pluginKey: tool_a
+      state: absent
+`))
+		var sawEnable bool
+		var actions []string
+		h.reply = func(w waveRequest) any {
+			switch {
+			case w.path == "agent/v1/agent" && w.action == "GetResource":
+				return json.RawMessage(`{"key":"assistant","appKey":"shop_beta","name":"assistant","description":"old","status":"disabled","configVersion":{"id":"rev0"},"plugins":[{"id":"m1","pluginKey":"make_model","enabled":true,"config":{"modelKey":"small"}},{"id":"t1","pluginKey":"tool_a","enabled":true,"config":{}}]}`)
+			case w.path == "agent/v1/agent" && w.action == "UpdateResource":
+				actions = append(actions, "update-agent")
+				if w.body["status"] == "enabled" {
+					sawEnable = true
+				}
+				return map[string]any{"key": "assistant", "appKey": "shop_beta", "status": "disabled", "configVersion": map[string]any{"id": "rev1"}}
+			case w.path == "agent/v1/agent/plugin-binding" && w.action == "UpdateResource":
+				actions = append(actions, "patch-model")
+				if w.body["expectedConfigVersionId"] != "rev1" {
+					t.Fatalf("expected rev1, got %v", w.body["expectedConfigVersionId"])
+				}
+				return waveResponse(409, map[string]any{"reason": "config_version_conflict", "currentRevision": "rev9"}, true)
+			default:
+				t.Fatalf("unexpected request: %+v", w)
+				return nil
+			}
+		}
+		if _, err := h.run("apply", path); err == nil {
+			t.Fatal("expected binding conflict failure")
+		}
+		if sawEnable {
+			t.Fatal("agent was enabled before bindings succeeded")
+		}
+		if !slices.Equal(actions, []string{"update-agent", "patch-model"}) {
+			t.Fatalf("unexpected action order: %v", actions)
+		}
+	})
+
+	t.Run("enable runs last with chained revision after bindings succeed", func(t *testing.T) {
+		h := newManifestHarness(t)
+		path := filepath.Join(t.TempDir(), "enable-ok.yaml")
+		writeTestFile(t, path, []byte(`type: Make.Agent
+appKey: shop
+key: assistant
+properties:
+  description: updated
+  status: enabled
+  model: large
+`))
+		var steps []string
+		h.reply = func(w waveRequest) any {
+			switch {
+			case w.path == "agent/v1/agent" && w.action == "GetResource":
+				return json.RawMessage(`{"key":"assistant","appKey":"shop_beta","name":"assistant","description":"old","status":"disabled","configVersion":{"id":"rev0"},"plugins":[{"id":"m1","pluginKey":"make_model","enabled":true,"config":{"modelKey":"small"}}]}`)
+			case w.path == "agent/v1/agent" && w.action == "UpdateResource":
+				if w.body["status"] == "enabled" {
+					if w.body["expectedConfigVersionId"] != "rev2" || w.body["description"] != nil {
+						t.Fatalf("post-enable must carry rev2 and only status: %+v", w.body)
+					}
+					steps = append(steps, "enable-agent")
+					return map[string]any{"key": "assistant", "appKey": "shop_beta", "status": "enabled", "configVersion": map[string]any{"id": "rev3"}}
+				}
+				if w.body["expectedConfigVersionId"] != "rev0" || w.body["status"] != nil {
+					t.Fatalf("pre-binding scalar update must not enable agent: %+v", w.body)
+				}
+				steps = append(steps, "update-desc")
+				return map[string]any{"key": "assistant", "appKey": "shop_beta", "status": "disabled", "configVersion": map[string]any{"id": "rev1"}}
+			case w.path == "agent/v1/agent/plugin-binding" && w.action == "UpdateResource":
+				if w.body["expectedConfigVersionId"] != "rev1" {
+					t.Fatalf("expected rev1 for binding patch, got %v", w.body["expectedConfigVersionId"])
+				}
+				steps = append(steps, "patch-model")
+				return map[string]any{"key": "assistant", "appKey": "shop_beta", "status": "disabled", "configVersion": map[string]any{"id": "rev2"}}
+			default:
+				t.Fatalf("unexpected request: %+v", w)
+				return nil
+			}
+		}
+		h.apply(path)
+		if !slices.Equal(steps, []string{"update-desc", "patch-model", "enable-agent"}) {
+			t.Fatalf("unexpected execution order: %v", steps)
+		}
+	})
+}
+
+func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
+	const canary = "sk-CANARY9876543210secret"
+
+	t.Run("manifest promptFile with secret canary makes zero requests and does not leak", func(t *testing.T) {
+		h := newManifestHarness(t)
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "prompt.md"), []byte("Use API key "+canary+" to call backend."))
+		path := filepath.Join(dir, "agent.yaml")
+		writeTestFile(t, path, []byte("type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  promptFile: ./prompt.md\n"))
+		_, err := h.run("apply", path)
+		if err == nil || len(h.calls) != 0 {
+			t.Fatalf("expected local rejection with 0 requests, err=%v calls=%d", err, len(h.calls))
+		}
+		if strings.Contains(err.Error(), canary) {
+			t.Fatalf("secret canary leaked in error message: %v", err)
+		}
+	})
+
+	t.Run("imperative create/update/binding reject secret values and oversized/non-UTF8 prompt files with zero network", func(t *testing.T) {
+		dir := t.TempDir()
+		secretPrompt := filepath.Join(dir, "secret.txt")
+		writeTestFile(t, secretPrompt, []byte("Authorization: Bearer "+canary))
+		nonUTF8Prompt := filepath.Join(dir, "bad.bin")
+		writeTestFile(t, nonUTF8Prompt, []byte{0xff, 0xfe, 0x00, 0x01})
+		oversizedPrompt := filepath.Join(dir, "huge.txt")
+		writeTestFile(t, oversizedPrompt, bytes.Repeat([]byte("a"), 32769))
+
+		cases := [][]string{
+			{"create", "demo", "--app", "shop", "--model", "m", "--prompt-file", secretPrompt},
+			{"create", "demo", "--app", "shop", "--model", "m", "--prompt-file", nonUTF8Prompt},
+			{"create", "demo", "--app", "shop", "--model", "m", "--prompt-file", oversizedPrompt},
+			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"note":"Bearer ` + canary + `"}}]`},
+			{"update", "demo", "--app", "shop", "--prompt-file", secretPrompt},
+			{"update", "demo", "--app", "shop", "--plugins-json", `[{"pluginKey":"custom","config":{"custom_auth":"` + canary + `"}}]`},
+			{"binding", "update", "demo", "--app", "shop", "--binding", "b1", "--config-json", `{"endpoint":"https://u:` + canary + `@example.com"}`},
+		}
+		for _, args := range cases {
+			hits := 0
+			_, err := runWave(t, func(w waveRequest) any {
+				hits++
+				return waveData()
+			}, args...)
+			if err == nil {
+				t.Errorf("args %v: expected local rejection", args)
+				continue
+			}
+			if hits != 0 {
+				t.Errorf("args %v: sent %d network requests despite local violation", args, hits)
+			}
+			if strings.Contains(err.Error(), canary) {
+				t.Errorf("args %v: leaked secret canary in error: %v", args, err)
+			}
+		}
+	})
 }

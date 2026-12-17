@@ -54,6 +54,9 @@ func runWave(t *testing.T, reply func(waveRequest) any, args ...string) (string,
 }
 
 func waveResponse(code int, data any, ack bool) *http.Response {
+	if code == 404 && data == nil {
+		data = map[string]any{"reason": "not_found"}
+	}
 	b, _ := json.Marshal(map[string]any{"data": data, "code": code, "msg": "result"})
 	r := &http.Response{StatusCode: code, Header: http.Header{}, Body: io.NopCloser(bytes.NewReader(b))}
 	if ack {
@@ -281,26 +284,32 @@ func TestWavePackage(t *testing.T) {
 
 func TestWavePull(t *testing.T) {
 	dir := t.TempDir()
-	raw := []byte("abc")
-	entry := api.FileEntry{Path: skillEntry, Size: 3, Digest: fmt.Sprintf("%x", sha256.Sum256(raw))}
+	raw := []byte("---\nname: demo-skill\ndescription: Pull verification\n---\n\n# Demo\n")
+	entry := api.FileEntry{Path: skillEntry, MediaType: "text/markdown", Size: len(raw), Digest: fmt.Sprintf("%x", sha256.Sum256(raw))}
+	pkg := &api.PluginPackage{
+		SourceType:     "zip_upload",
+		EntryPath:      skillEntry,
+		ManifestDigest: computeManifestDigest([]api.FileEntry{entry}),
+		Files:          []api.FileEntry{entry},
+	}
 	fetch := func(path string) (*api.PluginFile, error) {
 		return &api.PluginFile{FileEntry: entry, Encoding: "base64", Content: base64.StdEncoding.EncodeToString(raw)}, nil
 	}
-	if err := installSkill(dir, false, []api.FileEntry{entry}, fetch); err != nil {
+	if err := installSkill(dir, false, pkg, fetch); err != nil {
 		t.Fatal(err)
 	}
-	if installSkill(dir, false, []api.FileEntry{entry}, fetch) == nil {
+	if installSkill(dir, false, pkg, fetch) == nil {
 		t.Fatal("overwrote nonempty directory")
 	}
 	bad := func(path string) (*api.PluginFile, error) { f, _ := fetch(path); f.Content = "YmFk"; return f, nil }
-	if installSkill(dir, true, []api.FileEntry{entry}, bad) == nil {
+	if installSkill(dir, true, pkg, bad) == nil {
 		t.Fatal("SHA mismatch accepted")
 	}
 	data, err := os.ReadFile(filepath.Join(dir, skillEntry))
 	if err != nil || !bytes.Equal(data, raw) {
 		t.Fatal("previous target lost")
 	}
-	if err := installSkill(dir, true, []api.FileEntry{entry}, fetch); err != nil {
+	if err := installSkill(dir, true, pkg, fetch); err != nil {
 		t.Fatal(err)
 	}
 	st, err := os.Stat(filepath.Join(dir, skillEntry))
@@ -608,4 +617,173 @@ func TestWaveBindingRevisionConflict(t *testing.T) {
 			t.Fatalf("%s: reads=%d writes=%d output=%q error=%v", args, reads, writes, out, err)
 		}
 	}
+}
+
+func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) {
+	const canary = "sk-SKILLCANARY1234567890"
+
+	t.Run("skill push rejects parent directory symlink", func(t *testing.T) {
+		outside := testSkillDir(t)
+		parent := t.TempDir()
+		linkParent := filepath.Join(parent, "link-parent")
+		if err := os.Symlink(filepath.Dir(outside), linkParent); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		target := filepath.Join(linkParent, filepath.Base(outside))
+		if _, _, err := skillSource(target); err == nil || !strings.Contains(err.Error(), "symlink rejected") {
+			t.Fatalf("expected parent symlink rejection for skillSource, got %v", err)
+		}
+	})
+
+	t.Run("skill pull rejects parent directory symlink and preserves target", func(t *testing.T) {
+		outsideParent := t.TempDir()
+		outsideDest := filepath.Join(outsideParent, "existing")
+		if err := os.Mkdir(outsideDest, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		origContent := []byte("keep-original-content")
+		writeTestFile(t, filepath.Join(outsideDest, "keep.txt"), origContent)
+
+		base := t.TempDir()
+		linkParent := filepath.Join(base, "symparent")
+		if err := os.Symlink(outsideParent, linkParent); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+
+		raw := []byte("---\nname: demo-skill\ndescription: Pull test\n---\n\n# Demo\n")
+		entry := api.FileEntry{Path: skillEntry, MediaType: "text/markdown", Size: len(raw), Digest: fmt.Sprintf("%x", sha256.Sum256(raw))}
+		pkg := &api.PluginPackage{
+			SourceType:     "zip_upload",
+			EntryPath:      skillEntry,
+			ManifestDigest: computeManifestDigest([]api.FileEntry{entry}),
+			Files:          []api.FileEntry{entry},
+		}
+		fetched := 0
+		err := installSkill(filepath.Join(linkParent, "existing"), true, pkg, func(string) (*api.PluginFile, error) {
+			fetched++
+			return &api.PluginFile{FileEntry: entry, Encoding: "utf8", Content: string(raw)}, nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "symlink rejected") {
+			t.Fatalf("expected parent symlink rejection on pull, got %v", err)
+		}
+		if fetched != 0 {
+			t.Fatalf("expected 0 fetches before parent symlink rejection, got %d", fetched)
+		}
+		got, err := os.ReadFile(filepath.Join(outsideDest, "keep.txt"))
+		if err != nil || !bytes.Equal(got, origContent) {
+			t.Fatalf("outside directory was modified: %q %v", got, err)
+		}
+	})
+
+	t.Run("skill pull rejects CWD and ancestor replacement via os.SameFile", func(t *testing.T) {
+		parent := t.TempDir()
+		child := filepath.Join(parent, "work")
+		if err := os.Mkdir(child, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(child)
+
+		raw := []byte("---\nname: demo-skill\ndescription: Pull test\n---\n\n# Demo\n")
+		entry := api.FileEntry{Path: skillEntry, MediaType: "text/markdown", Size: len(raw), Digest: fmt.Sprintf("%x", sha256.Sum256(raw))}
+		pkg := &api.PluginPackage{
+			SourceType:     "zip_upload",
+			EntryPath:      skillEntry,
+			ManifestDigest: computeManifestDigest([]api.FileEntry{entry}),
+			Files:          []api.FileEntry{entry},
+		}
+		for _, badOut := range []string{".", "..", parent, child} {
+			if err := installSkill(badOut, true, pkg, func(string) (*api.PluginFile, error) {
+				return &api.PluginFile{FileEntry: entry, Encoding: "utf8", Content: string(raw)}, nil
+			}); err == nil || !strings.Contains(err.Error(), "working directory") {
+				t.Fatalf("pull --force into %q should be blocked, got %v", badOut, err)
+			}
+		}
+	})
+
+	t.Run("custom lock file rejects parent directory symlink", func(t *testing.T) {
+		outside := t.TempDir()
+		base := t.TempDir()
+		linkParent := filepath.Join(base, "sym")
+		if err := os.Symlink(outside, linkParent); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		if _, err := loadSkillLock(filepath.Join(linkParent, "lock.json")); err == nil || !strings.Contains(err.Error(), "symlink rejected") {
+			t.Fatalf("expected parent symlink rejection on loadSkillLock, got %v", err)
+		}
+	})
+
+	t.Run("SKILL.md body and ordinary Skill files reject plaintext secrets with zero network and no canary leak", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			file    string
+			content string
+		}{
+			{"SKILL.md body Bearer token", skillEntry, "---\nname: demo-skill\ndescription: Demo\n---\n\nUse Authorization: Bearer " + canary + "\n"},
+			{"config.json API token", "config.json", `{"note":"` + canary + `"}`},
+			{"script.sh password assignment", "script.sh", "#!/bin/sh\npassword=" + canary + "\n"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := testSkillDir(t)
+				writeTestFile(t, filepath.Join(dir, tc.file), []byte(tc.content))
+				hits := 0
+				_, err := runWave(t, func(w waveRequest) any {
+					hits++
+					return map[string]any{}
+				}, "skill", "push", dir, "--app", "shop", "--dry-run")
+				if err == nil {
+					t.Fatalf("%s: expected local secret rejection", tc.name)
+				}
+				if hits != 0 {
+					t.Fatalf("%s: sent %d requests despite secret", tc.name, hits)
+				}
+				if strings.Contains(err.Error(), canary) {
+					t.Fatalf("%s: canary leaked in error: %v", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("skill pull rejects manifestDigest mismatch and invalid SKILL.md without modifying target", func(t *testing.T) {
+		dest := t.TempDir()
+		orig := []byte("original-intact")
+		writeTestFile(t, filepath.Join(dest, "keep.txt"), orig)
+
+		validSkill := []byte("---\nname: demo-skill\ndescription: Pull test\n---\n\n# Demo\n")
+		entry := api.FileEntry{Path: skillEntry, MediaType: "text/markdown", Size: len(validSkill), Digest: fmt.Sprintf("%x", sha256.Sum256(validSkill))}
+
+		// 1) 包级 manifestDigest 与文件列表不匹配（例如缺失部分文件）
+		badDigestPkg := &api.PluginPackage{
+			SourceType:     "zip_upload",
+			EntryPath:      skillEntry,
+			ManifestDigest: strings.Repeat("f", 64),
+			Files:          []api.FileEntry{entry},
+		}
+		if err := installSkill(dest, true, badDigestPkg, func(string) (*api.PluginFile, error) {
+			t.Fatal("must not fetch files when manifestDigest does not match manifest")
+			return nil, nil
+		}); err == nil || !strings.Contains(err.Error(), "manifest digest mismatch") {
+			t.Fatalf("expected manifest digest mismatch error, got %v", err)
+		}
+
+		// 2) 下载得到的 SKILL.md 缺少合法 YAML frontmatter
+		invalidMD := []byte("plain text without frontmatter")
+		badEntry := api.FileEntry{Path: skillEntry, MediaType: "text/markdown", Size: len(invalidMD), Digest: fmt.Sprintf("%x", sha256.Sum256(invalidMD))}
+		badMDPkg := &api.PluginPackage{
+			SourceType:     "zip_upload",
+			EntryPath:      skillEntry,
+			ManifestDigest: computeManifestDigest([]api.FileEntry{badEntry}),
+			Files:          []api.FileEntry{badEntry},
+		}
+		if err := installSkill(dest, true, badMDPkg, func(string) (*api.PluginFile, error) {
+			return &api.PluginFile{FileEntry: badEntry, Encoding: "utf8", Content: string(invalidMD)}, nil
+		}); err == nil || !strings.Contains(err.Error(), "failed validation") {
+			t.Fatalf("expected invalid SKILL.md rejection, got %v", err)
+		}
+
+		got, err := os.ReadFile(filepath.Join(dest, "keep.txt"))
+		if err != nil || !bytes.Equal(got, orig) {
+			t.Fatalf("original destination altered after rejected pull: %q %v", got, err)
+		}
+	})
 }

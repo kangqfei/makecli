@@ -1,15 +1,15 @@
-// [INPUT]: 出站请求与可选 savedCredOrigin 可信源约束。
-// [OUTPUT]: 在不修改共享 httpClient 的前提下，拒绝非本机明文 http://、非法协议、跨源凭据覆写与跨源重定向。
+// [INPUT]: 出站请求、配置基址、可选 savedCredOrigin 可信源约束与 Git 克隆地址。
+// [OUTPUT]: 在不修改共享 httpClient 的前提下，拒绝非本机明文 http://、非法协议、userinfo、基址查询/片段、非法/跨源凭据覆写与所有自动重定向；对外提供 ValidateServerURL / ValidateGitCloneURL。
 // [POS]: internal/api 传输层统一安全守卫，所有出站请求经 doHTTP 发送前强制执行。
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package api
 
 import (
-	"errors"
 	"fmt"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -18,46 +18,117 @@ func (c *Client) doHTTP(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	hc := *c.httpClient
-	if hc.CheckRedirect == nil {
-		hc.CheckRedirect = checkSameOriginRedirect
+	existing := hc.CheckRedirect
+	hc.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if existing != nil {
+			if err := existing(next, via); err != nil {
+				return err
+			}
+		}
+		return refuseRedirect(next, via)
 	}
 	return hc.Do(req)
 }
 
-func checkSameOriginRedirect(req *http.Request, via []*http.Request) error {
+func refuseRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) == 0 {
 		return nil
 	}
-	orig := via[0].URL
-	if !strings.EqualFold(req.URL.Scheme, orig.Scheme) || !strings.EqualFold(req.URL.Host, orig.Host) {
-		return fmt.Errorf("refusing cross-origin redirect from %s://%s to %s://%s", orig.Scheme, orig.Host, req.URL.Scheme, req.URL.Host)
+	origOrigin, origErr := canonicalURLOrigin(via[0].URL)
+	nextOrigin, nextErr := canonicalURLOrigin(req.URL)
+	if origErr != nil || nextErr != nil || origOrigin != nextOrigin {
+		return fmt.Errorf("refusing cross-origin redirect from %s to %s", sanitizeURL(via[0].URL), sanitizeURL(req.URL))
 	}
-	if len(via) >= 10 {
-		return errors.New("stopped after 10 redirects")
+	return fmt.Errorf("refusing HTTP redirect from %s to %s", sanitizeURL(via[0].URL), sanitizeURL(req.URL))
+}
+
+func (c *Client) validateRequestURL(u *url.URL) error {
+	if err := ValidateServerURL(c.baseURL); err != nil {
+		return fmt.Errorf("invalid server base URL: %w", err)
+	}
+	if err := validateTransportURL(u); err != nil {
+		return err
+	}
+	if c.savedCredOriginErr != nil {
+		return fmt.Errorf("refusing to send saved credentials: %w", c.savedCredOriginErr)
+	}
+	if c.savedCredOrigin != "" {
+		gotOrigin, err := canonicalURLOrigin(u)
+		if err != nil {
+			return fmt.Errorf("refusing to send saved credentials: %w", err)
+		}
+		if gotOrigin != c.savedCredOrigin {
+			return fmt.Errorf("refusing to send saved credentials to overridden server %q (expected %q); pass --access-token / $MAKE_ACCESS_TOKEN explicitly or configure the profile/context", gotOrigin, c.savedCredOrigin)
+		}
 	}
 	return nil
 }
 
-func (c *Client) validateRequestURL(u *url.URL) error {
+// ValidateServerURL 校验配置的 Make 服务基址：仅允许 https://（或本机回环 http://），禁止 userinfo、query 与 fragment。
+func ValidateServerURL(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fmt.Errorf("empty server URL")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("invalid server URL: %w", err)
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("server URL must not include query or fragment")
+	}
+	return validateTransportURL(u)
+}
+
+// ValidateGitCloneURL 在携带用户 Token 进行 Git 传输前校验 cloneURL：
+// 要求合法协议（非回环必须 https://）、禁止 userinfo/query/fragment，且指定 repoServerURL 时 origin 必须严格一致。
+func ValidateGitCloneURL(cloneURL, repoServerURL string) error {
+	trimmed := strings.TrimSpace(cloneURL)
+	if trimmed == "" {
+		return fmt.Errorf("empty git clone URL")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("invalid git clone URL: %w", err)
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("git clone URL must not include query or fragment")
+	}
+	if err := validateTransportURL(u); err != nil {
+		return fmt.Errorf("unsafe git clone URL: %w", err)
+	}
+	if repoServerURL != "" {
+		wantOrigin, err := canonicalOrigin(repoServerURL)
+		if err != nil {
+			return fmt.Errorf("invalid trusted repository server URL: %w", err)
+		}
+		gotOrigin, err := canonicalURLOrigin(u)
+		if err != nil {
+			return fmt.Errorf("unsafe git clone URL: %w", err)
+		}
+		if gotOrigin != wantOrigin {
+			return fmt.Errorf("refusing git transport to untrusted host %q (expected %q)", gotOrigin, wantOrigin)
+		}
+	}
+	return nil
+}
+
+func validateTransportURL(u *url.URL) error {
 	if u == nil || u.Scheme == "" {
 		return fmt.Errorf("invalid request URL")
+	}
+	if u.User != nil {
+		return fmt.Errorf("refusing request URL with embedded userinfo")
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "https" && scheme != "http" {
 		return fmt.Errorf("unsupported server URL scheme %q; use https://", u.Scheme)
 	}
-	if u.Hostname() == "" {
-		return fmt.Errorf("invalid request URL")
+	if _, err := canonicalURLOrigin(u); err != nil {
+		return err
 	}
-	loopback := isLoopbackHost(u.Hostname())
-	if scheme == "http" && !loopback {
+	if scheme == "http" && !isLoopbackHost(u.Hostname()) {
 		return fmt.Errorf("refusing to send credentials over plaintext http:// to non-loopback host %q; use https://", u.Hostname())
-	}
-	if c.savedCredOrigin != "" && !loopback {
-		gotOrigin := canonicalURLOrigin(u)
-		if gotOrigin != c.savedCredOrigin {
-			return fmt.Errorf("refusing to send saved credentials to overridden server %q (expected %q); pass --access-token / $MAKE_ACCESS_TOKEN explicitly or configure the profile/context", gotOrigin, c.savedCredOrigin)
-		}
 	}
 	return nil
 }
@@ -68,34 +139,95 @@ func isLoopbackHost(host string) bool {
 		return true
 	}
 	if addr, err := netip.ParseAddr(h); err == nil {
-		return addr.IsLoopback()
+		return addr.Unmap().IsLoopback()
 	}
 	return false
 }
 
-func canonicalOrigin(raw string) string {
-	u, err := url.Parse(strings.TrimSpace(raw))
+func canonicalOrigin(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("empty server URL")
+	}
+	u, err := url.Parse(trimmed)
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("invalid server URL: %w", err)
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("server URL must not include query or fragment")
 	}
 	return canonicalURLOrigin(u)
 }
 
-func canonicalURLOrigin(u *url.URL) string {
+func canonicalURLOrigin(u *url.URL) (string, error) {
 	if u == nil || u.Scheme == "" || u.Hostname() == "" {
-		return ""
+		return "", fmt.Errorf("invalid request URL")
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("URL must not include userinfo")
 	}
 	scheme := strings.ToLower(u.Scheme)
-	host := strings.ToLower(u.Hostname())
+	if scheme != "https" && scheme != "http" {
+		return "", fmt.Errorf("unsupported server URL scheme %q; use https://", u.Scheme)
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if addr, err := netip.ParseAddr(host); err == nil {
+		host = addr.Unmap().String()
+	}
 	port := u.Port()
-	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
-		port = ""
+	if port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return "", fmt.Errorf("invalid port %q", port)
+		}
+		if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+			port = ""
+		}
 	}
 	if strings.Contains(host, ":") {
 		host = "[" + host + "]"
 	}
 	if port != "" {
-		return scheme + "://" + host + ":" + port
+		return scheme + "://" + host + ":" + port, nil
 	}
-	return scheme + "://" + host
+	return scheme + "://" + host, nil
+}
+
+func sanitizeURL(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	cp := *u
+	cp.User = nil
+	if cp.RawQuery != "" {
+		q := cp.Query()
+		changed := false
+		for k := range q {
+			if isSensitiveQueryParam(k) {
+				q.Set(k, "[REDACTED]")
+				changed = true
+			}
+		}
+		if changed {
+			cp.RawQuery = q.Encode()
+		}
+	}
+	return cp.String()
+}
+
+func sanitizeDebugURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "[REDACTED_URL]"
+	}
+	return sanitizeURL(u)
+}
+
+func isSensitiveQueryParam(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	switch lower {
+	case "token", "access_token", "refresh_token", "id_token", "code", "state", "secret", "password", "passwd", "api_key", "apikey", "key", "auth", "authorization", "cookie", "signature", "sig":
+		return true
+	}
+	return strings.Contains(lower, "token") || strings.Contains(lower, "secret") || strings.Contains(lower, "password")
 }

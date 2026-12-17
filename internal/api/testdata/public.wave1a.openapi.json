@@ -3,7 +3,7 @@
   "info": {
     "title": "Make Agent 控制面 API",
     "version": "1.0.0-design",
-    "description": "Make Agent 公开控制面与 Control Gate 协议合同；数据面由 data.openapi.json 定义，浏览器 OAuth 由 ../browser/oauth.openapi.json 定义，Console 内部管理接口由 ../console/agent.openapi.json 定义。"
+    "description": "Make Agent 公开控制面与 Control Gate 协议合同。"
   },
   "servers": [
     {
@@ -1997,7 +1997,7 @@
           },
           "model": {
             "type": "string",
-            "description": "该供应商目录中的模型标识；不同供应商不要求同名，底层 Model ID/Endpoint ID 映射由 llm-service 处理。",
+            "description": "该供应商目录中的模型标识；不同供应商不要求同名，底层映射由平台模型服务处理。",
             "minLength": 1,
             "maxLength": 256
           },
@@ -2020,7 +2020,7 @@
           "model",
           "isMultiModal"
         ],
-        "description": "某个服务供应商提供的可调用模型。Key Center 经 llm-service 提供只读目录；同系列模型由不同供应商提供时为不同记录，不按 name/model 合并。",
+        "description": "某个服务供应商提供的可调用模型，由平台模型目录只读提供；同系列模型由不同供应商提供时为不同记录，不按 name/model 合并。",
         "maxProperties": 6
       },
       "Runtime": {
