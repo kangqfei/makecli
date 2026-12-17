@@ -1144,6 +1144,66 @@ func TestManifestLockGuardRejectsSymlinkAndHardlinkToDataFile(t *testing.T) {
 		if lock.Scopes[scope]["k1"] != initEntry || lock.baseline[scope]["k1"] != initEntry {
 			t.Fatalf("existing lock state corrupted on post-commit failure: scopes=%+v baseline=%+v", lock.Scopes, lock.baseline)
 		}
+
+		// 5) 提交后回读窗口内同 inode 原地截断与同长度原地覆写：均必须拦截且不得推进内存 Scopes/baseline。
+		for _, mode := range []string{"in_place_truncate", "in_place_same_len_overwrite"} {
+			t.Run(mode, func(t *testing.T) {
+				subLockPath := filepath.Join(dir, "remember-"+mode+".lock.json")
+				subLock, err := loadSkillLock(subLockPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				afterLockCommitRead = nil
+				if err := subLock.remember(scope, "k1", initEntry); err != nil {
+					t.Fatal(err)
+				}
+				mutated := false
+				afterLockCommitRead = func() {
+					if mutated {
+						return
+					}
+					mutated = true
+					if mode == "in_place_truncate" {
+						if terr := os.Truncate(subLockPath, 0); terr != nil {
+							t.Fatal(terr)
+						}
+						return
+					}
+					curBytes, rerr := os.ReadFile(subLockPath)
+					if rerr != nil {
+						t.Fatal(rerr)
+					}
+					tampered := bytes.Replace(curBytes, []byte("skill_new"), []byte("skill_bad"), 1)
+					if len(tampered) != len(curBytes) || bytes.Equal(tampered, curBytes) {
+						t.Fatalf("failed to build same-length tampered payload")
+					}
+					wf, oerr := os.OpenFile(subLockPath, os.O_WRONLY, 0o600)
+					if oerr != nil {
+						t.Fatal(oerr)
+					}
+					if _, werr := wf.WriteAt(tampered, 0); werr != nil {
+						_ = wf.Close()
+						t.Fatal(werr)
+					}
+					if cerr := wf.Close(); cerr != nil {
+						t.Fatal(cerr)
+					}
+				}
+				err = subLock.remember(scope, "k2", newEntry)
+				if err == nil || !strings.Contains(err.Error(), "post-commit verification") {
+					t.Fatalf("%s: expected post-commit modification failure, got %v", mode, err)
+				}
+				if _, exists := subLock.Scopes[scope]["k2"]; exists {
+					t.Fatalf("%s: lock.Scopes advanced for k2 despite in-place mutation: %+v", mode, subLock.Scopes)
+				}
+				if _, exists := subLock.baseline[scope]["k2"]; exists {
+					t.Fatalf("%s: lock.baseline advanced for k2 despite in-place mutation: %+v", mode, subLock.baseline)
+				}
+				if subLock.Scopes[scope]["k1"] != initEntry || subLock.baseline[scope]["k1"] != initEntry {
+					t.Fatalf("%s: existing lock state corrupted: scopes=%+v baseline=%+v", mode, subLock.Scopes, subLock.baseline)
+				}
+			})
+		}
 	})
 }
 

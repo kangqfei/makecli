@@ -402,27 +402,108 @@ func TestStrictErrorEnvelopeOptionalFieldsAndLengths(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects malformed optional fields and oversized msg as non-strict", func(t *testing.T) {
+	t.Run("accepts details at exact x-make-json-limits boundaries", func(t *testing.T) {
+		arr256 := "[" + strings.Repeat("0,", 255) + "0]"
+		str32768 := strings.Repeat("s", 32768)
+		deep16 := strings.Repeat(`{"a":`, 15) + `{"leaf":"ok"}` + strings.Repeat(`}`, 15)
+		var obj128 strings.Builder
+		obj128.WriteByte('{')
+		for i := range 128 {
+			if i > 0 {
+				obj128.WriteByte(',')
+			}
+			fmt.Fprintf(&obj128, `"k%03d":1`, i)
+		}
+		obj128.WriteByte('}')
+		nestedKey128 := `{"nested":{"` + strings.Repeat("k", 128) + `":1}}`
+		// 精确 8192 个节点：1 根对象 + 31*(1 数组 + 256 元素) + 1*(1 数组 + 223 元素) = 1 + 7967 + 224 = 8192。
+		var nodes8192 strings.Builder
+		nodes8192.WriteByte('{')
+		for i := range 31 {
+			if i > 0 {
+				nodes8192.WriteByte(',')
+			}
+			fmt.Fprintf(&nodes8192, `"a%02d":%s`, i, arr256)
+		}
+		nodes8192.WriteString(`,"last":[` + strings.Repeat("0,", 222) + `0]}`)
+
+		for _, tc := range []struct {
+			name    string
+			details string
+		}{
+			{"256 array items", `{"x":` + arr256 + `}`},
+			{"32768 string chars", `{"x":"` + str32768 + `"}`},
+			{"depth 16 nested objects", deep16},
+			{"128 nested properties", `{"nested":` + obj128.String() + `}`},
+			{"128-char nested key", nestedKey128},
+			{"8192 total nodes", nodes8192.String()},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := []byte(`{"code":404,"msg":"missing","data":{"reason":"not_found","details":` + tc.details + `}}`)
+				err := checkAgentResponse(404, raw, nil)
+				var e *AgentError
+				if !errors.As(err, &e) || !e.IsNotFound() {
+					t.Fatalf("%s: expected valid boundary details to satisfy IsNotFound, got %v", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects malformed optional fields, x-make-json-limits violations, duplicate keys and invalid UTF-8", func(t *testing.T) {
+		arr257 := "[" + strings.Repeat("0,", 256) + "0]"
+		deep17 := strings.Repeat(`{"a":`, 16) + `{}` + strings.Repeat(`}`, 16)
+		deep18 := strings.Repeat(`{"a":`, 17) + `{}` + strings.Repeat(`}`, 17)
+		var obj129 strings.Builder
+		obj129.WriteByte('{')
+		for i := range 129 {
+			if i > 0 {
+				obj129.WriteByte(',')
+			}
+			fmt.Fprintf(&obj129, `"k%03d":1`, i)
+		}
+		obj129.WriteByte('}')
+		arr256 := "[" + strings.Repeat("0,", 255) + "0]"
+		var nodes8193 strings.Builder
+		nodes8193.WriteByte('{')
+		for i := range 31 {
+			if i > 0 {
+				nodes8193.WriteByte(',')
+			}
+			fmt.Fprintf(&nodes8193, `"a%02d":%s`, i, arr256)
+		}
+		nodes8193.WriteString(`,"last":[` + strings.Repeat("0,", 223) + `0]}`)
+
 		badCases := []struct {
 			name string
-			raw  string
+			raw  []byte
 		}{
-			{"integer requestId", `{"code":404,"msg":"missing","data":{"reason":"not_found","requestId":42}}`},
-			{"empty requestId", `{"code":404,"msg":"missing","data":{"reason":"not_found","requestId":""}}`},
-			{"overlong requestId", `{"code":404,"msg":"missing","data":{"reason":"not_found","requestId":"` + strings.Repeat("r", 129) + `"}}`},
-			{"negative currentRevision", `{"code":404,"msg":"missing","data":{"reason":"not_found","currentRevision":-1}}`},
-			{"oversized integer currentRevision", `{"code":404,"msg":"missing","data":{"reason":"not_found","currentRevision":9007199254740992}}`},
-			{"object currentRevision", `{"code":404,"msg":"missing","data":{"reason":"not_found","currentRevision":{}}}`},
-			{"whitespace in string currentRevision", `{"code":404,"msg":"missing","data":{"reason":"not_found","currentRevision":"rev 1"}}`},
-			{"empty string currentRevision", `{"code":404,"msg":"missing","data":{"reason":"not_found","currentRevision":""}}`},
-			{"array details", `{"code":404,"msg":"missing","data":{"reason":"not_found","details":[]}}`},
-			{"null details", `{"code":404,"msg":"missing","data":{"reason":"not_found","details":null}}`},
-			{"msg exceeding 4096 chars", `{"code":404,"msg":"` + strings.Repeat("m", 4097) + `","data":{"reason":"not_found"}}`},
-			{"reason exceeding 128 chars", `{"code":404,"msg":"missing","data":{"reason":"` + strings.Repeat("e", 129) + `"}}`},
+			{"integer requestId", []byte(`{"code":404,"msg":"missing","data":{"reason":"not_found","requestId":42}}`)},
+			{"empty requestId", []byte(`{"code":404,"msg":"missing","data":{"reason":"not_found","requestId":""}}`)},
+			{"overlong requestId", []byte(`{"code":404,"msg":"missing","data":{"reason":"not_found","requestId":"` + strings.Repeat("r", 129) + `"}}`)},
+			{"negative currentRevision", []byte(`{"code":404,"msg":"missing","data":{"reason":"not_found","currentRevision":-1}}`)},
+			{"oversized integer currentRevision", []byte(`{"code":404,"msg":"missing","data":{"reason":"not_found","currentRevision":9007199254740992}}`)},
+			{"object currentRevision", []byte(`{"code":404,"msg":"missing","data":{"reason":"not_found","currentRevision":{}}}`)},
+			{"whitespace in string currentRevision", []byte(`{"code":404,"msg":"missing","data":{"reason":"not_found","currentRevision":"rev 1"}}`)},
+			{"empty string currentRevision", []byte(`{"code":404,"msg":"missing","data":{"reason":"not_found","currentRevision":""}}`)},
+			{"array details", []byte(`{"code":404,"msg":"missing","data":{"reason":"not_found","details":[]}}`)},
+			{"null details", []byte(`{"code":404,"msg":"missing","data":{"reason":"not_found","details":null}}`)},
+			{"msg exceeding 4096 chars", []byte(`{"code":404,"msg":"` + strings.Repeat("m", 4097) + `","data":{"reason":"not_found"}}`)},
+			{"reason exceeding 128 chars", []byte(`{"code":404,"msg":"missing","data":{"reason":"` + strings.Repeat("e", 129) + `"}}`)},
+			{"details 257 array items", []byte(`{"code":404,"msg":"missing","data":{"reason":"not_found","details":{"x":` + arr257 + `}}}`)},
+			{"details 32769 string chars", []byte(`{"code":404,"msg":"missing","data":{"reason":"not_found","details":{"x":"` + strings.Repeat("s", 32769) + `"}}}`)},
+			{"details 129-char nested key", []byte(`{"code":404,"msg":"missing","data":{"reason":"not_found","details":{"nested":{"` + strings.Repeat("k", 129) + `":1}}}}`)},
+			{"details nesting depth 17", []byte(`{"code":404,"msg":"missing","data":{"reason":"not_found","details":` + deep17 + `}}`)},
+			{"details nesting depth 18", []byte(`{"code":404,"msg":"missing","data":{"reason":"not_found","details":` + deep18 + `}}`)},
+			{"details nested object 129 properties", []byte(`{"code":404,"msg":"missing","data":{"reason":"not_found","details":{"nested":` + obj129.String() + `}}}`)},
+			{"details 8193 total nodes", []byte(`{"code":404,"msg":"missing","data":{"reason":"not_found","details":` + nodes8193.String() + `}}`)},
+			{"details top-level duplicate key", []byte(`{"code":404,"msg":"missing","data":{"reason":"not_found","details":{"a":1,"a":2}}}`)},
+			{"details nested duplicate key", []byte(`{"code":404,"msg":"missing","data":{"reason":"not_found","details":{"x":{"k":1,"k":2}}}}`)},
+			{"invalid UTF-8 in msg", append(append([]byte(`{"code":404,"msg":"bad`), 0xff), []byte(`","data":{"reason":"not_found"}}`)...)},
+			{"invalid UTF-8 in details", append(append([]byte(`{"code":404,"msg":"missing","data":{"reason":"not_found","details":{"x":"`), 0xff), []byte(`"}}}`)...)},
 		}
 		for _, tc := range badCases {
 			t.Run(tc.name, func(t *testing.T) {
-				err := checkAgentResponse(404, []byte(tc.raw), nil)
+				err := checkAgentResponse(404, tc.raw, nil)
 				var e *AgentError
 				if !errors.As(err, &e) {
 					t.Fatalf("expected AgentError, got %T", err)

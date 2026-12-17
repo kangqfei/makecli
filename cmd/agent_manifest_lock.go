@@ -335,8 +335,9 @@ func commitLockTempFileAttempt(parentRoot *os.Root, tmpName, targetName string, 
 }
 
 func verifyCommittedLockFileWithHook(parentRoot *os.Root, targetName string, expectedTmpInfo os.FileInfo, expectedContent []byte, afterCommitRead func()) error {
+	expectedSize := int64(len(expectedContent))
 	st, err := parentRoot.Lstat(targetName)
-	if err != nil || !st.Mode().IsRegular() || !os.SameFile(expectedTmpInfo, st) {
+	if err != nil || !st.Mode().IsRegular() || !os.SameFile(expectedTmpInfo, st) || st.Size() != expectedSize {
 		return fmt.Errorf("skill lock %q identity verification failed after commit", targetName)
 	}
 	f, err := parentRoot.Open(targetName)
@@ -344,7 +345,7 @@ func verifyCommittedLockFileWithHook(parentRoot *os.Root, targetName string, exp
 		return err
 	}
 	fdInfo, sErr := f.Stat()
-	if sErr != nil || !fdInfo.Mode().IsRegular() || !os.SameFile(expectedTmpInfo, fdInfo) {
+	if sErr != nil || !fdInfo.Mode().IsRegular() || !os.SameFile(expectedTmpInfo, fdInfo) || fdInfo.Size() != expectedSize {
 		_ = f.Close()
 		return fmt.Errorf("skill lock %q opened handle identity verification failed after commit", targetName)
 	}
@@ -365,16 +366,68 @@ func verifyCommittedLockFileWithHook(parentRoot *os.Root, targetName string, exp
 			return cErr
 		}
 		postSt, pErr := parentRoot.Lstat(targetName)
-		if pErr != nil || !postSt.Mode().IsRegular() || !os.SameFile(expectedTmpInfo, postSt) {
-			return fmt.Errorf("skill lock %q directory entry replaced during post-commit verification", targetName)
+		if pErr != nil || !postSt.Mode().IsRegular() || !os.SameFile(expectedTmpInfo, postSt) ||
+			postSt.Size() != expectedSize || !postSt.ModTime().Equal(fdInfo.ModTime()) {
+			return fmt.Errorf("skill lock %q modified or replaced during post-commit verification", targetName)
+		}
+		rf, oErr := parentRoot.Open(targetName)
+		if oErr != nil {
+			return oErr
+		}
+		rfInfo, rsErr := rf.Stat()
+		if rsErr != nil || !rfInfo.Mode().IsRegular() || !os.SameFile(expectedTmpInfo, rfInfo) ||
+			rfInfo.Size() != expectedSize || !rfInfo.ModTime().Equal(fdInfo.ModTime()) {
+			_ = rf.Close()
+			return fmt.Errorf("skill lock %q modified or replaced during post-commit verification", targetName)
+		}
+		recheck, rrErr := io.ReadAll(io.LimitReader(rf, maxSkillLockBytes+1))
+		rcErr := rf.Close()
+		if rrErr != nil {
+			return rrErr
+		}
+		if rcErr != nil {
+			return rcErr
+		}
+		if !bytes.Equal(recheck, expectedContent) {
+			return fmt.Errorf("skill lock %q content modified during post-commit verification", targetName)
+		}
+		finalSt, finalErr := parentRoot.Lstat(targetName)
+		if finalErr != nil || !finalSt.Mode().IsRegular() || !os.SameFile(expectedTmpInfo, finalSt) ||
+			finalSt.Size() != expectedSize || !finalSt.ModTime().Equal(fdInfo.ModTime()) {
+			return fmt.Errorf("skill lock %q modified or replaced during post-commit verification", targetName)
 		}
 		return nil
 	}
-	// Unix 上保留已验证句柄直至复核完目标目录项身份，防止回读窗口内目录项被替换为不同对象。
+	// Unix 上保持已验证句柄直至完成最终目录项与句柄元数据及二次回读复核，
+	// 防止读取窗口内目录项替换、同 inode 原地截断或同长度同时间片原地覆写。
 	postSt, pErr := parentRoot.Lstat(targetName)
+	postFd, fErr := f.Stat()
+	if pErr != nil || !postSt.Mode().IsRegular() || !os.SameFile(expectedTmpInfo, postSt) ||
+		postSt.Size() != expectedSize || !postSt.ModTime().Equal(fdInfo.ModTime()) {
+		_ = f.Close()
+		return fmt.Errorf("skill lock %q modified or replaced during post-commit verification", targetName)
+	}
+	if fErr != nil || !postFd.Mode().IsRegular() || !os.SameFile(expectedTmpInfo, postFd) ||
+		postFd.Size() != expectedSize || !postFd.ModTime().Equal(fdInfo.ModTime()) {
+		_ = f.Close()
+		return fmt.Errorf("skill lock %q modified or replaced during post-commit verification", targetName)
+	}
+	if _, seekErr := f.Seek(0, io.SeekStart); seekErr != nil {
+		_ = f.Close()
+		return seekErr
+	}
+	recheck, rrErr := io.ReadAll(io.LimitReader(f, maxSkillLockBytes+1))
+	finalSt, finalErr := parentRoot.Lstat(targetName)
 	cErr := f.Close()
-	if pErr != nil || !postSt.Mode().IsRegular() || !os.SameFile(expectedTmpInfo, postSt) {
-		return fmt.Errorf("skill lock %q directory entry replaced during post-commit verification", targetName)
+	if rrErr != nil {
+		return rrErr
+	}
+	if !bytes.Equal(recheck, expectedContent) {
+		return fmt.Errorf("skill lock %q content modified during post-commit verification", targetName)
+	}
+	if finalErr != nil || !finalSt.Mode().IsRegular() || !os.SameFile(expectedTmpInfo, finalSt) ||
+		finalSt.Size() != expectedSize || !finalSt.ModTime().Equal(fdInfo.ModTime()) {
+		return fmt.Errorf("skill lock %q modified or replaced during post-commit verification", targetName)
 	}
 	if cErr != nil {
 		return cErr

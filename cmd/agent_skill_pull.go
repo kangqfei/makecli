@@ -69,7 +69,7 @@ func validatePullOutputPath(out string) (string, error) {
 	for _, part := range strings.FieldsFunc(rest, func(r rune) bool {
 		return r == os.PathSeparator || r == '/'
 	}) {
-		if strings.EqualFold(strings.TrimRight(part, ". "), ".git") {
+		if isDotGitPathPart(part) {
 			return "", fmt.Errorf("unsafe output directory")
 		}
 	}
@@ -77,7 +77,7 @@ func validatePullOutputPath(out string) (string, error) {
 }
 
 // validatePullOutputPrecheck 在发起 Meta/GetPlugin 网络请求前做无副作用的本地输出目录校验（不创建任何目录），
-// 提前拦截根目录、.git 及任意 .git 子目录、工作目录及其祖先、已存在父路径符号链接以及非空目录缺 --force。
+// 提前拦截根目录、.git 及任意 .git 子目录/别名、工作目录及其祖先、已存在父路径符号链接以及非空目录缺 --force。
 func validatePullOutputPrecheck(out string, force bool) error {
 	rawDest, err := validatePullOutputPath(out)
 	if err != nil {
@@ -88,7 +88,7 @@ func validatePullOutputPrecheck(out string, force bool) error {
 	} else if blocked {
 		return fmt.Errorf("cannot replace working directory or its ancestors")
 	}
-	parentRoot, baseName, _, err := openNoSymlinkParent(rawDest, false)
+	parentRoot, baseName, _, err := openNoSymlinkParentRejectingDotGit(rawDest, false)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -102,6 +102,9 @@ func validatePullOutputPrecheck(out string, force bool) error {
 	}
 	if err != nil {
 		return err
+	}
+	if sameAsSiblingDotGit(parentRoot, info) {
+		return fmt.Errorf("unsafe output directory")
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return fmt.Errorf("--out must be a directory, symlinks forbidden")
@@ -151,8 +154,8 @@ func installSkill(out string, force bool, pkg *api.PluginPackage, fetch func(str
 	if err != nil {
 		return err
 	}
-	// 逐级检查父路径拒绝符号链接，并在固定父目录句柄上创建缺失的中间目录。
-	parentRoot, baseName, resolvedParent, err := openNoSymlinkParent(rawDest, true)
+	// 逐级检查父路径拒绝符号链接与 .git 别名，并在固定父目录句柄上创建缺失的中间目录。
+	parentRoot, baseName, resolvedParent, err := openNoSymlinkParentRejectingDotGit(rawDest, true)
 	if err != nil {
 		return err
 	}
@@ -172,6 +175,9 @@ func installSkill(out string, force bool, pkg *api.PluginPackage, fetch func(str
 		return err
 	}
 	if info != nil {
+		if sameAsSiblingDotGit(parentRoot, info) {
+			return fmt.Errorf("unsafe output directory")
+		}
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 			return fmt.Errorf("--out must be a directory, symlinks forbidden")
 		}

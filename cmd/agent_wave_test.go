@@ -1087,12 +1087,19 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 			}
 		}
 		cleanDir := testSkillDir(t)
-		writeTestFile(t, filepath.Join(cleanDir, skillEntry), []byte("---\nname: auth-doc\ndescription: Auth notes\n---\n\nIf a Make file download requires a bearer token, or already uses bearer auth, send `Authorization: Bearer <JWT Token>`, `Authorization: Bearer ${TOKEN}`, or `Authorization: Bearer {{TOKEN}}`.\n"))
+		writeTestFile(t, filepath.Join(cleanDir, skillEntry), []byte("---\nname: auth-doc\ndescription: Auth notes\n---\n\nIf a Make file download requires a bearer token, or already uses bearer auth, send `Authorization: Bearer <JWT Token>`, `Authorization: Bearer ${TOKEN}`, `Authorization: Bearer {{TOKEN}}`, `curl -H \"Authorization: Bearer ${TOKEN}\"`, or `curl -H 'Authorization: Bearer <JWT Token>'`.\n"))
 		if _, _, err := skillSource(cleanDir); err != nil {
 			t.Fatalf("natural-language bearer documentation rejected: %v", err)
 		}
-		if err := validatePromptText("--prompt", "Service already uses bearer auth and requires a bearer token."); err != nil {
-			t.Fatalf("natural-language bearer prompt rejected: %v", err)
+		for _, okPrompt := range []string{
+			"Service already uses bearer auth and requires a bearer token.",
+			`curl -H "Authorization: Bearer ${TOKEN}"`,
+			`curl -H 'Authorization: Bearer <JWT Token>'`,
+			`curl -H "Authorization: Bearer {{TOKEN}}" -H "X-Foo: 1"`,
+		} {
+			if err := validatePromptText("--prompt", okPrompt); err != nil {
+				t.Fatalf("legitimate bearer prompt %q rejected: %v", okPrompt, err)
+			}
 		}
 		for _, bad := range []string{
 			"Use Bearer abcde now",
@@ -1107,11 +1114,27 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 			"Authorization: Bearer {real_secret",
 			"Authorization: Bearer <tok>extra",
 			"Authorization: Bearer <secret_canary and note > 0",
+			`curl -H "Authorization: Bearer <tok>extra"`,
+			`curl -H 'Authorization: Bearer $real_secret'`,
+			`curl -H "Authorization: Bearer ${TOKEN} extra"`,
+			`curl -H "Authorization: Bearer ACCESS"`,
+			`curl -H "Authorization: Bearer token"`,
+			"Authorization: Bearer\n  CANARY987654",
+			"Bearer\r\n  CANARY987654",
+			"Bearer \nCANARY987654",
+			"Authorization: Token\n  CANARY987654",
+			"Authorization: Basic\n  dTpw",
 			"Use Bearer xyz now",
 		} {
 			if err := validatePromptText("--prompt", bad); err == nil {
 				t.Errorf("prompt %q must be rejected", bad)
 			}
+		}
+		// 跨行 Skill 附件中的明文凭据同样必须拦截，且不泄露 canary。
+		badAttachDir := testSkillDir(t)
+		writeTestFile(t, filepath.Join(badAttachDir, "headers.txt"), []byte("Authorization: Bearer\n  CANARY987654\n"))
+		if _, _, err := skillSource(badAttachDir); err == nil || strings.Contains(err.Error(), "CANARY987654") {
+			t.Fatalf("expected non-leaking rejection for multiline Bearer in Skill attachment, got %v", err)
 		}
 		for _, badCfg := range []string{
 			"Bearer ClIeNt",
@@ -1121,10 +1144,21 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 			"Bearer auth",
 			"Bearer <JWT Token>",
 			"Authorization: Bearer $real_secret",
+			"Authorization: Bearer\n  CANARY987654",
+			"Bearer\r\n  CANARY987654",
+			"Bearer \nCANARY987654",
+			"Authorization: Token\n  CANARY987654",
+			`curl -H "Authorization: Bearer ${TOKEN}"`,
 		} {
 			if err := checkConfig(map[string]any{"authHeader": badCfg}); err == nil {
 				t.Errorf("structured config authHeader=%q must be rejected", badCfg)
 			}
+		}
+
+		// 验证无换行的超长合法 Bearer 说明文本不误报（线性扩展性能由 BenchmarkContainsSecretTextLongSingleLine 单独度量）。
+		longProse := strings.Repeat("a bearer token ", 36000) // ~540 KiB single line, 36,000 matches
+		if containsSecretText(longProse) {
+			t.Fatal("long single-line natural-language bearer prose falsely rejected")
 		}
 	})
 
@@ -1152,6 +1186,8 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 			{".git objects subdir", filepath.Join("project", ".git", "objects")},
 			{".git refs subdir", filepath.Join("project", ".git", "refs")},
 			{"uppercase .GIT hooks subdir", filepath.Join("project", ".GIT", "hooks")},
+			{"NTFS short name GIT~1 objects", filepath.Join("project", "GIT~1", "objects")},
+			{"NTFS short name git~1 trailing dot", filepath.Join("project", "git~1.", "hooks")},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				base := t.TempDir()
@@ -1194,6 +1230,42 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 					t.Fatalf("unexpected staging leftovers near %s: %v %v", out, leftovers, gerr)
 				}
 			})
+		}
+
+		// 纯路径分量变体覆盖（NTFS 8.3 短名、尾点/尾空格、Alternate Data Stream、HFS+ 零宽字符）以及同级 .git 对象身份比对。
+		for _, badPart := range []string{".git", ".GIT", ".git.", ".git ", ".git . ", ".git::$INDEX_ALLOCATION", "git~1", "GIT~1", "git~1.", "GIT~1 ", "git~1::$INDEX_ALLOCATION", ".g\u200cit"} {
+			if !isDotGitPathPart(badPart) {
+				t.Errorf("isDotGitPathPart(%q) = false, want true", badPart)
+			}
+			if _, err := validatePullOutputPath(filepath.Join(t.TempDir(), "project", badPart, "objects")); err == nil {
+				t.Errorf("validatePullOutputPath accepted dotgit variant %q", badPart)
+			}
+		}
+		for _, badPkgPath := range []string{"git~1/config", "sub/GIT~1/HEAD", ".g\u200cit/HEAD"} {
+			if err := safePackagePath(badPkgPath); err == nil {
+				t.Errorf("safePackagePath accepted dotgit variant %q", badPkgPath)
+			}
+		}
+		if err := safePackagePath(".github/workflows/ci.yml"); err != nil {
+			t.Fatalf("safePackagePath falsely rejected .github path: %v", err)
+		}
+		aliasDir := t.TempDir()
+		if err := os.Mkdir(filepath.Join(aliasDir, ".git"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(filepath.Join(aliasDir, "regular"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		aliasRoot, err := os.OpenRoot(aliasDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = aliasRoot.Close() }()
+		if dotGitInfo, err := aliasRoot.Lstat(".git"); err != nil || !sameAsSiblingDotGit(aliasRoot, dotGitInfo) {
+			t.Fatalf("sameAsSiblingDotGit did not match sibling .git: err=%v", err)
+		}
+		if regInfo, err := aliasRoot.Lstat("regular"); err != nil || sameAsSiblingDotGit(aliasRoot, regInfo) {
+			t.Fatalf("sameAsSiblingDotGit falsely matched regular directory: err=%v", err)
 		}
 
 		// 对照正例：.github 目录不误判为 .git。
@@ -1619,4 +1691,20 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 			}
 		}
 	})
+}
+
+func BenchmarkContainsSecretTextLongSingleLine(b *testing.B) {
+	for _, kb := range []int{128, 256, 512, 1024} {
+		b.Run(fmt.Sprintf("%dKiB", kb), func(b *testing.B) {
+			unit := "a bearer token "
+			text := strings.Repeat(unit, (kb*1024)/len(unit))
+			b.SetBytes(int64(len(text)))
+			b.ResetTimer()
+			for range b.N {
+				if containsSecretText(text) {
+					b.Fatal("unexpected false positive")
+				}
+			}
+		})
+	}
 }

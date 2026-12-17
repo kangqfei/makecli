@@ -170,12 +170,16 @@ func checkAgentResponse(status int, raw []byte, headers [][2]string) error {
 }
 
 const (
-	maxErrorReasonChars       = 128
-	maxErrorRequestIDChars    = 128
-	maxErrorRevisionChars     = 256
-	maxErrorDetailsBytes      = 65536
-	maxErrorDetailsProperties = 128
-	maxErrorDetailsKeyChars   = 128
+	maxErrorReasonChars        = 128
+	maxErrorRequestIDChars     = 128
+	maxErrorRevisionChars      = 256
+	maxErrorDetailsBytes       = 65536
+	maxErrorDetailsDepth       = 16
+	maxErrorDetailsNodes       = 8192
+	maxErrorDetailsProperties  = 128
+	maxErrorDetailsArrayItems  = 256
+	maxErrorDetailsStringChars = 32768
+	maxErrorDetailsKeyChars    = 128
 )
 
 // parseStrictErrorEnvelope 严格对齐公开 OpenAPI Error Schema（root: code[400..599]/msg[0..4096]/data；
@@ -256,21 +260,130 @@ func decodeStrictCurrentRevision(raw json.RawMessage) (string, bool) {
 	return "", false
 }
 
+type detailsBudget struct {
+	nodes int
+}
+
+func (b *detailsBudget) takeNode() bool {
+	b.nodes++
+	return b.nodes <= maxErrorDetailsNodes
+}
+
+// decodeStrictErrorDetails 按 OpenAPI Error.data.details 的全部 x-make-json-limits 约束递归解析非 null JSON 对象：
+// 拒绝非法 UTF-8、重复对象键，并在每一层强制 maxBytes/maxDepth/maxNodes/maxPropertiesPerObject/maxArrayItems/maxStringCharacters/maxKeyCharacters。
 func decodeStrictErrorDetails(raw json.RawMessage) (map[string]any, bool) {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) < 2 || len(trimmed) > maxErrorDetailsBytes || trimmed[0] != '{' {
+	if len(trimmed) < 2 || len(trimmed) > maxErrorDetailsBytes || trimmed[0] != '{' || !utf8.Valid(trimmed) {
 		return nil, false
 	}
-	var m map[string]any
-	if err := json.Unmarshal(trimmed, &m); err != nil || m == nil || len(m) > maxErrorDetailsProperties {
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil {
 		return nil, false
 	}
-	for k := range m {
-		if utf8.RuneCountInString(k) > maxErrorDetailsKeyChars {
-			return nil, false
-		}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return nil, false
+	}
+	var budget detailsBudget
+	m, ok := parseStrictDetailsObject(dec, 1, &budget)
+	if !ok {
+		return nil, false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, false
 	}
 	return m, true
+}
+
+func parseStrictDetailsObject(dec *json.Decoder, depth int, budget *detailsBudget) (map[string]any, bool) {
+	if depth > maxErrorDetailsDepth || !budget.takeNode() {
+		return nil, false
+	}
+	out := make(map[string]any)
+	for dec.More() {
+		if len(out) >= maxErrorDetailsProperties {
+			return nil, false
+		}
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, false
+		}
+		key, ok := keyTok.(string)
+		if !ok || utf8.RuneCountInString(key) > maxErrorDetailsKeyChars {
+			return nil, false
+		}
+		if _, dup := out[key]; dup {
+			return nil, false
+		}
+		val, ok := parseStrictDetailsValue(dec, depth+1, budget)
+		if !ok {
+			return nil, false
+		}
+		out[key] = val
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, false
+	}
+	if d, ok := endTok.(json.Delim); !ok || d != '}' {
+		return nil, false
+	}
+	return out, true
+}
+
+func parseStrictDetailsArray(dec *json.Decoder, depth int, budget *detailsBudget) ([]any, bool) {
+	if depth > maxErrorDetailsDepth || !budget.takeNode() {
+		return nil, false
+	}
+	out := make([]any, 0)
+	for dec.More() {
+		if len(out) >= maxErrorDetailsArrayItems {
+			return nil, false
+		}
+		item, ok := parseStrictDetailsValue(dec, depth+1, budget)
+		if !ok {
+			return nil, false
+		}
+		out = append(out, item)
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, false
+	}
+	if d, ok := endTok.(json.Delim); !ok || d != ']' {
+		return nil, false
+	}
+	return out, true
+}
+
+func parseStrictDetailsValue(dec *json.Decoder, depth int, budget *detailsBudget) (any, bool) {
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, false
+	}
+	switch v := tok.(type) {
+	case json.Delim:
+		switch v {
+		case '{':
+			return parseStrictDetailsObject(dec, depth, budget)
+		case '[':
+			return parseStrictDetailsArray(dec, depth, budget)
+		default:
+			return nil, false
+		}
+	case string:
+		if !budget.takeNode() || utf8.RuneCountInString(v) > maxErrorDetailsStringChars {
+			return nil, false
+		}
+		return v, true
+	case float64, bool, nil:
+		if !budget.takeNode() {
+			return nil, false
+		}
+		return v, true
+	default:
+		return nil, false
+	}
 }
 
 // Capabilities is tied to a single response, never a client's previous request.

@@ -23,16 +23,16 @@ import (
 )
 
 const (
-	maxPromptBytes    = 32768 * utf8.UTFMax
-	maxSkillLockBytes = 1 << 20
+	maxPromptBytes          = 32768 * utf8.UTFMax
+	maxSkillLockBytes       = 1 << 20
+	maxPlaceholderScanBytes = 258
 )
 
 var (
-	secretBearerPrefixRe   = regexp.MustCompile(`(?i)\bbearer[ \t]+`)
-	secretAuthHdrLineRe    = regexp.MustCompile(`(?i)\bauthorization\s*[:=]\s*(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\r\n,;\x60]+))`)
-	secretAuthSchemeRe     = regexp.MustCompile(`(?i)^\s*(?:bearer|basic|token)[ \t]+(.+?)\s*$`)
-	placeholderEnvRe       = regexp.MustCompile(`^\$\{[A-Za-z_][A-Za-z0-9_.-]*\}$`)
-	placeholderMustacheRe  = regexp.MustCompile(`^\{\{[ \t]*[A-Za-z_][A-Za-z0-9_.-]*[ \t]*\}\}$`)
+	secretBearerPrefixRe   = regexp.MustCompile(`(?i)\bbearer\s+`)
+	secretAuthHdrPrefixRe  = regexp.MustCompile(`(?i)\bauthorization\s*[:=]\s*["']?(?:bearer|basic|token)\s+`)
+	placeholderEnvRe       = regexp.MustCompile(`^\$\{[A-Za-z_][A-Za-z0-9_.-]{0,127}\}$`)
+	placeholderMustacheRe  = regexp.MustCompile(`^\{\{[ \t]*[A-Za-z_][A-Za-z0-9_.-]{0,127}[ \t]*\}\}$`)
 	placeholderAngleRe     = regexp.MustCompile(`^<[A-Za-z][A-Za-z0-9_.-]{0,63}(?: [A-Za-z0-9_.-]{1,63}){0,3}>$`)
 	secretBasicTokenRe     = regexp.MustCompile(`(?i)\bbasic\s+([A-Za-z0-9+/=_-]{4,})`)
 	secretCookieHdrPattern = regexp.MustCompile(`(?i)\bcookie\s*:\s*[^;\r\n=]+=[^;\r\n]+`)
@@ -52,7 +52,7 @@ var bearerProseStopwords = map[string]bool{
 }
 
 // bearerProseNouns 仅包含说明性文档上下文中紧跟在 "bearer" 后的严格小写认证术语名词，
-// 不包含 client/server/access/value 等普通词，且只允许在自然语言上下文中生效。
+// 不包含 client/server/access/value 等普通词，且只允许在同一行自然语言上下文中生效。
 var bearerProseNouns = map[string]bool{
 	"token":          true,
 	"tokens":         true,
@@ -67,13 +67,13 @@ var bearerProseNouns = map[string]bool{
 }
 
 // containsSecretText 检测说明性文本（Markdown 正文、普通文本附件、提示词）中是否包含明文凭据；
-// 允许明确的说明性上下文中的严格小写 "bearer token/auth" 短语与完整结构化占位符（<...>、${...}、{{...}}）。
+// 允许明确的同一行说明性上下文中的严格小写 "bearer token/auth" 短语与完整结构化占位符（<...>、${...}、{{...}}）。
 func containsSecretText(text string) bool {
 	return containsSecretWithMode(text, false)
 }
 
 // containsSecretConfigValue 检测结构化配置键值（插件 config、--model、声明式配置字段）中的明文凭据；
-// 结构化配置不适用自然语言 Bearer 豁免，也不放行任何独立 Bearer 认证值。
+// 结构化配置不适用自然语言 Bearer 豁免，也不放行任何独立或跨行 Bearer 认证值。
 func containsSecretConfigValue(text string) bool {
 	return containsSecretWithMode(text, true)
 }
@@ -91,43 +91,35 @@ func containsSecretWithMode(text string, strictStructured bool) bool {
 		containsSensitiveURLQuery(text)
 }
 
-func containsAuthHeaderCredential(text string, strictStructured bool) bool {
-	for _, m := range secretAuthHdrLineRe.FindAllStringSubmatch(text, -1) {
-		rawVal := firstNonEmpty(m[1], m[2], m[3])
-		sm := secretAuthSchemeRe.FindStringSubmatch(rawVal)
-		if len(sm) < 2 {
-			continue
-		}
-		candidate := strings.TrimSpace(sm[1])
-		if candidate == "" {
-			continue
-		}
-		if !strictStructured && isCompletePlaceholder(candidate) {
-			continue
-		}
-		return true
+func boundedTail(s string, maxLen int) string {
+	if len(s) > maxLen {
+		return s[:maxLen]
 	}
-	return false
+	return s
 }
 
-func containsBearerCredential(text string, strictStructured bool) bool {
-	for _, loc := range secretBearerPrefixRe.FindAllStringIndex(text, -1) {
-		start, end := loc[0], loc[1]
-		rest := text[end:]
-		if nl := strings.IndexAny(rest, "\r\n"); nl >= 0 {
-			rest = rest[:nl]
+func containsAuthHeaderCredential(text string, strictStructured bool) bool {
+	for offset := 0; offset < len(text); {
+		loc := secretAuthHdrPrefixRe.FindStringIndex(text[offset:])
+		if loc == nil {
+			break
 		}
-		if !strictStructured && startsWithCompletePlaceholder(rest) {
+		start, end := offset+loc[0], offset+loc[1]
+		offset = end
+		if start > 0 && isASCIIWordChar(text[start-1]) {
 			continue
 		}
-		tok := leadingBearerToken(text[:start], rest)
-		if tok == "" {
+		hasNewline := strings.ContainsAny(text[start:end], "\r\n")
+		rest := boundedTail(text[end:], maxPlaceholderScanBytes)
+		openQuote := headerOpeningQuote(text, start, end)
+		val := extractAuthHeaderCandidate(rest, openQuote)
+		if val == "" {
 			continue
 		}
-		if strictStructured {
+		if strictStructured || hasNewline {
 			return true
 		}
-		if isBearerProseContext(text[:start], tok) {
+		if isCompletePlaceholder(val) {
 			continue
 		}
 		return true
@@ -135,15 +127,99 @@ func containsBearerCredential(text string, strictStructured bool) bool {
 	return false
 }
 
-func leadingBearerToken(before, rest string) string {
+func headerOpeningQuote(text string, start, end int) byte {
+	prefix := text[start:end]
+	if sep := strings.IndexAny(prefix, ":="); sep >= 0 {
+		afterSep := strings.TrimLeft(prefix[sep+1:], " \t\r\n")
+		if len(afterSep) > 0 && (afterSep[0] == '"' || afterSep[0] == '\'') {
+			return afterSep[0]
+		}
+	}
+	if start > 0 {
+		switch text[start-1] {
+		case '"', '\'', '`':
+			return text[start-1]
+		}
+	}
+	return 0
+}
+
+func extractAuthHeaderCandidate(rest string, openQuote byte) string {
+	if nl := strings.IndexAny(rest, "\r\n"); nl >= 0 {
+		rest = rest[:nl]
+	}
 	if rest == "" {
 		return ""
 	}
-	// 代码片段中的字符串字面量拼接（如 'Bearer ' + accessToken）以配对闭合引号结束，不视作明文凭据。
-	if (rest[0] == '\'' || rest[0] == '"') && len(before) > 0 && before[len(before)-1] == rest[0] {
+	if openQuote != 0 {
+		if closeIdx := strings.IndexByte(rest, openQuote); closeIdx >= 0 {
+			rest = rest[:closeIdx]
+		}
+		return strings.TrimSpace(rest)
+	}
+	if rest[0] == '"' || rest[0] == '\'' {
+		q := rest[0]
+		inner := rest[1:]
+		if closeIdx := strings.IndexByte(inner, q); closeIdx >= 0 {
+			return strings.TrimSpace(inner[:closeIdx])
+		}
+		return strings.TrimSpace(inner)
+	}
+	if cut := strings.IndexAny(rest, ",;\x60\"'"); cut >= 0 {
+		rest = rest[:cut]
+	}
+	return strings.TrimSpace(rest)
+}
+
+func containsBearerCredential(text string, strictStructured bool) bool {
+	for offset := 0; offset < len(text); {
+		loc := secretBearerPrefixRe.FindStringIndex(text[offset:])
+		if loc == nil {
+			break
+		}
+		start, end := offset+loc[0], offset+loc[1]
+		offset = end
+		// 正则使用切片 text[offset:] 搜索时，切片起点可能落在单词中间（如 "nonbearer "）；
+		// 显式核验 start 之前不是 ASCII 单词字符，保持与完整字符串上的 \b 语义完全一致。
+		if start > 0 && isASCIIWordChar(text[start-1]) {
+			continue
+		}
+		hasNewline := strings.ContainsAny(text[start:end], "\r\n")
+		rest := boundedTail(text[end:], maxPlaceholderScanBytes)
+		if nl := strings.IndexAny(rest, "\r\n"); nl >= 0 {
+			rest = rest[:nl]
+		}
+		if !strictStructured && !hasNewline && startsWithCompletePlaceholder(rest) {
+			continue
+		}
+		tok := leadingBearerToken(text, start, rest)
+		if tok == "" {
+			continue
+		}
+		if strictStructured || hasNewline {
+			return true
+		}
+		if isBearerProseContext(text, start, tok) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func isASCIIWordChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func leadingBearerToken(text string, start int, rest string) string {
+	if rest == "" {
 		return ""
 	}
+	// 字符串字面量拼接（如 'Bearer ' + accessToken）或空值闭合引号（如 "Authorization: Bearer "）不视作明文凭据。
 	if rest[0] == '\'' || rest[0] == '"' {
+		if (start > 0 && text[start-1] == rest[0]) || len(rest) == 1 || strings.IndexByte(" \t\r\n,;)]}+", rest[1]) >= 0 {
+			return ""
+		}
 		rest = rest[1:]
 	}
 	idx := strings.IndexAny(rest, " \t\"'`,;")
@@ -206,15 +282,26 @@ func startsWithCompletePlaceholder(rest string) bool {
 	}
 }
 
-func isBearerProseContext(beforeRaw, tok string) bool {
-	if nl := strings.LastIndexAny(beforeRaw, "\r\n"); nl >= 0 {
-		beforeRaw = beforeRaw[nl+1:]
+func prevSameLineNonSpace(text string, pos int) (byte, bool) {
+	for i := pos - 1; i >= 0; i-- {
+		switch text[i] {
+		case ' ', '\t':
+			continue
+		case '\r', '\n':
+			return 0, false
+		default:
+			return text[i], true
+		}
 	}
-	before := strings.TrimRight(beforeRaw, " \t")
-	if before == "" {
+	return 0, false
+}
+
+func isBearerProseContext(text string, start int, tok string) bool {
+	prev, ok := prevSameLineNonSpace(text, start)
+	if !ok {
 		return false
 	}
-	switch before[len(before)-1] {
+	switch prev {
 	case ':', '=', '"', '\'', '{', '[', ',':
 		return false
 	}
@@ -350,10 +437,88 @@ func readPromptFile(path string) (string, error) {
 	return prompt, nil
 }
 
+// hfsIgnoredDotGitCodepoints 对应 HFS+ 路径规范化会忽略的零宽/格式控制字符，用于拦截变形的 .git 路径分量。
+var hfsIgnoredDotGitCodepoints = map[rune]struct{}{
+	0x200c: {}, 0x200d: {}, 0x200e: {}, 0x200f: {},
+	0x202a: {}, 0x202b: {}, 0x202c: {}, 0x202d: {}, 0x202e: {},
+	0x206a: {}, 0x206b: {}, 0x206c: {}, 0x206d: {}, 0x206e: {}, 0x206f: {},
+	0xfeff: {},
+}
+
+// isDotGitPathPart 识别 .git 及其 NTFS（git~1、尾点/尾空格、Alternate Data Stream）与 HFS+ 零宽字符变形，
+// 放行 .github / .gitignore / .gitmodules 等合法名称。
+func isDotGitPathPart(part string) bool {
+	if isNTFSDotGitPart(part) || isHFSDotGitPart(part) {
+		return true
+	}
+	return false
+}
+
+func isNTFSDotGitPart(part string) bool {
+	lower := strings.ToLower(part)
+	var i int
+	switch {
+	case strings.HasPrefix(lower, ".git"):
+		i = 4
+	case strings.HasPrefix(lower, "git~1"):
+		i = 5
+	default:
+		return false
+	}
+	for ; i < len(lower); i++ {
+		c := lower[i]
+		if c == ':' {
+			return true
+		}
+		if c != '.' && c != ' ' {
+			return false
+		}
+	}
+	return true
+}
+
+func isHFSDotGitPart(part string) bool {
+	var filtered [5]byte
+	n := 0
+	for _, r := range part {
+		if _, skip := hfsIgnoredDotGitCodepoints[r]; skip {
+			continue
+		}
+		if r > 127 || n >= len(filtered) {
+			return false
+		}
+		b := byte(r)
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		filtered[n] = b
+		n++
+	}
+	return n == 4 && string(filtered[:4]) == ".git"
+}
+
+func sameAsSiblingDotGit(parentRoot *os.Root, info os.FileInfo) bool {
+	if parentRoot == nil || info == nil {
+		return false
+	}
+	dotGitInfo, err := parentRoot.Lstat(".git")
+	return err == nil && os.SameFile(info, dotGitInfo)
+}
+
 // openNoSymlinkParent 从卷根逐级检查并打开 path 的父目录为 *os.Root，拒绝任意中间符号链接。
 // 在 macOS 上仅豁免系统顶层别名 /var -> private/var、/tmp -> private/tmp、/etc -> private/etc，
 // 其余所有用户可见的父目录符号链接一律拒绝。
 func openNoSymlinkParent(path string, createMissing bool) (*os.Root, string, string, error) {
+	return openNoSymlinkParentOpts(path, createMissing, false)
+}
+
+// openNoSymlinkParentRejectingDotGit 与 openNoSymlinkParent 相同，同时在逐级遍历目录时拒绝任何 .git 名称变体
+// 以及通过文件系统别名（如 Windows 8.3 短文件名）与同级 .git 指向同一文件对象的目录。
+func openNoSymlinkParentRejectingDotGit(path string, createMissing bool) (*os.Root, string, string, error) {
+	return openNoSymlinkParentOpts(path, createMissing, true)
+}
+
+func openNoSymlinkParentOpts(path string, createMissing, rejectDotGit bool) (*os.Root, string, string, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return nil, "", "", err
@@ -364,7 +529,10 @@ func openNoSymlinkParent(path string, createMissing bool) (*os.Root, string, str
 	if clean == parentDir {
 		return nil, "", "", fmt.Errorf("unsafe root path %q", path)
 	}
-	root, resolvedDir, err := openNoSymlinkDir(parentDir, createMissing)
+	if rejectDotGit && isDotGitPathPart(baseName) {
+		return nil, "", "", fmt.Errorf("unsafe output directory")
+	}
+	root, resolvedDir, err := openNoSymlinkDirOpts(parentDir, createMissing, rejectDotGit)
 	if err != nil {
 		return nil, "", "", err
 	}
@@ -373,6 +541,10 @@ func openNoSymlinkParent(path string, createMissing bool) (*os.Root, string, str
 
 // openNoSymlinkDir 从卷根逐级打开目录 dir 为 *os.Root，禁止任何路径分量经过符号链接。
 func openNoSymlinkDir(dir string, createMissing bool) (*os.Root, string, error) {
+	return openNoSymlinkDirOpts(dir, createMissing, false)
+}
+
+func openNoSymlinkDirOpts(dir string, createMissing, rejectDotGit bool) (*os.Root, string, error) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, "", err
@@ -396,8 +568,12 @@ func openNoSymlinkDir(dir string, createMissing bool) (*os.Root, string, error) 
 		if part == "" || part == "." {
 			continue
 		}
+		if rejectDotGit && isDotGitPathPart(part) {
+			_ = cur.Close()
+			return nil, "", fmt.Errorf("unsafe output directory")
+		}
 		if i == 0 && runtime.GOOS == "darwin" && isDarwinRootAlias(part) {
-			next, nextResolved, err := stepNoSymlink(cur, resolved, "private", false)
+			next, nextResolved, err := stepNoSymlink(cur, resolved, "private", false, rejectDotGit)
 			if err != nil {
 				_ = cur.Close()
 				return nil, "", err
@@ -405,7 +581,7 @@ func openNoSymlinkDir(dir string, createMissing bool) (*os.Root, string, error) 
 			_ = cur.Close()
 			cur, resolved = next, nextResolved
 		}
-		next, nextResolved, err := stepNoSymlink(cur, resolved, part, createMissing)
+		next, nextResolved, err := stepNoSymlink(cur, resolved, part, createMissing, rejectDotGit)
 		if err != nil {
 			_ = cur.Close()
 			return nil, "", err
@@ -424,7 +600,7 @@ func isDarwinRootAlias(top string) bool {
 	return err == nil && target == "private/"+top
 }
 
-func stepNoSymlink(cur *os.Root, resolved, part string, createMissing bool) (*os.Root, string, error) {
+func stepNoSymlink(cur *os.Root, resolved, part string, createMissing, rejectDotGit bool) (*os.Root, string, error) {
 	info, err := cur.Lstat(part)
 	if errors.Is(err, os.ErrNotExist) && createMissing {
 		if mkErr := cur.Mkdir(part, 0700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
@@ -440,6 +616,9 @@ func stepNoSymlink(cur *os.Root, resolved, part string, createMissing bool) (*os
 	}
 	if !info.IsDir() {
 		return nil, "", fmt.Errorf("expected directory in path: %q", part)
+	}
+	if rejectDotGit && sameAsSiblingDotGit(cur, info) {
+		return nil, "", fmt.Errorf("unsafe output directory")
 	}
 	next, err := cur.OpenRoot(part)
 	if err != nil {

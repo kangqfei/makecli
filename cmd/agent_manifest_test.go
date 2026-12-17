@@ -848,9 +848,22 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 	})
 
 	t.Run("imperative create/update/binding reject secret values and oversized/non-UTF8 prompt files with zero network", func(t *testing.T) {
+		prevAfter := agentAfterValidation
+		var notifyCount int
+		agentAfterValidation = func(string) { notifyCount++ }
+		t.Cleanup(func() { agentAfterValidation = prevAfter })
+
 		dir := t.TempDir()
 		secretPrompt := filepath.Join(dir, "secret.txt")
 		writeTestFile(t, secretPrompt, []byte("Authorization: Bearer "+canary))
+		multilinePrompt := filepath.Join(dir, "multiline-secret.txt")
+		writeTestFile(t, multilinePrompt, []byte("Authorization: Bearer\n  CANARY987654\n"))
+		multilineSkill := filepath.Join(dir, "multiline-skill")
+		if err := os.MkdirAll(multilineSkill, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(multilineSkill, skillEntry), []byte("---\nname: demo-skill\ndescription: Demo\n---\n\n# Clean body\n"))
+		writeTestFile(t, filepath.Join(multilineSkill, "attach.txt"), []byte("Authorization: Token\n  CANARY987654\n"))
 		nonUTF8Prompt := filepath.Join(dir, "bad.bin")
 		writeTestFile(t, nonUTF8Prompt, []byte{0xff, 0xfe, 0x00, 0x01})
 		oversizedPrompt := filepath.Join(dir, "huge.txt")
@@ -858,6 +871,8 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 
 		cases := [][]string{
 			{"create", "demo", "--app", "shop", "--model", "m", "--prompt-file", secretPrompt},
+			{"create", "demo", "--app", "shop", "--model", "m", "--prompt-file", multilinePrompt},
+			{"skill", "push", multilineSkill, "--app", "shop", "--dry-run"},
 			{"create", "demo", "--app", "shop", "--model", "m", "--prompt-file", nonUTF8Prompt},
 			{"create", "demo", "--app", "shop", "--model", "m", "--prompt-file", oversizedPrompt},
 			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"note":"Bearer ` + canary + `"}}]`},
@@ -874,6 +889,11 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Bearer ClIeNt"}}]`},
 			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Bearer SERVER"}}]`},
 			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Bearer ACCESS"}}]`},
+			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Bearer\n  CANARY987654"}}]`},
+			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Bearer\r\n  CANARY987654"}}]`},
+			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Bearer \nCANARY987654"}}]`},
+			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Authorization: Bearer\n  CANARY987654"}}]`},
+			{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Authorization: Token\n  CANARY987654"}}]`},
 			{"update", "demo", "--app", "shop", "--plugins-json", `[{"pluginKey":"custom","config":{"authHeader":"Bearer ClIeNt"}}]`},
 			{"binding", "update", "demo", "--app", "shop", "--binding", "b1", "--config-json", `{"authHeader":"Bearer ClIeNt"}`},
 			{"create", "demo", "--app", "shop", "--model", "m", "--prompt", "Authorization: Bearer $CANARY987654"},
@@ -891,6 +911,7 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 			{"binding", "update", "demo", "--app", "shop", "--binding", "b1", "--config-json", `{"token":null}`},
 		}
 		for _, args := range cases {
+			notifyCount = 0
 			hits := 0
 			_, err := runWave(t, func(w waveRequest) any {
 				hits++
@@ -900,8 +921,8 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 				t.Errorf("args %v: expected local rejection", args)
 				continue
 			}
-			if hits != 0 {
-				t.Errorf("args %v: sent %d network requests despite local violation", args, hits)
+			if hits != 0 || notifyCount != 0 {
+				t.Errorf("args %v: expected 0 network requests and notifyCount=0, got hits=%d notifyCount=%d", args, hits, notifyCount)
 			}
 			if strings.Contains(err.Error(), canary) || strings.Contains(err.Error(), "CANARY987654") || strings.Contains(err.Error(), "ClIeNt") {
 				t.Errorf("args %v: leaked secret canary in error: %v", args, err)
@@ -928,6 +949,8 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 			{"structured Bearer ClIeNt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: \"Bearer ClIeNt\"\n", "credentials are not allowed"},
 			{"structured Bearer SERVER", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: \"Bearer SERVER\"\n", "credentials are not allowed"},
 			{"structured Bearer ACCESS", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: \"Bearer ACCESS\"\n", "credentials are not allowed"},
+			{"multiline YAML Bearer credential in config", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  plugins:\n    - pluginKey: custom\n      config:\n        authHeader: |\n          Bearer\n          CANARY987654\n", "credentials are not allowed"},
+			{"multiline YAML Authorization Token in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: |\n    Authorization: Token\n      CANARY987654\n", "plaintext credential detected"},
 			{"partial placeholder dollar secret in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: \"Authorization: Bearer $CANARY987654\"\n", "plaintext credential detected"},
 			{"unclosed angle placeholder in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: \"Authorization: Bearer <CANARY987654\"\n", "plaintext credential detected"},
 			{"unclosed brace placeholder in prompt", "type: Make.Agent\nappKey: shop\nkey: assistant\nproperties:\n  prompt: \"Authorization: Bearer {CANARY987654\"\n", "plaintext credential detected"},
@@ -1071,6 +1094,28 @@ func TestManifestRouting404RequiresListAgentsConfirmation(t *testing.T) {
 	})
 
 	t.Run("JSON 404 with missing msg or case-conflicting reason/Reason stops before ListAgents or CreateAgent", func(t *testing.T) {
+		arr257 := "[" + strings.Repeat("0,", 256) + "0]"
+		deep18 := strings.Repeat(`{"a":`, 17) + `{}` + strings.Repeat(`}`, 17)
+		var nested129 strings.Builder
+		nested129.WriteByte('{')
+		for i := range 129 {
+			if i > 0 {
+				nested129.WriteByte(',')
+			}
+			fmt.Fprintf(&nested129, `"p%03d":1`, i)
+		}
+		nested129.WriteByte('}')
+		arr256 := "[" + strings.Repeat("0,", 255) + "0]"
+		var nodes8226 strings.Builder
+		nodes8226.WriteByte('{')
+		for i := range 32 {
+			if i > 0 {
+				nodes8226.WriteByte(',')
+			}
+			fmt.Fprintf(&nodes8226, `"a%02d":%s`, i, arr256)
+		}
+		nodes8226.WriteByte('}')
+
 		for _, tc := range []struct {
 			name string
 			body string
@@ -1085,6 +1130,14 @@ func TestManifestRouting404RequiresListAgentsConfirmation(t *testing.T) {
 			{"array details in 404 envelope", `{"code":404,"msg":"missing","data":{"reason":"not_found","details":[]}}`},
 			{"null details in 404 envelope", `{"code":404,"msg":"missing","data":{"reason":"not_found","details":null}}`},
 			{"msg exceeding 4096 chars in 404 envelope", `{"code":404,"msg":"` + strings.Repeat("m", 4097) + `","data":{"reason":"not_found"}}`},
+			{"details 257 array items in 404 envelope", `{"code":404,"msg":"missing","data":{"reason":"not_found","details":{"x":` + arr257 + `}}}`},
+			{"details 32769 string chars in 404 envelope", `{"code":404,"msg":"missing","data":{"reason":"not_found","details":{"x":"` + strings.Repeat("s", 32769) + `"}}}`},
+			{"details 129-char nested key in 404 envelope", `{"code":404,"msg":"missing","data":{"reason":"not_found","details":{"n":{"` + strings.Repeat("k", 129) + `":1}}}}`},
+			{"details nesting depth 18 in 404 envelope", `{"code":404,"msg":"missing","data":{"reason":"not_found","details":` + deep18 + `}}`},
+			{"details nested 129 properties in 404 envelope", `{"code":404,"msg":"missing","data":{"reason":"not_found","details":{"n":` + nested129.String() + `}}}`},
+			{"details 8226 total nodes in 404 envelope", `{"code":404,"msg":"missing","data":{"reason":"not_found","details":` + nodes8226.String() + `}}`},
+			{"details duplicate key in 404 envelope", `{"code":404,"msg":"missing","data":{"reason":"not_found","details":{"a":1,"a":2}}}`},
+			{"invalid UTF-8 in 404 envelope", "{\"code\":404,\"msg\":\"bad\xff\",\"data\":{\"reason\":\"not_found\"}}"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				h := newManifestHarness(t)
@@ -1132,6 +1185,7 @@ func TestManifestRouting404RequiresListAgentsConfirmation(t *testing.T) {
 			{"missing pagination", http.StatusOK, `{"code":200,"msg":"ok","data":[]}`},
 			{"pagination size exceeds OpenAPI max 9007199254740991", http.StatusOK, `{"code":200,"msg":"ok","data":[],"pagination":{"page":1,"size":9007199254740992,"total":0}}`},
 			{"list msg exceeds 4096 chars", http.StatusOK, `{"code":200,"msg":"` + strings.Repeat("m", 4097) + `","data":[],"pagination":{"page":1,"size":20,"total":0}}`},
+			{"invalid UTF-8 in list response", http.StatusOK, "{\"code\":200,\"msg\":\"ok\xff\",\"data\":[],\"pagination\":{\"page\":1,\"size\":20,\"total\":0}}"},
 			{"HTTP 202 Accepted with code 200", http.StatusAccepted, `{"code":200,"msg":"ok","data":[],"pagination":{"page":1,"size":20,"total":0}}`},
 			{"HTTP 206 Partial Content with code 200", http.StatusPartialContent, `{"code":200,"msg":"ok","data":[],"pagination":{"page":1,"size":20,"total":0}}`},
 			{"case-conflicting duplicate data/Data and total/Total fields", http.StatusOK, `{"code":200,"msg":"ok","data":[{"key":"assistant","appKey":"shop_beta"}],"Data":[],"pagination":{"page":1,"size":20,"total":1,"Total":0}}`},

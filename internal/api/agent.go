@@ -248,9 +248,12 @@ func (c *Client) ConfirmAgentAbsent(appKey, agentKey, filter string) error {
 	return nil
 }
 
-// decodeStrictJSONObject 按精确大小写解析 JSON 对象，拒绝重复键、大小写冲突键、未知键、缺失必填键与尾随垃圾数据；
+// decodeStrictJSONObject 按精确大小写解析 JSON 对象，拒绝非法 UTF-8、重复键、大小写冲突键、未知键、缺失必填键与尾随垃圾数据；
 // 错误文本只回显白名单内的标准字段名，绝不回显来自外部响应的未知动态键名。
 func decodeStrictJSONObject(raw []byte, required, optional []string) (map[string]json.RawMessage, error) {
+	if !utf8.Valid(raw) {
+		return nil, fmt.Errorf("invalid UTF-8 in JSON response")
+	}
 	allowed := make(map[string]bool, len(required)+len(optional))
 	for _, k := range required {
 		allowed[k] = true

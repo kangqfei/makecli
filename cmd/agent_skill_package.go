@@ -45,7 +45,7 @@ func safePackagePath(path string) error {
 		return fmt.Errorf("unsafe package path %q", path)
 	}
 	for _, part := range strings.Split(path, "/") {
-		if strings.HasSuffix(part, ".") || strings.HasSuffix(part, " ") || strings.EqualFold(part, ".git") {
+		if strings.HasSuffix(part, ".") || strings.HasSuffix(part, " ") || isDotGitPathPart(part) {
 			return fmt.Errorf("unsafe package path %q", path)
 		}
 	}
