@@ -7,6 +7,8 @@ ai-changes-agent-config-wave1b.md 记录 Agent 和 Skill 声明式比较、应�
 
 ai-changes-agent-config-wave0-1a.md 记录 Agent 控制面协议、包安全和本地验证。
 
+ai-changes-makecli-device-authorization.md 记录设备授权优先、授权码兼容与 dev 配置验证。
+
 ai-changes-app-build-logs.md: logs deploy 的 beta/prod、build/deploy/all、tail/timeout、游标跟随及真实环境验证记录
 
 ai-changes-daemon-context-execution.md: daemon Execution 协议接入的收尾、工具历史和租户路由修复记录

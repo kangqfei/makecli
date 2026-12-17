@@ -1,7 +1,7 @@
 /**
- * [INPUT]: 依赖 internal/oauth（Discover/RegisterClient/StartCallbackServer/PKCE/BuildAuthorizationURL/ExchangeAuthorizationCode/OpenBrowser）、internal/config（Load/Save/LoadConfig/CredentialsPath）、context、fmt、net/http、os、strings、time、github.com/spf13/cobra；从 root.go 读取全局 Profile / Context 与 client.go 的 firstNonEmpty / resolveContext
- * [OUTPUT]: 对外提供 newLoginCmd 函数
- * [POS]: cmd 模块的 login 顶级命令，编排浏览器 OAuth 登陆，把 access_token 写入 ~/.make/credentials[Profile]
+ * [INPUT]: internal/oauth 设备授权与 HTTPS 端点发现、internal/config 凭证管理、共享 resolveContext
+ * [OUTPUT]: newLoginCmd 和 runLogin，供 login 和 whoami 共用设备授权与授权码回退
+ * [POS]: 按授权端点优先选择设备授权，成功后仅更新目标 profile 的 access_token
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 
@@ -10,8 +10,10 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
 	"time"
 
@@ -24,19 +26,18 @@ import (
 
 const (
 	authBusinessType = "make"
-	authResource     = "" // 留空：授权/换 token 不带 resource 参数
-	authClientName   = "makecli"
+	authScope        = "make:resources"
+	// 对应授权服务 oauth2.device-authorization.clients.make 的公开客户端。
+	deviceClientID      = "zscli_14821ddffe6b0d0a"
+	defaultLoginTimeout = 10 * time.Minute
 )
-
-var authScopes = []string{"make:resources"}
-
-// defaultLoginTimeout 是等待浏览器授权的默认时限，login 的 --timeout 缺省值与 whoami 自动登录共用。
-const defaultLoginTimeout = 3 * time.Minute
 
 // openBrowserFunc 为包级可打桩变量，单测替换以免真浏览器（参照 deploy.go gitPushFunc 模式）。
 var openBrowserFunc = oauth.OpenBrowser
 
-// authMetadataURL 把身份服务器基址拼成 .well-known 元数据地址（基址已由调用方按 flag>profile>env 解析）。
+var loginHTTPClient = &http.Client{Timeout: 30 * time.Second}
+
+// authMetadataURL 把身份服务器基址拼成 .well-known 元数据地址。
 func authMetadataURL(authBase string) string {
 	return strings.TrimRight(authBase, "/") + "/.well-known/oauth-authorization-server/" + authBusinessType
 }
@@ -49,10 +50,10 @@ func newLoginCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:          "login",
-		Short:        "Log in via browser and save the access token to ~/.make/credentials",
+		Short:        "Log in via device authorization or browser callback and save the access token",
 		SilenceUsage: true,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			return runLogin(timeout, noOpenBrowser)
+			return runLogin(os.Stdout, timeout, noOpenBrowser)
 		},
 	}
 	cmd.Flags().DurationVar(&timeout, "timeout", defaultLoginTimeout, "authorization timeout")
@@ -60,15 +61,27 @@ func newLoginCmd() *cobra.Command {
 	return cmd
 }
 
-// runLogin 执行完整登陆流程：discover → 起回调 server → 注册 client → PKCE →
-// 浏览器 → 等回调 → 换 token → 写 credentials。
-func runLogin(timeout time.Duration, noOpenBrowser bool) error {
+type loginSession struct {
+	out           io.Writer
+	client        *http.Client
+	meta          *oauth.ServerMetadata
+	resource      string
+	noOpenBrowser bool
+}
+
+// login 和 whoami 共用端点发现、授权选择与凭证保存。
+func runLogin(out io.Writer, timeout time.Duration, noOpenBrowser bool) error {
 	if err := config.ValidateProfileName(Profile); err != nil {
 		return err
 	}
 
-	ctx := context.Background()
-	httpClient := &http.Client{Timeout: 30 * time.Second}
+	if timeout <= 0 {
+		return fmt.Errorf("--timeout must be positive")
+	}
+	interrupted, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	ctx, cancel := context.WithTimeout(interrupted, timeout)
+	defer cancel()
 
 	cfg, err := config.LoadConfig()
 	if err != nil {
@@ -81,82 +94,13 @@ func runLogin(timeout time.Duration, noOpenBrowser bool) error {
 	// 身份服务器基址：profile 的 auth-server-url 覆盖当前 context preset
 	authBase := firstNonEmpty(cfg[Profile].AuthServerURL, c.AuthServerURL)
 
-	meta, err := oauth.Discover(ctx, httpClient, authMetadataURL(authBase))
+	meta, err := oauth.Discover(ctx, loginHTTPClient, authMetadataURL(authBase))
 	if err != nil {
 		return err
 	}
-	if meta.RegistrationEndpoint == "" {
-		return fmt.Errorf("authorization server does not advertise registration_endpoint; a fixed client_id is required")
-	}
-
-	// 先起回调 server 拿动态端口，redirectURL 要带进注册与授权 URL。
-	callback, redirectURL, err := oauth.StartCallbackServer()
-	if err != nil {
-		return err
-	}
-	defer callback.Close()
-
-	registration, err := oauth.RegisterClient(ctx, httpClient, meta.RegistrationEndpoint, oauth.ClientRegistrationRequest{
-		ClientName:    authClientName,
-		RedirectURIs:  []string{redirectURL},
-		GrantTypes:    []string{"authorization_code"},
-		ResponseTypes: []string{"code"},
-	})
-	if err != nil {
-		return err
-	}
-
-	verifier, err := oauth.NewCodeVerifier(nil)
-	if err != nil {
-		return err
-	}
-	state, err := oauth.NewState(nil)
-	if err != nil {
-		return err
-	}
-
-	authURL, err := oauth.BuildAuthorizationURL(oauth.AuthorizationRequest{
-		AuthorizationEndpoint: meta.AuthorizationEndpoint,
-		BusinessType:          authBusinessType,
-		ClientID:              registration.ClientID,
-		RedirectURL:           redirectURL,
-		Resource:              authResource,
-		Scopes:                authScopes,
-		State:                 state,
-		CodeChallenge:         oauth.S256Challenge(verifier),
-	})
-	if err != nil {
-		return err
-	}
-
-	// 始终展示授权链接（单一打印点）：无论浏览器自动打开成功、失败还是
-	// --no-open-browser，用户都能看到并手动复制——消除「按浏览器成败决定是否打印」的特殊分支。
-	fmt.Printf("\n在浏览器中打开以下链接进行认证:\n\n  %s\n\n", authURL)
-	if !noOpenBrowser {
-		if err := openBrowserFunc(authURL); err != nil {
-			fmt.Fprintf(os.Stderr, "警告: 自动打开浏览器失败，请手动复制上面的链接: %v\n", err)
-		}
-	}
-
-	fmt.Println("等待用户授权...")
-
-	waitCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	code, err := callback.Wait(waitCtx, state)
-	if err != nil {
-		return err
-	}
-
-	fmt.Println("已收到授权确认，正在校验并换取访问令牌...")
-
-	token, err := oauth.ExchangeAuthorizationCode(ctx, httpClient, oauth.TokenExchangeRequest{
-		TokenEndpoint: meta.TokenEndpoint,
-		ClientID:      registration.ClientID,
-		Code:          code,
-		CodeVerifier:  verifier,
-		RedirectURL:   redirectURL,
-		Resource:      authResource,
-	})
+	// resource 是服务端固定的业务受众，不跟随 API 请求的自定义代理地址。
+	session := loginSession{out: out, client: loginHTTPClient, meta: meta, resource: c.MetaServerURL, noOpenBrowser: noOpenBrowser}
+	token, err := session.authorize(ctx)
 	if err != nil {
 		return err
 	}
@@ -173,10 +117,100 @@ func runLogin(timeout time.Duration, noOpenBrowser bool) error {
 	}
 
 	path, _ := config.CredentialsPath()
-	fmt.Printf("\nLogin succeeded for profile [%s].\n", Profile)
-	fmt.Printf("Access token saved to %s\n", path)
+	_, _ = fmt.Fprintf(out, "\nLogin succeeded for profile [%s].\n", Profile)
+	_, _ = fmt.Fprintf(out, "Access token saved to %s\n", path)
 	if !token.Expiry.IsZero() {
-		fmt.Printf("Access token expires at: %s\n", token.Expiry.Format(time.RFC3339))
+		_, _ = fmt.Fprintf(out, "Access token expires at: %s\n", token.Expiry.Format(time.RFC3339))
 	}
 	return nil
+}
+
+func (s loginSession) authorize(ctx context.Context) (*oauth.Token, error) {
+	// 部分环境声明了 device_code 却未为 Make 发布端点。只在发现阶段选择流程。
+	if s.meta.DeviceAuthorizationEndpoint == "" {
+		_, _ = fmt.Fprintln(s.out, "当前授权服务未提供设备授权，使用浏览器回调登录。")
+		return s.authorizationCode(ctx)
+	}
+	_, _ = fmt.Fprintln(s.out, "正在发起 Make CLI 设备授权...")
+	grant, err := oauth.StartDeviceAuthorization(ctx, s.client, s.meta.DeviceAuthorizationEndpoint, oauth.DeviceRequest{
+		ClientID: deviceClientID, Scope: authScope, Resource: s.resource,
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.showLoginURL(grant.VerificationURIComplete)
+	return grant.PollToken(ctx, s.client, s.meta.TokenEndpoint, deviceClientID)
+}
+
+func (s loginSession) authorizationCode(ctx context.Context) (*oauth.Token, error) {
+	meta, httpClient := s.meta, s.client
+	if meta.RegistrationEndpoint == "" {
+		return nil, fmt.Errorf("authorization server does not advertise registration_endpoint; a fixed client_id is required")
+	}
+
+	// 先起回调 server 拿动态端口，redirectURL 要带进注册与授权 URL。
+	callback, redirectURL, err := oauth.StartCallbackServer()
+	if err != nil {
+		return nil, err
+	}
+	defer callback.Close()
+
+	registration, err := oauth.RegisterClient(ctx, httpClient, meta.RegistrationEndpoint, oauth.ClientRegistrationRequest{
+		ClientName:    "makecli",
+		RedirectURIs:  []string{redirectURL},
+		GrantTypes:    []string{"authorization_code"},
+		ResponseTypes: []string{"code"},
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	verifier, err := oauth.NewCodeVerifier(nil)
+	if err != nil {
+		return nil, err
+	}
+	state, err := oauth.NewState(nil)
+	if err != nil {
+		return nil, err
+	}
+
+	authURL, err := oauth.BuildAuthorizationURL(oauth.AuthorizationRequest{
+		AuthorizationEndpoint: meta.AuthorizationEndpoint,
+		BusinessType:          authBusinessType,
+		ClientID:              registration.ClientID,
+		RedirectURL:           redirectURL,
+		Scopes:                []string{authScope},
+		State:                 state,
+		CodeChallenge:         oauth.S256Challenge(verifier),
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	s.showLoginURL(authURL)
+	code, err := callback.Wait(ctx, state)
+	if err != nil {
+		return nil, err
+	}
+
+	_, _ = fmt.Fprintln(s.out, "已收到授权确认，正在校验并换取访问令牌...")
+
+	return oauth.ExchangeAuthorizationCode(ctx, httpClient, oauth.TokenExchangeRequest{
+		TokenEndpoint: meta.TokenEndpoint,
+		ClientID:      registration.ClientID,
+		Code:          code,
+		CodeVerifier:  verifier,
+		RedirectURL:   redirectURL,
+	})
+}
+
+func (s loginSession) showLoginURL(authURL string) {
+	_, _ = fmt.Fprintf(s.out, "\n在浏览器中打开以下链接进行认证:\n\n  %s\n\n", authURL)
+	if !s.noOpenBrowser {
+		if err := openBrowserFunc(authURL); err != nil {
+			fmt.Fprintf(os.Stderr, "警告: 自动打开浏览器失败，请手动复制上面的链接: %v\n", err)
+		}
+	}
+
+	_, _ = fmt.Fprintln(s.out, "等待用户授权...")
 }

@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 context、encoding/json、fmt、io、net、net/http、net/url、os/exec、runtime、strings、sync、time
  * [OUTPUT]: 对外提供 Token / AuthorizationRequest / TokenExchangeRequest / CallbackServer 类型、BuildAuthorizationURL / ExchangeAuthorizationCode / StartCallbackServer / OpenBrowser 函数
- * [POS]: 出站请求固定携带 X-Make-Source: cli；internal/oauth 的登陆流程主原语——拼授权 URL、用 code 换 token；被 cmd/login.go 编排
+ * [POS]: 设备与授权码登录共用令牌解析、等待错误和浏览器打开逻辑，授权码保留本机 HTTP 回调
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 
@@ -88,10 +88,6 @@ func BuildAuthorizationURL(request AuthorizationRequest) (string, error) {
 
 // ExchangeAuthorizationCode 用授权码换 token。
 func ExchangeAuthorizationCode(ctx context.Context, client *http.Client, request TokenExchangeRequest) (*Token, error) {
-	if client == nil {
-		client = http.DefaultClient
-	}
-
 	form := url.Values{}
 	form.Set("client_id", request.ClientID)
 	form.Set("code", request.Code)
@@ -107,9 +103,8 @@ func ExchangeAuthorizationCode(ctx context.Context, client *http.Client, request
 		return nil, fmt.Errorf("build token request: %w", err)
 	}
 	httpRequest.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	httpRequest.Header.Set("X-Make-Source", "cli")
 
-	resp, err := client.Do(httpRequest)
+	resp, err := doOAuthRequest(client, httpRequest)
 	if err != nil {
 		return nil, fmt.Errorf("perform token request: %w", err)
 	}
@@ -120,8 +115,12 @@ func ExchangeAuthorizationCode(ctx context.Context, client *http.Client, request
 		return nil, fmt.Errorf("token request failed with status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 
+	return decodeToken(resp.Body)
+}
+
+func decodeToken(body io.Reader) (*Token, error) {
 	var payload tokenResponse
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+	if err := json.NewDecoder(body).Decode(&payload); err != nil {
 		return nil, fmt.Errorf("decode token response: %w", err)
 	}
 	if payload.AccessToken == "" {
@@ -209,13 +208,25 @@ func StartCallbackServer() (*CallbackServer, string, error) {
 	return callback, redirectURL, nil
 }
 
+// 终端只显示实际停止原因，调用方仍可通过 errors.Is 判断原始上下文错误。
+type authorizationWaitError struct {
+	message string
+	cause   error
+}
+
+func (e *authorizationWaitError) Error() string { return e.message }
+func (e *authorizationWaitError) Unwrap() error { return e.cause }
+
 // Wait 阻塞直到收到回调、ctx 超时或取消；校验 state 后返回授权码。
 func (s *CallbackServer) Wait(ctx context.Context, expectedState string) (string, error) {
 	defer s.Close()
 
 	select {
 	case <-ctx.Done():
-		return "", fmt.Errorf("authorization cancelled or timed out: %w", ctx.Err())
+		if ctx.Err() == context.Canceled {
+			return "", &authorizationWaitError{"authorization canceled", context.Canceled}
+		}
+		return "", &authorizationWaitError{"authorization timed out", context.DeadlineExceeded}
 	case result := <-s.results:
 		if result.err != "" {
 			return "", fmt.Errorf("authorization failed: %s", result.err)

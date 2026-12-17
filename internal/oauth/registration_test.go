@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 context、encoding/json、io、net/http、net/http/httptest、strings、testing；包内 RegisterClient（白盒）
  * [OUTPUT]: 验证 X-Make-Source: cli 出站标识；覆盖 RFC 7591 动态客户端注册 RegisterClient 的单元测试（请求体断言 / 成功解析 / 缺 client_id 错误）
- * [POS]: internal/oauth 模块 registration.go 的配套测试，用 httptest 隔离网络
+ * [POS]: internal/oauth 模块 registration.go 的配套测试，使用 HTTPS 模拟服务
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 
@@ -19,7 +19,7 @@ import (
 
 func TestRegisterClient(t *testing.T) {
 	var gotBody ClientRegistrationRequest
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if got := r.Header.Get("X-Make-Source"); got != "cli" {
 			t.Errorf("X-Make-Source = %q, want cli", got)
 		}
@@ -50,7 +50,7 @@ func TestRegisterClient(t *testing.T) {
 }
 
 func TestRegisterClientMissingID(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{}`))
 	}))
 	defer srv.Close()
