@@ -931,6 +931,7 @@ func TestManifestAndImperativeSecretGuardsZeroNetworkNoLeak(t *testing.T) {
 			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"expr":"'Authorization: Basic '.. 'dTpw'"}}]`}, []string{"dTpw"}},
 			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"expr":"'Authorization: Basic ' .. 'dTpw'"}}]`}, []string{"dTpw"}},
 			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"expr":"=\"Authorization: Bearer ${TOKEN}\"&(\"CANARY987654\")"}}]`}, []string{"CANARY987654"}},
+			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"expr":"` + "```perl\\nmy $h = 'Authorization: Bearer ${TOKEN}'.\\n\\n('CANARY987654');\\n```" + `"}}]`}, []string{"CANARY987654"}},
 			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"expr":"SELECT 'Authorization: Basic ';"}}]`}, []string{"Authorization: Basic"}},
 			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"expr":"'Bearer ' + 'CANARY987654'"}}]`}, []string{"CANARY987654"}},
 			{[]string{"create", "demo", "--app", "shop", "--model", "m", "--plugins-json", `[{"pluginKey":"custom","config":{"expr":"'Bearer ' + ('CANARY987654')"}}]`}, []string{"CANARY987654"}},
