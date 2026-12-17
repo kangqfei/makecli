@@ -1144,11 +1144,18 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 			"Send \"Authorization: Bearer ${TOKEN}\". [Next](#next)",
 			"Send \"Authorization: Bearer ${TOKEN}\". **Next step**",
 			"Send \"Authorization: Bearer ${TOKEN}\".\n# Next",
+			"Send \"Authorization: Bearer ${TOKEN}\".\n# Next\n\n`curl https://example.com`",
 			"Send \"Authorization: Bearer ${TOKEN}\".\n1. Next step",
 			"Send \"Authorization: Bearer ${TOKEN}\".\n- Next item",
 			"Send \"Authorization: Bearer ${TOKEN}\".\n> Note",
 			"Send \"Authorization: Bearer ${TOKEN}\".\n\n---\n\nNext step.",
+			"Send \"Authorization: Bearer ${TOKEN}\".\n\n---\n\n\"Quoted prose.\"",
 			"Send \"Authorization: Bearer ${TOKEN}\".\n\n| Key | Value |\n| --- | --- |\n| K | V |",
+			"1.  Send \"Authorization: Bearer ${TOKEN}\".\n    ```sh\n    printf ok\n    ```",
+			"- Send \"Authorization: Bearer ${TOKEN}\".\n  ```sh\n  printf ok\n  ```",
+			"1) Send \"Authorization: Bearer ${TOKEN}\".\n   ~~~sh\n   printf ok\n   ~~~",
+			"curl \"$url\" -H \"Authorization: Bearer ${TOKEN}\"; # note\necho ok",
+			"my $h = 'Authorization: Basic ' . +$encoded;",
 			"+ 先设置 \"Authorization: Bearer ${TOKEN}\"\n+ 发送请求",
 			"+ 先设置 \"Authorization: Bearer ${TOKEN}\"\n+ [Next](#next)",
 			"+ First \"Authorization: Bearer ${TOKEN}\"\n+ Install",
@@ -1226,6 +1233,25 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 			fmt.Sprintf(`curl -H "Authorization: Bearer {{%s}}"`, longVar129),
 			fmt.Sprintf(`Authorization: Bearer ${%s}`, longVar129),
 			"Use Bearer " + angle258 + " for docs.",
+			`curl -H "Authorization: Bearer ${TOKEN}" --header "Accept: application/json"`,
+			"```bash\ncurl -H \"Authorization: Bearer ${TOKEN}\" --header \"Accept: application/json\"\n```",
+			`curl -H "Authorization: Bearer ${TOKEN}" $'https://api.example.com'`,
+			`const h = ("Authorization: Bearer ${TOKEN}"/* note */);`,
+			"```js\nconst h = \"Authorization: Bearer ${TOKEN}\" + /* unclosed\n```\nLater prose mentions */ \"quoted title\".",
+		}
+		// 验证 8/9/10 层深嵌套列表退回父容器后开启并闭合围栏代码块不丢失父容器列。
+		for _, depth := range []int{8, 9, 10} {
+			var sb strings.Builder
+			for lvl := 0; lvl < depth; lvl++ {
+				sb.WriteString(strings.Repeat(" ", lvl*4))
+				sb.WriteString("1.  Item\n")
+			}
+			parentIndent := strings.Repeat(" ", (depth-1)*4)
+			sb.WriteString("\n")
+			sb.WriteString(parentIndent + "```javascript\n")
+			sb.WriteString(parentIndent + "const prefix = 'Bearer ';\n")
+			sb.WriteString(parentIndent + "```\n")
+			okPrompts = append(okPrompts, sb.String())
 		}
 		for _, okPrompt := range okPrompts {
 			if err := validatePromptText("--prompt", okPrompt); err != nil {
@@ -1331,6 +1357,33 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 			`'Authorization: Basic ' . ('dTpw')`,
 			`'Authorization: Basic ' . (('dTpw'))`,
 			`'Authorization: Basic ' . $'dTpw'`,
+			`'Authorization: Basic ' . +'dTpw'`,
+			`'Authorization: Basic ' . (+('dTpw'))`,
+			`'Authorization: Basic ' . +(+'dTpw')`,
+			"```perl\nmy $h = 'Authorization: Basic '.\n+ 'dTpw';\n```",
+			"```perl\nmy $h = 'Authorization: Basic ' . # secret\n  'dTpw';\n```",
+			"```perl\nmy $h = 'Authorization: Basic '.\n# secret\n'dTpw';\n```",
+			`'Authorization: Basic ' . /* comment */ 'dTpw'`,
+			"'Authorization: Basic ' . // comment\n'dTpw'",
+			"SELECT 'Authorization: Basic ' || -- comment\n'dTpw'",
+			`'Bearer ' /* comment */ + 'CANARY987654'`,
+			`"Authorization: Bearer ${TOKEN}" /* comment */ + "CANARY987654"`,
+			"\"Authorization: Bearer ${TOKEN}\" // comment\n  + \"CANARY987654\"",
+			"\"Authorization: Bearer ${TOKEN}\" -- comment\n  || \"CANARY987654\"",
+			"SELECT 'Authorization: Basic ' --comment\n  || 'dTpw'",
+			"\"Bearer \" # comment\n  + \"CANARY987654\"",
+			`"Authorization: Basic " /* comment */ "dTpw"`,
+			`"Authorization: Bearer ${TOKEN}" /* comment */ "CANARY987654"`,
+			"\"Authorization: Basic \" // comment\n\"dTpw\"",
+			"\"Bearer \" # comment\n\"CANARY987654\"",
+			"\"Bearer \"\n# comment\n\"CANARY987654\"",
+			`"Authorization: Basic " $'dTpw'`,
+			`'Bearer ' $'CANARY987654'`,
+			`"Authorization: Bearer ${TOKEN}"$'CANARY987654'`,
+			`const h = "Authorization: Bearer ${TOKEN}"/* note */CANARY987654`,
+			"Send \"Authorization: Bearer ${TOKEN}\".\n+ \"CANARY987654\"",
+			"curl \"$url\" -H \"Authorization: Bearer ${TOKEN}\"; # comment\n\"CANARY987654\"",
+			"1.  Example\n\nSend \"Authorization: Bearer ${TOKEN}\".\n    ```sh\n    printf ok\n    ```",
 			`'Bearer ' + 'CANARY987654'`,
 			`'Bearer '+'CANARY987654'`,
 			`'Bearer ' + "CANARY987654"`,
@@ -1379,6 +1432,15 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 			"Authorization: Basic\n  dTpw",
 			"Use Bearer xyz now",
 		}
+		// 覆盖扩展 ASCII 与 Unicode 空白字符（\v、\f、NBSP、LS、PS、全角空格、BOM）在运算符前后及单/多层括号内的统一拦截。
+		for _, ws := range []string{"\v", "\f", "\u00a0", "\u2028", "\u2029", "\u3000", "\ufeff"} {
+			badPrompts = append(badPrompts,
+				`"Authorization: Bearer ${TOKEN}" +`+ws+`"CANARY987654"`,
+				`"Authorization: Bearer ${TOKEN}"`+ws+`+ (`+ws+`"CANARY987654")`,
+				`'Authorization: Basic ' .`+ws+`'dTpw'`,
+				`'Authorization: Basic '`+ws+`.. (`+ws+`(`+ws+`'dTpw'))`,
+			)
+		}
 		for _, bad := range badPrompts {
 			if err := validatePromptText("--prompt", bad); err == nil {
 				t.Errorf("prompt %q must be rejected", bad)
@@ -1401,6 +1463,16 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 			`SELECT 'Authorization: Basic ';`,
 			`SELECT 'Authorization: Basic '`,
 			`"Authorization: Basic ";`,
+			"'Authorization: Bearer ${TOKEN}'.\n\n123456",
+			"'Authorization: Bearer ${TOKEN}'.\n\n(123456)",
+			"'Authorization: Bearer ${TOKEN}'.\n\n()",
+			"```perl\nmy $h = 'Authorization: Bearer ${TOKEN}'.\n\n123456;\n```",
+			"```perl\nmy $h = 'Authorization: Bearer ${TOKEN}'.\n\n(123456);\n```",
+			"```perl\nmy $h = 'Authorization: Bearer ${TOKEN}'.\n\n();\n```",
+			`="Authorization: Bearer ${TOKEN}"&(123456)`,
+			`="Authorization: Bearer ${TOKEN}"&()`,
+			`'Authorization: Basic ' . 123456`,
+			`'Authorization: Basic ' . ()`,
 		}
 		for _, badCfg := range slices.Concat(okPrompts, badPrompts, extraStructuredBad) {
 			if err := checkConfig(map[string]any{"authHeader": badCfg}); err == nil {
@@ -2052,4 +2124,38 @@ func BenchmarkContainsSecretTextMixedLongAndShortLines(b *testing.B) {
 			})
 		}
 	}
+}
+
+func BenchmarkContainsSecretTextAdversarialComments(b *testing.B) {
+	// 验证单行重复 // 注释与长块/链式 /* */ 注释在 16-128 KiB 规模下均保持严格线性时间。
+	b.Run("SingleLineSlashSlash", func(b *testing.B) {
+		unit := `"Authorization: Bearer ${TOKEN}" + // `
+		for _, kb := range []int{16, 32, 64, 128} {
+			b.Run(fmt.Sprintf("%dKiB", kb), func(b *testing.B) {
+				text := strings.Repeat(unit, (kb*1024)/len(unit)) + "end"
+				b.SetBytes(int64(len(text)))
+				b.ResetTimer()
+				for range b.N {
+					if containsSecretText(text) {
+						b.Fatal("unexpected false positive")
+					}
+				}
+			})
+		}
+	})
+	b.Run("ChainedBlockComments", func(b *testing.B) {
+		unit := `"Authorization: Bearer ${TOKEN}" + /* `
+		for _, kb := range []int{16, 32, 64, 128} {
+			b.Run(fmt.Sprintf("%dKiB", kb), func(b *testing.B) {
+				text := strings.Repeat(unit, (kb*1024)/len(unit)) + "*/ " + strings.Repeat("/* c */ ", 64) + "tokenVar"
+				b.SetBytes(int64(len(text)))
+				b.ResetTimer()
+				for range b.N {
+					if containsSecretText(text) {
+						b.Fatal("unexpected false positive")
+					}
+				}
+			})
+		}
+	})
 }
