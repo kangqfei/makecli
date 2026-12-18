@@ -221,7 +221,7 @@ func TestFeishuRegistrationFlowAndRedaction(t *testing.T) {
 	}
 	cVault409 := New("https://example.invalid/api/make", "tok")
 	cVault409.httpClient.Transport = agentTransport(func(_ *http.Request) (*http.Response, error) {
-		return testResponse(200, `{"code":409,"msg":"version conflict"}`), nil
+		return testResponse(200, `{"code":409,"msg":"downstream error: version conflict"}`), nil
 	})
 	_, v409Err := cVault409.ReplaceVaultCredential(ctx, VaultReplaceRequest{
 		VaultScope: VaultScope{AppID: "1", AppKey: "shop_beta_", AppRole: RoleBeta},
@@ -229,8 +229,74 @@ func TestFeishuRegistrationFlowAndRedaction(t *testing.T) {
 		Credential: &VaultCredentialInput{Value: &secVal},
 	})
 	var v409Ambig *AmbiguousResponseError
-	if v409Err == nil || errors.As(v409Err, &v409Ambig) {
-		t.Fatalf("409 VaultError must NOT wrap AmbiguousResponseError, got: %v", v409Err)
+	var v409ErrTyped *VaultError
+	if v409Err == nil || errors.As(v409Err, &v409Ambig) || !errors.As(v409Err, &v409ErrTyped) || !v409ErrTyped.DefiniteSubmitOutcome() {
+		t.Fatalf("409 VaultError must be DefiniteSubmitOutcome without AmbiguousResponseError, got: %v", v409Err)
+	}
+
+	// R6 Major #1: Agent & Vault HTTP 200 malformed JSON / {} / null (missing code) MUST wrap AmbiguousResponseError.
+	for _, rawBody := range []string{`{"code":200,"data":`, `{}`, `null`} {
+		cAgentMalformed := New("https://example.invalid/api/make", "tok", WithAppRole(RoleBeta))
+		cAgentMalformed.httpClient.Transport = agentTransport(func(_ *http.Request) (*http.Response, error) {
+			return testResponse(200, rawBody), nil
+		})
+		_, aErr := cAgentMalformed.UpdateFeishuCredentials(ctx, FeishuCredentialsUpdateRequest{
+			AppKey: "demo_beta_", AgentKey: "bot1", AppSecret: "sec",
+		})
+		var aAmbig *AmbiguousResponseError
+		if aErr == nil || !errors.As(aErr, &aAmbig) {
+			t.Fatalf("Agent HTTP 200 body %q expected AmbiguousResponseError, got: %v", rawBody, aErr)
+		}
+
+		cVaultMalformed := New("https://example.invalid/api/make", "tok")
+		cVaultMalformed.httpClient.Transport = agentTransport(func(_ *http.Request) (*http.Response, error) {
+			return testResponse(200, rawBody), nil
+		})
+		_, vErr := cVaultMalformed.CreateVaultCredential(ctx, VaultCreateRequest{
+			VaultScope: VaultScope{AppID: "1", AppKey: "shop_beta_", AppRole: RoleBeta},
+			Category:   VaultCategoryShared, ReferenceName: "G", Target: "https://git.qtech.cn", Kind: VaultKindSecret,
+			Credential: &VaultCredentialInput{Value: &secVal},
+		})
+		var vAmbig2 *AmbiguousResponseError
+		if vErr == nil || !errors.As(vErr, &vAmbig2) {
+			t.Fatalf("Vault HTTP 200 body %q expected AmbiguousResponseError, got: %v", rawBody, vErr)
+		}
+	}
+
+	// R6 Minor #3: Structured AgentError carrying "upstream error:" stays DefiniteSubmitOutcome().
+	cAgent409 := New("https://example.invalid/api/make", "tok", WithAppRole(RoleBeta))
+	cAgent409.httpClient.Transport = agentTransport(func(_ *http.Request) (*http.Response, error) {
+		return testResponse(409, `{"code":409,"msg":"upstream error: version conflict","data":{"reason":"version_conflict"}}`), nil
+	})
+	_, a409Err := cAgent409.UpdateFeishuCredentials(ctx, FeishuCredentialsUpdateRequest{
+		AppKey: "demo_beta_", AgentKey: "bot1", AppSecret: "sec",
+	})
+	var a409Typed *AgentError
+	if a409Err == nil || !errors.As(a409Err, &a409Typed) || !a409Typed.DefiniteSubmitOutcome() {
+		t.Fatalf("409 AgentError must be DefiniteSubmitOutcome, got: %v", a409Err)
+	}
+
+	// R6 Minor #5: StartFeishuRegistration requires expiresIn and pollInterval (0 accepted, missing rejected as AmbiguousResponseError).
+	cRegMissing := New("https://example.invalid/api/make", "tok", WithAppRole(RoleBeta))
+	cRegMissing.httpClient.Transport = agentTransport(func(_ *http.Request) (*http.Response, error) {
+		return testResponse(200, `{"code":200,"msg":"ok","data":{"sessionId":"freg_1","verificationUrl":"https://open.feishu.cn/qr/1"}}`), nil
+	})
+	_, regMissingErr := cRegMissing.StartFeishuRegistration(ctx, FeishuRegistrationStartRequest{
+		AppKey: "demo_beta_", AgentKey: "bot1", Mode: FeishuRegistrationModeCreate,
+	})
+	var regAmbig *AmbiguousResponseError
+	if regMissingErr == nil || !errors.As(regMissingErr, &regAmbig) {
+		t.Fatalf("missing expiresIn/pollInterval expected AmbiguousResponseError, got: %v", regMissingErr)
+	}
+	cRegZero := New("https://example.invalid/api/make", "tok", WithAppRole(RoleBeta))
+	cRegZero.httpClient.Transport = agentTransport(func(_ *http.Request) (*http.Response, error) {
+		return testResponse(200, `{"code":200,"msg":"ok","data":{"sessionId":"freg_0","verificationUrl":"https://open.feishu.cn/qr/0","expiresIn":0,"pollInterval":0}}`), nil
+	})
+	regZero, regZeroErr := cRegZero.StartFeishuRegistration(ctx, FeishuRegistrationStartRequest{
+		AppKey: "demo_beta_", AgentKey: "bot1", Mode: FeishuRegistrationModeCreate,
+	})
+	if regZeroErr != nil || regZero.ExpiresIn != 0 || regZero.PollInterval != 0 {
+		t.Fatalf("explicit zero expiresIn/pollInterval should succeed, got res=%+v err=%v", regZero, regZeroErr)
 	}
 }
 

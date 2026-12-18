@@ -1317,7 +1317,7 @@ const formPageHTML = `<!DOCTYPE html>
         showError("读取取消响应时连接中断或响应不完整，取消结果未知；页面已清除输入并关闭，请返回终端核对最终状态。");
         return;
       }
-      if (!data || typeof data !== "object") {
+      if (!data || typeof data !== "object" || Array.isArray(data)) {
         clearInterval(timer);
         clearInputs();
         setClosedState();
@@ -1329,7 +1329,7 @@ const formPageHTML = `<!DOCTYPE html>
         showResult("已取消本次安全录入", "本机一次性端口已自动关闭，未向服务端发送任何凭据。可以关闭此标签页。", [], true);
         return;
       }
-      if (resp.status === 409 || data.code === "submit_in_progress") {
+      if (resp.status === 409 && data.code === "submit_in_progress") {
         showError(data.message || "提交正在处理中，无法取消，请等待完成并以终端最终结果为准。");
         setInteractiveDisabled(submitting || closed);
         return;
@@ -1337,7 +1337,8 @@ const formPageHTML = `<!DOCTYPE html>
       clearInterval(timer);
       clearInputs();
       setClosedState();
-      showError(data.message || "取消请求未被会话确认，取消结果未知；页面已清除输入并关闭，请返回终端核对最终状态。");
+      const detail = typeof data.message === "string" && data.message.trim() ? data.message.trim() + " " : "";
+      showError(detail + "取消结果未知；页面已清除输入并关闭，请返回终端核对最终状态。");
     } catch (_) {
       clearInterval(timer);
       clearInputs();
@@ -1391,7 +1392,7 @@ const formPageHTML = `<!DOCTYPE html>
         showError("读取本机 CLI 响应时连接中断或响应不完整，远端是否已写入未知；页面已清除输入并关闭，请返回终端核对最终状态后再决定是否重试。");
         return;
       }
-      if (!data || typeof data !== "object") {
+      if (!data || typeof data !== "object" || Array.isArray(data)) {
         clearInterval(timer);
         clearInputs();
         setClosedState();

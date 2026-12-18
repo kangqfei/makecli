@@ -62,6 +62,14 @@ func (e *AgentError) Unwrap() error {
 	return nil
 }
 
+// DefiniteSubmitOutcome 标记结构化业务错误或明确 4xx 拒绝，确保安全输入层不会因错误文案子串误判为结果未知。
+func (e *AgentError) DefiniteSubmitOutcome() bool {
+	if e == nil {
+		return false
+	}
+	return e.parsedEnvelope || (e.HTTPStatus >= 400 && e.HTTPStatus < 500)
+}
+
 func (e *AgentError) Error() string {
 	prefix := "Agent API 错误"
 	if cause := e.Unwrap(); cause != nil {
@@ -125,9 +133,9 @@ func checkAgentResponse(status int, raw []byte, headers [][2]string) error {
 	headErr := json.Unmarshal(raw, &head)
 	if (headErr != nil || head.Code == nil) && status < 400 {
 		if headErr != nil {
-			return fmt.Errorf("无效的 Agent 响应: %w", headErr)
+			return &AmbiguousResponseError{Err: fmt.Errorf("无效的 Agent 响应: %w", headErr)}
 		}
-		return fmt.Errorf("无效的 Agent 响应: 缺少 code")
+		return &AmbiguousResponseError{Err: fmt.Errorf("无效的 Agent 响应: 缺少 code")}
 	}
 	if status == 200 && head.Code != nil && *head.Code == 200 {
 		return nil

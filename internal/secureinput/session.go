@@ -21,6 +21,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -60,8 +61,16 @@ type AmbiguousOutcomeError interface {
 	AmbiguousSubmitOutcome() bool
 }
 
-// onSubmitBodyReadTestHook 仅用于单元测试同步确认服务端已进入 stateSubmitting 并开始读体；生产环境恒为 nil。
-var onSubmitBodyReadTestHook func()
+// DefiniteOutcomeError 可由 API 结构化业务错误实现，显式标记服务端已明确拒绝提交，防止被传输错误兜底误判。
+type DefiniteOutcomeError interface {
+	error
+	DefiniteSubmitOutcome() bool
+}
+
+// onSubmitBeforeGuardTestHook 仅用于单元测试在完成读体与字段校验后、进入提交前取消守卫前同步暂停；生产环境恒为 nil。
+var onSubmitBeforeGuardTestHook func()
+
+var http2StreamErrPattern = regexp.MustCompile(`(?i)(?:^|:\s)stream error: stream id \d+;`)
 
 // ValidationError 表示提交回调返回了可由用户在当前页面修正的输入错误（不得回显密值）。
 type ValidationError struct {
@@ -327,7 +336,12 @@ func isAmbiguousSubmitError(err error) bool {
 	if errors.As(err, &ambig) && ambig.AmbiguousSubmitOutcome() {
 		return true
 	}
-	// 2. 优先排除请求尚未发出前的建连/DNS 失败（含 dial 阶段 ECONNREFUSED / ECONNRESET / timeout）。
+	// 2. 服务端已返回明确结构化业务错误或 4xx 拒绝，绝不被后续传输兜底规则误判为结果未知。
+	var definite DefiniteOutcomeError
+	if errors.As(err, &definite) && definite.DefiniteSubmitOutcome() {
+		return false
+	}
+	// 3. 优先排除请求尚未发出前的建连/DNS 失败（含 dial 阶段 ECONNREFUSED / ECONNRESET / timeout）。
 	var dnsErr *net.DNSError
 	if errors.As(err, &dnsErr) {
 		return false
@@ -341,7 +355,7 @@ func isAmbiguousSubmitError(err error) bool {
 			return true
 		}
 	}
-	// 3. 其余在途上下文中止、EOF、连接关闭、连接重置或读写超时均视为结果未知。
+	// 4. 其余在途上下文中止、EOF、连接关闭、连接重置或读写超时均视为结果未知。
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
 		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) ||
 		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.EPIPE) {
@@ -351,7 +365,7 @@ func isAmbiguousSubmitError(err error) bool {
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		return true
 	}
-	// 4. 兜底识别未被 API 层包装的 HTTP/2 流重置或传输断连错误。
+	// 5. 严格兜底识别未被 API 层包装的 Go net/http HTTP/2 流重置或传输断连错误，避免匹配任意业务文案子串。
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) && urlErr.Err != nil {
 		if isAmbiguousHTTP2Text(urlErr.Err.Error()) {
@@ -362,8 +376,20 @@ func isAmbiguousSubmitError(err error) bool {
 }
 
 func isAmbiguousHTTP2Text(msg string) bool {
+	if http2StreamErrPattern.MatchString(msg) {
+		return true
+	}
 	lower := strings.ToLower(msg)
-	for _, needle := range []string{"http2:", "stream error:", "connection reset by peer", "broken pipe", "server closed idle connection"} {
+	for _, needle := range []string{
+		"http2: server sent goaway",
+		"http2: client connection lost",
+		"http2: server closed connection",
+		"http2: response body closed",
+		"http2: transport received goaway",
+		"connection reset by peer",
+		"broken pipe",
+		"server closed idle connection",
+	} {
 		if strings.Contains(lower, needle) {
 			return true
 		}
@@ -517,10 +543,6 @@ func (s *session) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	attempts := s.attempts
 	s.mu.Unlock()
 
-	if onSubmitBodyReadTestHook != nil {
-		onSubmitBodyReadTestHook()
-	}
-
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxSubmitBodyBytes))
 	if err != nil {
 		s.failOrReopen(w, attempts, fmt.Errorf("请求体超出安全大小上限或读取失败"), true)
@@ -542,6 +564,10 @@ func (s *session) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.failOrReopen(w, attempts, err, true)
 		return
+	}
+
+	if onSubmitBeforeGuardTestHook != nil {
+		onSubmitBeforeGuardTestHook()
 	}
 
 	s.mu.Lock()

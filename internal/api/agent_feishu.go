@@ -156,16 +156,36 @@ func redactSecretsFromErr(err error, values ...string) error {
 	return redactAgentSecretError(err, values...)
 }
 
+type feishuRegistrationStartWire struct {
+	SessionID         string `json:"sessionId"`
+	VerificationURL   string `json:"verificationUrl"`
+	QRVerificationURL string `json:"qrVerificationUrl,omitempty"`
+	PrecheckEnabled   bool   `json:"precheckEnabled,omitempty"`
+	ExpectedOrgName   string `json:"expectedOrgName,omitempty"`
+	UserCode          string `json:"userCode,omitempty"`
+	ExpiresIn         *int   `json:"expiresIn"`
+	PollInterval      *int   `json:"pollInterval"`
+}
+
 // StartFeishuRegistration 发起飞书扫码一键创建或补权限会话。
 func (c *Client) StartFeishuRegistration(ctx context.Context, req FeishuRegistrationStartRequest) (*FeishuRegistrationStartResponse, error) {
-	res, err := agentCallContext[FeishuRegistrationStartResponse](ctx, c, req.AppKey, feishuRegistrationPath, "CreateResource", req)
+	wire, err := agentCallContext[feishuRegistrationStartWire](ctx, c, req.AppKey, feishuRegistrationPath, "CreateResource", req)
 	if err != nil {
 		return nil, redactSecretsFromErr(err, req.AgentToken)
 	}
-	if res.SessionID == "" || res.VerificationURL == "" {
-		return nil, &AmbiguousResponseError{Err: fmt.Errorf("飞书注册响应缺少 sessionId 或 verificationUrl")}
+	if wire.SessionID == "" || wire.VerificationURL == "" || wire.ExpiresIn == nil || wire.PollInterval == nil {
+		return nil, &AmbiguousResponseError{Err: fmt.Errorf("飞书注册响应缺少 sessionId、verificationUrl、expiresIn 或 pollInterval")}
 	}
-	return res, nil
+	return &FeishuRegistrationStartResponse{
+		SessionID:         wire.SessionID,
+		VerificationURL:   wire.VerificationURL,
+		QrVerificationURL: wire.QRVerificationURL,
+		PrecheckEnabled:   wire.PrecheckEnabled,
+		ExpectedOrgName:   wire.ExpectedOrgName,
+		UserCode:          wire.UserCode,
+		ExpiresIn:         *wire.ExpiresIn,
+		PollInterval:      *wire.PollInterval,
+	}, nil
 }
 
 // PollFeishuRegistration 轮询扫码结果并推进自动配置。

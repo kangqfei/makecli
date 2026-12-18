@@ -299,13 +299,19 @@ function runScenario(fetchImpl) {
     assert.strictEqual(env.byId["submit-btn"].disabled, true);
   }
 
-  // 4. R5 Major #2: Cancel network failure, body stream interrupt, truncated JSON, and unrecognized response
-  // MUST all wipe revealed plaintext, restore password mask, stop countdown, lock UI, and block re-submit.
+  // 4. R5/R6 Major #2: Cancel network failure, body stream interrupt, truncated JSON, array JSON, and ANY mismatched
+  // status/code receipt (except strict 409 + submit_in_progress) MUST wipe revealed plaintext, restore password mask,
+  // stop countdown, lock UI, include unknown-cancel guidance, and block re-submit.
   for (const tc of [
     { name: "cancel fetch network failure", impl: async () => { throw new Error("ECONNREFUSED"); } },
     { name: "cancel HTTP 200 body stream interrupt", impl: async () => ({ ok: true, status: 200, json: async () => { throw new Error("body reset"); } }) },
     { name: "cancel HTTP 200 truncated JSON", impl: async () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError("Unexpected end of JSON"); } }) },
     { name: "cancel unrecognized HTTP 500", impl: async () => ({ ok: false, status: 500, json: async () => ({ ok: false, code: "internal" }) }) },
+    { name: "cancel 409 empty object", impl: async () => ({ ok: false, status: 409, json: async () => ({}) }) },
+    { name: "cancel 409 array JSON", impl: async () => ({ ok: false, status: 409, json: async () => ([]) }) },
+    { name: "cancel 409 other code with message", impl: async () => ({ ok: false, status: 409, json: async () => ({ ok: false, code: "other_conflict", message: "冲突" }) }) },
+    { name: "cancel 200 spoofed submit_in_progress", impl: async () => ({ ok: true, status: 200, json: async () => ({ ok: false, code: "submit_in_progress", message: "伪造" }) }) },
+    { name: "cancel 500 spoofed submit_in_progress", impl: async () => ({ ok: false, status: 500, json: async () => ({ ok: false, code: "submit_in_progress", message: "伪造" }) }) },
   ]) {
     let calls = 0;
     const env = runScenario(async (...args) => {

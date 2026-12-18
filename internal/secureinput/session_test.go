@@ -26,6 +26,11 @@ type stubAmbiguousErr struct{ msg string }
 func (e stubAmbiguousErr) Error() string              { return e.msg }
 func (stubAmbiguousErr) AmbiguousSubmitOutcome() bool { return true }
 
+type stubDefiniteErr struct{ msg string }
+
+func (e stubDefiniteErr) Error() string             { return e.msg }
+func (stubDefiniteErr) DefiniteSubmitOutcome() bool { return true }
+
 func baseTestSpec() SessionSpec {
 	return SessionSpec{
 		Title:       "新增保险箱凭据",
@@ -716,15 +721,17 @@ func TestRunInFlightCancelAndTimeoutPropagateBaseContext(t *testing.T) {
 		}
 	})
 
-	t.Run("T-03: parent cancel while server is inside handleSubmit body read rejects complete valid JSON without calling onSubmit", func(t *testing.T) {
+	t.Run("T-03: parent cancel after complete body read & validation hits pre-onSubmit guard with 410 session_expired without calling onSubmit", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		var called atomic.Bool
-		enteredBodyRead := make(chan struct{})
-		origHook := onSubmitBodyReadTestHook
-		onSubmitBodyReadTestHook = func() {
-			close(enteredBodyRead)
+		validatedReady := make(chan struct{})
+		releaseGuard := make(chan struct{})
+		origHook := onSubmitBeforeGuardTestHook
+		onSubmitBeforeGuardTestHook = func() {
+			close(validatedReady)
+			<-releaseGuard
 		}
-		defer func() { onSubmitBodyReadTestHook = origHook }()
+		defer func() { onSubmitBeforeGuardTestHook = origHook }()
 
 		info, doneCh := startTestSession(t, ctx, baseTestSpec(), func(_ context.Context, _ map[string]string) (SubmitResult, error) {
 			called.Store(true)
@@ -734,30 +741,25 @@ func TestRunInFlightCancelAndTimeoutPropagateBaseContext(t *testing.T) {
 		u, _ := url.Parse(info.URL)
 		origin := "http://" + u.Host
 
-		pr, pw := io.Pipe()
+		var postStatus int
+		var postData map[string]any
+		var postErr error
 		reqDone := make(chan struct{})
 		go func() {
 			defer close(reqDone)
-			req, _ := http.NewRequest(http.MethodPost, info.URL+"/submit", pr)
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("Origin", origin)
-			req.Header.Set("Sec-Fetch-Site", "same-origin")
-			req.Header.Set("X-CSRF-Token", csrf)
-			resp, err := http.DefaultClient.Do(req)
-			if err == nil {
-				_ = resp.Body.Close()
-			}
+			postStatus, postData, postErr = postJSON(t, info.URL+"/submit", origin, csrf, `{"values":{"value":"valid-secret"}}`)
 		}()
 
-		// Wait for deterministic server-side proof that handleSubmit entered stateSubmitting & reached io.ReadAll.
-		waitSignal(t, enteredBodyRead, "handleSubmit entered body read")
+		// Deterministic proof: server entered stateSubmitting, completed io.ReadAll, decoded JSON, and passed validateSubmittedValues.
+		waitSignal(t, validatedReady, "handleSubmit finished body read and validation")
 		cancel()
-		// Now deliver a 100% COMPLETE, VALID JSON payload so only the pre-onSubmit cancel guard prevents calling onSubmit.
-		_, _ = pw.Write([]byte(`{"values":{"value":"valid-secret"}}`))
-		_ = pw.Close()
+		close(releaseGuard)
 
-		out := <-doneCh
 		<-reqDone
+		out := <-doneCh
+		if postErr != nil || postStatus != http.StatusGone || postData["code"] != "session_expired" {
+			t.Fatalf("expected 410 session_expired from pre-onSubmit cancel guard, got status=%d data=%+v err=%v", postStatus, postData, postErr)
+		}
 		if !errors.Is(out.err, ErrCancelled) || errors.Is(out.err, ErrSubmitOutcomeUnknown) || called.Load() {
 			t.Fatalf("expected clean ErrCancelled before onSubmit, got err=%v called=%v", out.err, called.Load())
 		}
@@ -828,7 +830,8 @@ func TestRunInFlightCancelAndTimeoutPropagateBaseContext(t *testing.T) {
 			t.Fatalf("expected ErrSubmitOutcomeUnknown, got: %v", out.err)
 		}
 
-		// Dial-phase errors wrapping ECONNRESET, DeadlineExceeded, or DNSError MUST NOT be misclassified as unknown.
+		// Dial-phase errors and definite business errors (including messages with "upstream error:"/"downstream error:")
+		// MUST NOT be misclassified as ambiguous outcome unknown.
 		for _, tc := range []struct {
 			name string
 			err  error
@@ -836,9 +839,12 @@ func TestRunInFlightCancelAndTimeoutPropagateBaseContext(t *testing.T) {
 			{"dial ECONNRESET", &url.Error{Op: "Post", URL: "https://example.invalid", Err: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNRESET}}},
 			{"dial DeadlineExceeded", &url.Error{Op: "Post", URL: "https://example.invalid", Err: &net.OpError{Op: "dial", Net: "tcp", Err: context.DeadlineExceeded}}},
 			{"DNS timeout", &url.Error{Op: "Post", URL: "https://example.invalid", Err: &net.DNSError{Name: "example.invalid", IsTimeout: true}}},
+			{"business upstream error substring", errors.New("upstream error: version conflict")},
+			{"business downstream error substring", errors.New("downstream error: forbidden")},
+			{"DefiniteOutcomeError carrying http2 text", stubDefiniteErr{msg: "http2: server sent GOAWAY"}},
 		} {
 			if isAmbiguousSubmitError(tc.err) {
-				t.Errorf("%s: expected definite pre-send failure (false), got ambiguous (true)", tc.name)
+				t.Errorf("%s: expected definite failure (false), got ambiguous (true)", tc.name)
 			}
 		}
 	})

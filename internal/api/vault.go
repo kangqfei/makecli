@@ -62,6 +62,11 @@ func (e *VaultError) Error() string {
 
 func (e *VaultError) Unwrap() error { return e.cause }
 
+// DefiniteSubmitOutcome 标记保险箱服务端已返回明确业务错误码，避免被安全输入层误判为结果未知。
+func (e *VaultError) DefiniteSubmitOutcome() bool {
+	return e != nil && e.Code != 0
+}
+
 // VaultScope 定位保险箱所属的物理应用环境（beta 的 appKey 以 _beta_ 结尾且 appId 为 Beta 实例 ID）。
 type VaultScope struct {
 	AppID   string `json:"appId"`
@@ -146,23 +151,27 @@ func (c *Client) vaultClient(appKey string) *Client {
 
 func vaultDo[T any](ctx context.Context, c *Client, appKey, target string, body any, requireData bool) (*T, error) {
 	var envelope struct {
-		Code    int             `json:"code"`
+		Code    *int            `json:"code"`
 		Message string          `json:"msg"`
 		Data    json.RawMessage `json:"data"`
 	}
 	if err := c.vaultClient(appKey).requestContext(ctx, http.MethodPost, target, vaultPath, body, &envelope); err != nil {
 		return nil, err
 	}
-	switch envelope.Code {
+	if envelope.Code == nil {
+		return nil, &AmbiguousResponseError{Err: fmt.Errorf("无效的保险箱响应: 缺少 code")}
+	}
+	code := *envelope.Code
+	switch code {
 	case 200:
 	case 401:
-		return nil, &VaultError{Code: envelope.Code, Target: target, Message: envelope.Message, cause: authFailedErr(envelope.Code, envelope.Message)}
+		return nil, &VaultError{Code: code, Target: target, Message: envelope.Message, cause: authFailedErr(code, envelope.Message)}
 	case 404:
-		return nil, &VaultError{Code: envelope.Code, Target: target, Message: envelope.Message, cause: fmt.Errorf("%w: %s", ErrNotFound, envelope.Message)}
+		return nil, &VaultError{Code: code, Target: target, Message: envelope.Message, cause: fmt.Errorf("%w: %s", ErrNotFound, envelope.Message)}
 	case 409:
-		return nil, &VaultError{Code: envelope.Code, Target: target, Message: envelope.Message, cause: writeStatusErr(envelope.Code, envelope.Message, envelope.Data)}
+		return nil, &VaultError{Code: code, Target: target, Message: envelope.Message, cause: writeStatusErr(code, envelope.Message, envelope.Data)}
 	default:
-		return nil, &VaultError{Code: envelope.Code, Target: target, Message: envelope.Message}
+		return nil, &VaultError{Code: code, Target: target, Message: envelope.Message}
 	}
 	trimmed := bytes.TrimSpace(envelope.Data)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {

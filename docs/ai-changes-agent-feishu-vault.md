@@ -47,6 +47,9 @@
 - **五轮终审最终收口**：
   - `internal/api` 新增 `AmbiguousResponseError`（实现 `secureinput.AmbiguousOutcomeError` 行为接口），对响应正文读取中断（含 HTTP/2 响应头后 `RST_STREAM`）及 HTTP 200 成功码但回执畸形/缺关键字段的场景显式归类为结果未知；`internal/secureinput/session.go` 将 `AmbiguousOutcomeError` 判定与建连前 `dial`/`DNSError` 排除提前至底层错误判断之前，避免建连阶段 reset/timeout 误报结果未知。
   - `internal/secureinput/page.go` 将取消按钮在网络断连、响应正文中断、截断 JSON 及未确认回执下统一收敛为清屏、恢复遮罩、停表并锁死表单（保留 `409 submit_in_progress` 独立语义），并将共享 `<noscript>` 文案修正为通用浏览器启用脚本提示；补齐真实 HTTP/2 `RST_STREAM`、取消断连矩阵与基于服务端同步点的 T-03 回归测试。
+- **六轮终审边界最终收口**：
+  - `internal/api/agent_transport.go` 与 `internal/api/vault.go` 将 HTTP 2xx 畸形 JSON / `{}` / `null` / 缺少业务 `code` 统一包装为 `AmbiguousResponseError`，并为 `*AgentError` 与 `*VaultError` 实现 `DefiniteSubmitOutcome()`；`internal/api/agent_feishu.go` 补齐 `StartFeishuRegistration` 的 `expiresIn` / `pollInterval` 必填存在性校验。
+  - `internal/secureinput/page.go` 严格以 `resp.status === 409 && data.code === "submit_in_progress"` 界定取消保留分支，拒绝数组响应并在全部未确认取消关闭提示中保留“取消结果未知”；`session.go` 新增 `DefiniteOutcomeError` 优先判定并收紧 HTTP/2 流错误正则，将 T-03 同步点移至完整读体与校验之后以直接验证提交前取消守卫返回 `410 session_expired`。
 
 ## 验证范围
 
