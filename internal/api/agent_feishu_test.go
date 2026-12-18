@@ -1,12 +1,17 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+
+	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
 func TestFeishuRegistrationFlowAndRedaction(t *testing.T) {
@@ -28,7 +33,9 @@ func TestFeishuRegistrationFlowAndRedaction(t *testing.T) {
 		case "/agent/v1/feishu-registration|MakeService.CreateResource":
 			var req FeishuRegistrationStartRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				t.Fatalf("decode start req: %v", err)
+				t.Errorf("decode start req: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
 			}
 			if req.Mode != FeishuRegistrationModeCreate || req.AgentKey != "bot1" {
 				t.Errorf("unexpected start req: %+v", req)
@@ -36,16 +43,26 @@ func TestFeishuRegistrationFlowAndRedaction(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"code": 200, "msg": "ok",
 				"data": map[string]any{
-					"sessionId": "sess_1", "verificationUrl": "https://open.feishu.cn/qr/1",
-					"userCode": "ABCD-1234", "expiresIn": 300, "pollInterval": 3,
+					"sessionId":         "sess_1",
+					"verificationUrl":   "https://open.feishu.cn/qr/1",
+					"qrVerificationUrl": "https://make.example.com/precheck/1",
+					"precheckEnabled":   true,
+					"expectedOrgName":   "测试企业",
+					"userCode":          "ABCD-1234",
+					"expiresIn":         300,
+					"pollInterval":      3,
 				},
 			})
 		case "/agent/v1/feishu-registration|MakeService.StatusResource":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"code": 200, "msg": "ok",
 				"data": map[string]any{
-					"status": "completed", "appId": "cli_abc", "feishuPublishState": "published",
-					"steps": []map[string]any{{"key": "bind", "label": "绑定渠道", "status": "done"}},
+					"status":                "waiting",
+					"pollInterval":          2,
+					"expectedOrgName":       "测试企业",
+					"precheckStatus":        "mismatch",
+					"precheckMismatchOrg":   "错误企业",
+					"precheckMismatchCount": 1,
 				},
 			})
 		case "/agent/v1/feishu-registration/provision|MakeService.CreateResource":
@@ -57,7 +74,11 @@ func TestFeishuRegistrationFlowAndRedaction(t *testing.T) {
 			})
 		case "/agent/v1/feishu-registration/credential|MakeService.UpdateResource":
 			var req FeishuCredentialsUpdateRequest
-			_ = json.NewDecoder(r.Body).Decode(&req)
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode cred req: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
 			if req.AppSecret == "trigger-echo-error-secret" {
 				w.WriteHeader(http.StatusBadRequest)
 				_ = json.NewEncoder(w).Encode(map[string]any{
@@ -84,14 +105,23 @@ func TestFeishuRegistrationFlowAndRedaction(t *testing.T) {
 		AppKey: "demo_beta_", AgentKey: "bot1", Mode: FeishuRegistrationModeCreate,
 		AvailabilityScope: &ChannelAvailabilityScope{Mode: "all", MemberIDs: []string{}, DepartmentIDs: []string{}},
 	})
-	if err != nil || start.SessionID != "sess_1" || start.VerificationURL != "https://open.feishu.cn/qr/1" {
+	if err != nil || start.SessionID != "sess_1" || !start.PrecheckEnabled || start.ExpectedOrgName != "测试企业" {
 		t.Fatalf("StartFeishuRegistration failed: res=%+v err=%v", start, err)
+	}
+	if start.LaunchURL() != "https://make.example.com/precheck/1" {
+		t.Fatalf("LaunchURL() = %q, want qrVerificationUrl", start.LaunchURL())
+	}
+	directOnly := &FeishuRegistrationStartResponse{VerificationURL: "https://open.feishu.cn/qr/1"}
+	if directOnly.LaunchURL() != "https://open.feishu.cn/qr/1" {
+		t.Fatalf("LaunchURL() fallback = %q", directOnly.LaunchURL())
 	}
 
 	poll, err := c.PollFeishuRegistration(ctx, FeishuRegistrationPollRequest{
 		AppKey: "demo_beta_", AgentKey: "bot1", SessionID: "sess_1",
 	})
-	if err != nil || poll.Status != FeishuRegistrationStatusCompleted || poll.AppID != "cli_abc" {
+	if err != nil || poll.Status != FeishuRegistrationStatusWaiting ||
+		poll.PrecheckStatus != FeishuPrecheckStatusMismatch ||
+		poll.PrecheckMismatchOrg != "错误企业" || poll.PrecheckMismatchCount != 1 {
 		t.Fatalf("PollFeishuRegistration failed: res=%+v err=%v", poll, err)
 	}
 
@@ -118,5 +148,123 @@ func TestFeishuRegistrationFlowAndRedaction(t *testing.T) {
 	})
 	if err != nil || !upd.SyncedToFeishu {
 		t.Fatalf("UpdateFeishuCredentials failed: res=%+v err=%v", upd, err)
+	}
+}
+
+// TestFeishuContractSchemas validates all 4 Feishu registration/sync/credential requests and responses
+// against the offline OpenAPI snapshot (testdata/console.feishu.openapi.json).
+// Note: these endpoints currently declare x-make-audience: console in backend OpenAPI pending formal CLI audience alignment.
+func TestFeishuContractSchemas(t *testing.T) {
+	raw, err := os.ReadFile("testdata/console.feishu.openapi.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	contract := &publicContract{compiler: jsonschema.NewCompiler()}
+	if err := json.Unmarshal(raw, contract); err != nil {
+		t.Fatal(err)
+	}
+	if err := contract.compiler.AddResource("mem:///api.json", doc); err != nil {
+		t.Fatal(err)
+	}
+
+	c := New("https://example.invalid/api/make", "tok", WithAppRole(RoleBeta), WithDryRun(true))
+	seen := map[string]bool{}
+	c.httpClient.Transport = agentTransport(func(r *http.Request) (*http.Response, error) {
+		path := strings.TrimPrefix(r.URL.Path, "/api/make/agent/v1")
+		action := r.Header.Get("X-Make-Target")
+		target, ok := contract.Paths[path].Post.Targets[action]
+		if !ok {
+			t.Fatalf("unknown feishu contract action %s %s", path, action)
+		}
+		seen[path+action] = true
+		reqBytes, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := contract.validate(t, target.Request.Ref, reqBytes); err != nil {
+			t.Fatalf("%s %s request invalid: %v\nbody=%s", path, action, err, string(reqBytes))
+		}
+		var data string
+		switch path + "|" + action {
+		case "/feishu-registration|MakeService.CreateResource":
+			data = `{"sessionId":"freg_1","verificationUrl":"https://open.feishu.cn/qr/1","qrVerificationUrl":"https://make.example.com/precheck/1","precheckEnabled":true,"expectedOrgName":"测试企业","userCode":"CODE-1","expiresIn":300,"pollInterval":3}`
+		case "/feishu-registration|MakeService.StatusResource":
+			data = `{"status":"waiting","pollInterval":3,"expectedOrgName":"测试企业","precheckStatus":"mismatch","precheckMismatchOrg":"其他企业","precheckMismatchCount":2}`
+		case "/feishu-registration/provision|MakeService.CreateResource":
+			data = `{"feishuPublishState":"pending_approval","unauditVersionId":"ver_1","canAutoSyncConfig":true,"steps":[{"key":"publish","label":"提交发布","status":"done"}],"message":"等待飞书管理员审批"}`
+		case "/feishu-registration/credential|MakeService.UpdateResource":
+			data = `{"syncedToFeishu":true,"feishuPublishState":"published"}`
+		}
+		body := `{"code":200,"msg":"ok","data":` + data + `}`
+		if err := contract.validate(t, target.Response.Ref, []byte(body)); err != nil {
+			t.Fatalf("%s %s response invalid: %v\nbody=%s", path, action, err, body)
+		}
+		return testResponse(200, body), nil
+	})
+
+	ctx := context.Background()
+	recvAll := true
+	if _, err := c.StartFeishuRegistration(ctx, FeishuRegistrationStartRequest{
+		AppKey:                  "shop_beta_",
+		AgentKey:                "assistant",
+		Mode:                    FeishuRegistrationModeCreate,
+		BotName:                 "客服助手",
+		BotDesc:                 "处理客户咨询",
+		InvocationMode:          "message_requester",
+		AvailabilityScope:       &ChannelAvailabilityScope{Mode: "partial", MemberIDs: []string{"1001"}, DepartmentIDs: []string{"0"}, IncludeSubdepartments: true},
+		ReceiveAllGroupMessages: &recvAll,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.StartFeishuRegistration(ctx, FeishuRegistrationStartRequest{
+		AppKey:      "shop_beta_",
+		AgentKey:    "assistant",
+		Mode:        FeishuRegistrationModeUpgradeScopes,
+		TargetAppID: "cli_existing_123",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.PollFeishuRegistration(ctx, FeishuRegistrationPollRequest{
+		AppKey: "shop_beta_", AgentKey: "assistant", SessionID: "freg_1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.SyncFeishuProvision(ctx, FeishuProvisionSyncRequest{
+		AppKey: "shop_beta_", AgentKey: "assistant", BindingID: "binding_1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	syncTrue := true
+	if _, err := c.UpdateFeishuCredentials(ctx, FeishuCredentialsUpdateRequest{
+		AppKey: "shop_beta_", AgentKey: "assistant", BindingID: "binding_1",
+		AppSecret: "sec", EncryptKey: "enc", VerificationToken: "vt", SyncToFeishu: &syncTrue,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ensure every single path+target in the snapshot was covered.
+	for path, item := range contract.Paths {
+		for verb := range item.Post.Targets {
+			if !seen[path+verb] {
+				t.Errorf("uncovered feishu contract target %s %s", path, verb)
+			}
+		}
+	}
+
+	// Negative schema checks: botName > 120, appSecret > 512, unknown property rejected.
+	startRef := contract.Paths["/feishu-registration"].Post.Targets["MakeService.CreateResource"].Request.Ref
+	if contract.validate(t, startRef, []byte(`{"appKey":"shop","agentKey":"a","mode":"create","botName":"`+strings.Repeat("x", 121)+`"}`)) == nil {
+		t.Errorf("expected schema rejection for botName > 120 chars")
+	}
+	if contract.validate(t, startRef, []byte(`{"appKey":"shop","agentKey":"a","mode":"create","unknownField":1}`)) == nil {
+		t.Errorf("expected schema rejection for unknown field")
+	}
+	credRef := contract.Paths["/feishu-registration/credential"].Post.Targets["MakeService.UpdateResource"].Request.Ref
+	if contract.validate(t, credRef, []byte(`{"appKey":"shop","agentKey":"a","appSecret":"`+strings.Repeat("s", 513)+`"}`)) == nil {
+		t.Errorf("expected schema rejection for appSecret > 512 chars")
 	}
 }

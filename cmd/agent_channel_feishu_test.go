@@ -3,12 +3,18 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/qfeius/makecli/internal/api"
 	"github.com/qfeius/makecli/internal/secureinput"
+)
+
+const (
+	unboundFeishuAgent = `{"key":"demo","appKey":"shop","name":"Demo","runtimeKey":"run","configVersion":{"id":"rev1","version":1},"plugins":[{"id":"b","pluginKey":"make_model","enabled":true,"config":{"modelKey":"small"}}]}`
+	boundFeishuAgent   = `{"key":"demo","appKey":"shop","name":"Demo","runtimeKey":"run","configVersion":{"id":"rev2","version":2},"plugins":[{"id":"f1","pluginKey":"channel_feishu","enabled":true,"config":{"appId":"cli_123","invocationMode":"message_requester","appSecret":"should-be-stripped","availabilityScope":{"mode":"all","memberIds":[],"departmentIds":[],"includeSubdepartments":false},"collectionPolicy":{"captureMode":"trigger_only"}},"bindingStatus":{"state":"active","feishuPublishState":"published"},"secretFields":{"/appSecret":{"configured":true}}}]}`
 )
 
 func TestAgentChannelFeishuEnableDisableAndConfig(t *testing.T) {
@@ -41,28 +47,28 @@ func TestAgentChannelFeishuEnableDisableAndConfig(t *testing.T) {
 		if w.action != "GetResource" {
 			t.Fatalf("unexpected write on unbound feishu enable: %+v", w)
 		}
-		return json.RawMessage(`{"key":"demo","appKey":"shop","name":"Demo","runtimeKey":"run","configVersion":{"id":"rev","version":1},"plugins":[{"id":"b","pluginKey":"make_model","enabled":true,"config":{"modelKey":"small"}}]}`)
+		return json.RawMessage(unboundFeishuAgent)
 	}, "channel", "enable", "demo", "--app", "shop", "--channel", "feishu")
 	if err == nil || !strings.Contains(err.Error(), "feishu register") {
 		t.Fatalf("expected unbound feishu enable guidance error, got: %v", err)
 	}
 
-	// 3. Config updates non-secret group chat settings (partial availability + continuous capture) without touching secrets.
+	// 3. Config --dry-run returns updated non-secret policy projection without touching secrets (m-06).
 	lastPatch = nil
-	_, err = runWave(t, func(w waveRequest) any {
+	cfgOut, err := runWave(t, func(w waveRequest) any {
 		switch w.path + "|" + w.action {
 		case "agent/v1/agent|GetResource":
-			return json.RawMessage(`{"key":"demo","appKey":"shop","name":"Demo","runtimeKey":"run","configVersion":{"id":"rev2","version":2},"plugins":[{"id":"f1","pluginKey":"channel_feishu","enabled":true,"config":{"appId":"cli_123","appSecret":"should-be-stripped","availabilityScope":{"mode":"all","memberIds":[],"departmentIds":[],"includeSubdepartments":false},"collectionPolicy":{"captureMode":"trigger_only"}},"secretFields":{"/appSecret":{"configured":true}}}]}`)
+			return json.RawMessage(boundFeishuAgent)
 		case "agent/v1/agent/plugin-binding|UpdateResource":
 			lastPatch = w.body
-			return json.RawMessage(waveAgent)
+			return json.RawMessage(`{"key":"demo","appKey":"shop","name":"Demo","runtimeKey":"run","configVersion":{"id":"rev2","version":2},"plugins":[{"id":"f1","pluginKey":"channel_feishu","enabled":true,"config":{"appId":"cli_123","invocationMode":"message_requester","availabilityScope":{"mode":"partial","memberIds":["98765"],"departmentIds":["0","12345"],"includeSubdepartments":true},"collectionPolicy":{"captureMode":"continuous"}},"bindingStatus":{"state":"active","feishuPublishState":"published"}}]}`)
 		default:
 			t.Fatalf("unexpected request: %+v", w)
 			return nil
 		}
 	}, "channel", "feishu", "config", "demo", "--app", "shop",
 		"--availability", "partial", "--department-ids", "0,12345", "--member-ids", "98765", "--include-subdepartments",
-		"--capture-mode", "continuous", "--invocation-mode", "message_requester", "--output", "json")
+		"--capture-mode", "continuous", "--invocation-mode", "message_requester", "--dry-run", "--output", "json")
 	if err != nil {
 		t.Fatalf("feishu config failed: %v", err)
 	}
@@ -81,9 +87,38 @@ func TestAgentChannelFeishuEnableDisableAndConfig(t *testing.T) {
 	if policyMap["captureMode"] != "continuous" {
 		t.Fatalf("unexpected collectionPolicy: %+v", policyMap)
 	}
+	for _, want := range []string{`"captureMode": "continuous"`, `"dryRun": true`, `"configVersionId": "rev2"`, `"mode": "partial"`} {
+		if !strings.Contains(cfgOut, want) {
+			t.Fatalf("feishu config --dry-run JSON missing %s:\n%s", want, cfgOut)
+		}
+	}
+
+	// 4. m-07: Only changing --enabled MUST omit config in BindingPatch.
+	lastPatch = nil
+	_, err = runWave(t, func(w waveRequest) any {
+		switch w.path + "|" + w.action {
+		case "agent/v1/agent|GetResource":
+			return json.RawMessage(boundFeishuAgent)
+		case "agent/v1/agent/plugin-binding|UpdateResource":
+			lastPatch = w.body
+			return json.RawMessage(boundFeishuAgent)
+		default:
+			t.Fatalf("unexpected request: %+v", w)
+			return nil
+		}
+	}, "channel", "feishu", "config", "demo", "--app", "shop", "--enabled=false", "--output", "json")
+	if err != nil {
+		t.Fatalf("feishu config --enabled=false failed: %v", err)
+	}
+	if _, hasConfig := lastPatch["config"]; hasConfig {
+		t.Fatalf("only --enabled changed, patch must omit config: %+v", lastPatch)
+	}
+	if lastPatch["enabled"] != false {
+		t.Fatalf("expected enabled=false, got: %+v", lastPatch)
+	}
 }
 
-func TestAgentChannelFeishuRegisterPollAndSync(t *testing.T) {
+func TestAgentChannelFeishuRegisterPollStateMachineAndSync(t *testing.T) {
 	origSleep := feishuSleepFunc
 	origBrowser := openBrowserFunc
 	defer func() {
@@ -91,31 +126,39 @@ func TestAgentChannelFeishuRegisterPollAndSync(t *testing.T) {
 		openBrowserFunc = origBrowser
 	}()
 	feishuSleepFunc = func(_ context.Context, _ time.Duration) error { return nil }
+
+	// 1. Create on unbound agent with precheck URL selection + waiting precheck transitions -> completed.
 	var openedURL string
 	openBrowserFunc = func(u string) error { openedURL = u; return nil }
-
 	polls := 0
 	out, err := runWave(t, func(w waveRequest) any {
 		switch w.path + "|" + w.action {
+		case "agent/v1/agent|GetResource":
+			return json.RawMessage(unboundFeishuAgent)
 		case "agent/v1/feishu-registration|CreateResource":
 			if w.body["mode"] != api.FeishuRegistrationModeCreate || w.body["botName"] != "客服机器人" {
 				t.Errorf("unexpected start body: %+v", w.body)
 			}
 			if w.body["receiveAllGroupMessages"] != true {
-				t.Errorf("expected receiveAllGroupMessages=true for continuous mode, got %+v", w.body)
+				t.Errorf("expected receiveAllGroupMessages=true, got %+v", w.body)
 			}
 			return map[string]any{
-				"sessionId": "sess_qr_1", "verificationUrl": "https://open.feishu.cn/qr/test",
-				"userCode": "CODE-9", "expiresIn": 300, "pollInterval": 1,
+				"sessionId": "sess_qr_1", "verificationUrl": "https://open.feishu.cn/qr/direct",
+				"qrVerificationUrl": "https://make.example.com/precheck/qr", "precheckEnabled": true,
+				"expectedOrgName": "企飞科技", "userCode": "CODE-9", "expiresIn": 300, "pollInterval": 1,
 			}
 		case "agent/v1/feishu-registration|StatusResource":
 			polls++
-			if polls == 1 {
-				return map[string]any{"status": "waiting", "pollInterval": 1}
-			}
-			return map[string]any{
-				"status": "completed", "appId": "cli_done_1", "feishuPublishState": "published",
-				"steps": []map[string]any{{"key": "publish", "label": "发布应用", "status": "done"}},
+			switch polls {
+			case 1:
+				return map[string]any{"status": "waiting", "pollInterval": 1, "expectedOrgName": "企飞科技", "precheckStatus": "mismatch", "precheckMismatchOrg": "个人版", "precheckMismatchCount": 1}
+			case 2:
+				return map[string]any{"status": "waiting", "pollInterval": 1, "expectedOrgName": "企飞科技", "precheckStatus": "verified"}
+			default:
+				return map[string]any{
+					"status": "completed", "appId": "cli_done_1", "feishuPublishState": "pending_approval",
+					"steps": []map[string]any{{"key": "publish", "label": "提交审批", "status": "done"}},
+				}
 			}
 		default:
 			t.Fatalf("unexpected request: %+v", w)
@@ -126,14 +169,140 @@ func TestAgentChannelFeishuRegisterPollAndSync(t *testing.T) {
 	if err != nil {
 		t.Fatalf("feishu register failed: %v", err)
 	}
-	if openedURL != "https://open.feishu.cn/qr/test" || polls != 2 {
-		t.Fatalf("expected browser open & 2 polls, got url=%q polls=%d", openedURL, polls)
+	if openedURL != "https://make.example.com/precheck/qr" || polls != 3 {
+		t.Fatalf("expected precheck launch URL & 3 polls, got url=%q polls=%d", openedURL, polls)
 	}
-	if !strings.Contains(out, `"appId": "cli_done_1"`) || !strings.Contains(out, `"feishuPublishState": "published"`) {
+	if !strings.Contains(out, `"appId": "cli_done_1"`) || !strings.Contains(out, `"feishuPublishState": "pending_approval"`) {
 		t.Fatalf("unexpected register output: %s", out)
 	}
 
-	// Sync provision test.
+	// 2. --no-wait returns start response with precheck fields without polling.
+	noWaitOut, err := runWave(t, func(w waveRequest) any {
+		switch w.path + "|" + w.action {
+		case "agent/v1/agent|GetResource":
+			return json.RawMessage(unboundFeishuAgent)
+		case "agent/v1/feishu-registration|CreateResource":
+			return map[string]any{
+				"sessionId": "sess_nowait", "verificationUrl": "https://open.feishu.cn/qr/1",
+				"qrVerificationUrl": "https://make.example.com/qr/1", "precheckEnabled": true, "expectedOrgName": "企飞科技",
+				"expiresIn": 300, "pollInterval": 3,
+			}
+		default:
+			t.Fatalf("unexpected request on --no-wait: %+v", w)
+			return nil
+		}
+	}, "channel", "feishu", "register", "demo", "--app", "shop", "--no-wait", "--no-open-browser", "--output", "json")
+	if err != nil || !strings.Contains(noWaitOut, `"qrVerificationUrl": "https://make.example.com/qr/1"`) {
+		t.Fatalf("feishu register --no-wait failed: out=%s err=%v", noWaitOut, err)
+	}
+
+	// 3. --session-id resumes polling without calling CreateResource or GetResource.
+	resumeOut, err := runWave(t, func(w waveRequest) any {
+		if w.path != "agent/v1/feishu-registration" || w.action != "StatusResource" {
+			t.Fatalf("resume must only call StatusResource, got %+v", w)
+		}
+		if w.body["sessionId"] != "freg_resume_1" {
+			t.Errorf("unexpected sessionId: %+v", w.body)
+		}
+		return map[string]any{"status": "completed", "appId": "cli_resumed", "feishuPublishState": "published"}
+	}, "channel", "feishu", "register", "demo", "--app", "shop", "--session-id", "freg_resume_1", "--output", "json")
+	if err != nil || !strings.Contains(resumeOut, `"appId": "cli_resumed"`) {
+		t.Fatalf("resume failed: out=%s err=%v", resumeOut, err)
+	}
+
+	// 4. M-08: Existing binding blocks default create; --replace succeeds and populates replacingAppId; upgrade_scopes omits policy fields.
+	_, err = runWave(t, func(w waveRequest) any {
+		if w.action != "GetResource" {
+			t.Fatalf("should fail before CreateResource on existing binding: %+v", w)
+		}
+		return json.RawMessage(boundFeishuAgent)
+	}, "channel", "feishu", "register", "demo", "--app", "shop", "--no-wait")
+	if err == nil || !strings.Contains(err.Error(), "--replace") {
+		t.Fatalf("expected existing binding guard error, got: %v", err)
+	}
+
+	var replaceReq map[string]any
+	_, err = runWave(t, func(w waveRequest) any {
+		switch w.path + "|" + w.action {
+		case "agent/v1/agent|GetResource":
+			return json.RawMessage(boundFeishuAgent)
+		case "agent/v1/feishu-registration|CreateResource":
+			replaceReq = w.body
+			return map[string]any{"sessionId": "sess_rep", "verificationUrl": "https://open.feishu.cn/qr/rep", "expiresIn": 300, "pollInterval": 2}
+		default:
+			t.Fatalf("unexpected request: %+v", w)
+			return nil
+		}
+	}, "channel", "feishu", "register", "demo", "--app", "shop", "--replace", "--no-wait", "--output", "json")
+	if err != nil || replaceReq["replacingAppId"] != "cli_123" {
+		t.Fatalf("expected replacingAppId=cli_123, got req=%+v err=%v", replaceReq, err)
+	}
+
+	var upgradeReq map[string]any
+	_, err = runWave(t, func(w waveRequest) any {
+		switch w.path + "|" + w.action {
+		case "agent/v1/agent|GetResource":
+			return json.RawMessage(boundFeishuAgent)
+		case "agent/v1/feishu-registration|CreateResource":
+			upgradeReq = w.body
+			return map[string]any{"sessionId": "sess_upg", "verificationUrl": "https://open.feishu.cn/qr/upg", "expiresIn": 300, "pollInterval": 2}
+		default:
+			t.Fatalf("unexpected request: %+v", w)
+			return nil
+		}
+	}, "channel", "feishu", "register", "demo", "--app", "shop", "--mode", "upgrade_scopes", "--no-wait", "--output", "json")
+	if err != nil || upgradeReq["targetAppId"] != "cli_123" {
+		t.Fatalf("upgrade_scopes failed: req=%+v err=%v", upgradeReq, err)
+	}
+	if _, hasScope := upgradeReq["availabilityScope"]; hasScope {
+		t.Fatalf("upgrade_scopes must not send creation policy fields: %+v", upgradeReq)
+	}
+
+	// 5. Table-driven terminal error states & app_id_mismatch classification (m-05).
+	for _, tc := range []struct {
+		name     string
+		pollResp map[string]any
+		wantText string
+	}{
+		{"denied", map[string]any{"status": "denied", "message": "user rejected"}, "denied"},
+		{"expired", map[string]any{"status": "expired", "message": "qr expired"}, "expired"},
+		{"tenant mismatch org", map[string]any{"status": "tenant_mismatch", "expectedOrgName": "A公司", "actualOrgName": "B公司"}, "tenant mismatch"},
+		{"app_id_mismatch", map[string]any{"status": "tenant_mismatch", "errorCode": "app_id_mismatch", "appId": "cli_other", "message": "wrong app"}, "feishu app mismatch"},
+	} {
+		t.Run("poll_"+tc.name, func(t *testing.T) {
+			_, err := runWave(t, func(w waveRequest) any {
+				return tc.pollResp
+			}, "channel", "feishu", "register", "demo", "--app", "shop", "--session-id", "freg_err_1")
+			if err == nil || !strings.Contains(err.Error(), tc.wantText) {
+				t.Fatalf("expected %q, got: %v", tc.wantText, err)
+			}
+		})
+	}
+
+	// 6. m-04: Timeout and cancel preserve sessionId and map to ExitCode 124 / 130.
+	t.Run("poll timeout preserves sessionId and exits 124", func(t *testing.T) {
+		feishuSleepFunc = func(_ context.Context, _ time.Duration) error { return context.DeadlineExceeded }
+		defer func() { feishuSleepFunc = func(_ context.Context, _ time.Duration) error { return nil } }()
+		_, err := runWave(t, func(w waveRequest) any {
+			return map[string]any{"status": "waiting", "pollInterval": 1}
+		}, "channel", "feishu", "register", "demo", "--app", "shop", "--session-id", "freg_to_1")
+		if err == nil || !strings.Contains(err.Error(), "freg_to_1") || ExitCode(err) != 124 {
+			t.Fatalf("expected timeout exit 124 with sessionId, got err=%v exit=%d", err, ExitCode(err))
+		}
+	})
+
+	t.Run("poll cancel preserves sessionId and exits 130", func(t *testing.T) {
+		feishuSleepFunc = func(_ context.Context, _ time.Duration) error { return context.Canceled }
+		defer func() { feishuSleepFunc = func(_ context.Context, _ time.Duration) error { return nil } }()
+		_, err := runWave(t, func(w waveRequest) any {
+			return map[string]any{"status": "waiting", "pollInterval": 1}
+		}, "channel", "feishu", "register", "demo", "--app", "shop", "--session-id", "freg_cancel_1")
+		if err == nil || !strings.Contains(err.Error(), "freg_cancel_1") || ExitCode(err) != 130 {
+			t.Fatalf("expected cancel exit 130 with sessionId, got err=%v exit=%d", err, ExitCode(err))
+		}
+	})
+
+	// 7. Sync provision test.
 	syncOut, err := runWave(t, func(w waveRequest) any {
 		if w.path != "agent/v1/feishu-registration/provision" || w.action != "CreateResource" {
 			t.Fatalf("unexpected sync request: %+v", w)
@@ -145,44 +314,195 @@ func TestAgentChannelFeishuRegisterPollAndSync(t *testing.T) {
 	}
 }
 
-func TestAgentChannelFeishuCredentialViaSecureInputPage(t *testing.T) {
+func TestAgentChannelFeishuCredentialBoundAndManualBindMatrix(t *testing.T) {
 	origRun := runSecureInputFunc
 	defer func() { runSecureInputFunc = origRun }()
 
-	var capturedSpec secureinput.SessionSpec
-	runSecureInputFunc = func(ctx context.Context, spec secureinput.SessionSpec, _ secureinput.SessionReady, onSubmit secureinput.SubmitHandler) (secureinput.SubmitResult, error) {
-		capturedSpec = spec
-		return onSubmit(ctx, map[string]string{
-			"appSecret":  "new-feishu-secret-val",
-			"encryptKey": "new-encrypt-key-val",
-		})
-	}
-
-	var credReq map[string]any
-	out, err := runWave(t, func(w waveRequest) any {
-		switch w.path + "|" + w.action {
-		case "agent/v1/agent|GetResource":
-			return json.RawMessage(waveAgent)
-		case "agent/v1/feishu-registration/credential|UpdateResource":
-			credReq = w.body
-			return map[string]any{"syncedToFeishu": true, "feishuPublishState": "published"}
-		default:
-			t.Fatalf("unexpected request: %+v", w)
-			return nil
+	// 1. Existing legacy binding (omits invocationMode) defaults to fixed_agent_member (4 fields incl. agentToken, m-08).
+	t.Run("legacy bound update includes agentToken and rejects manual-bind flags", func(t *testing.T) {
+		var capturedSpec secureinput.SessionSpec
+		runSecureInputFunc = func(ctx context.Context, spec secureinput.SessionSpec, _ secureinput.SessionReady, onSubmit secureinput.SubmitHandler) (secureinput.SubmitResult, error) {
+			capturedSpec = spec
+			return onSubmit(ctx, map[string]string{
+				"appSecret":  "new-feishu-secret-val",
+				"encryptKey": "new-encrypt-key-val",
+			})
 		}
-	}, "channel", "feishu", "credential", "demo", "--app", "shop", "--no-open-browser", "--output", "json")
-	if err != nil {
-		t.Fatalf("feishu credential update failed: %v", err)
-	}
-	if !capturedSpec.RequireAny || len(capturedSpec.Fields) != 3 {
-		t.Fatalf("unexpected secure input spec: %+v", capturedSpec)
-	}
-	if credReq["appSecret"] != "new-feishu-secret-val" || credReq["encryptKey"] != "new-encrypt-key-val" || credReq["bindingId"] != "f" {
-		t.Fatalf("unexpected credential payload: %+v", credReq)
-	}
-	if strings.Contains(out, "new-feishu-secret-val") || !strings.Contains(out, `"syncedToFeishu": true`) {
-		t.Fatalf("unexpected credential output: %s", out)
-	}
+
+		var credReq map[string]any
+		out, err := runWave(t, func(w waveRequest) any {
+			switch w.path + "|" + w.action {
+			case "agent/v1/agent|GetResource":
+				return json.RawMessage(waveAgent)
+			case "agent/v1/feishu-registration/credential|UpdateResource":
+				credReq = w.body
+				return map[string]any{"syncedToFeishu": true, "feishuPublishState": "published"}
+			default:
+				t.Fatalf("unexpected request: %+v", w)
+				return nil
+			}
+		}, "channel", "feishu", "credential", "demo", "--app", "shop", "--no-open-browser", "--output", "json")
+		if err != nil {
+			t.Fatalf("feishu credential update failed: %v", err)
+		}
+		if !capturedSpec.RequireAny || len(capturedSpec.Fields) != 4 || capturedSpec.Fields[0].MaxRunes != 512 || capturedSpec.Fields[3].MaxRunes != 2048 {
+			t.Fatalf("unexpected legacy secure input spec: %+v", capturedSpec.Fields)
+		}
+		if credReq["appSecret"] != "new-feishu-secret-val" || credReq["bindingId"] != "f" {
+			t.Fatalf("unexpected credential payload: %+v", credReq)
+		}
+		if strings.Contains(out, "new-feishu-secret-val") || !strings.Contains(out, `"syncedToFeishu": true`) {
+			t.Fatalf("unexpected credential output: %s", out)
+		}
+
+		// Passing --app-id or --capture-mode on already-bound agent must fail fast before opening form (M-10).
+		_, err = runWave(t, func(w waveRequest) any {
+			return json.RawMessage(boundFeishuAgent)
+		}, "channel", "feishu", "credential", "demo", "--app", "shop", "--app-id", "cli_different")
+		if err == nil || !strings.Contains(err.Error(), "--app-id cannot be used") {
+			t.Fatalf("expected --app-id rejection on bound agent, got: %v", err)
+		}
+		_, err = runWave(t, func(w waveRequest) any {
+			return json.RawMessage(boundFeishuAgent)
+		}, "channel", "feishu", "credential", "demo", "--app", "shop", "--capture-mode", "continuous")
+		if err == nil || !strings.Contains(err.Error(), "--capture-mode cannot be used") {
+			t.Fatalf("expected --capture-mode rejection on bound agent, got: %v", err)
+		}
+	})
+
+	// 2. Existing message_requester binding displays 3 fields (excludes agentToken).
+	t.Run("message_requester bound update shows 3 fields", func(t *testing.T) {
+		var capturedSpec secureinput.SessionSpec
+		runSecureInputFunc = func(ctx context.Context, spec secureinput.SessionSpec, _ secureinput.SessionReady, onSubmit secureinput.SubmitHandler) (secureinput.SubmitResult, error) {
+			capturedSpec = spec
+			return onSubmit(ctx, map[string]string{"appSecret": "rot-secret"})
+		}
+		_, err := runWave(t, func(w waveRequest) any {
+			switch w.path + "|" + w.action {
+			case "agent/v1/agent|GetResource":
+				return json.RawMessage(boundFeishuAgent)
+			case "agent/v1/feishu-registration/credential|UpdateResource":
+				return map[string]any{"syncedToFeishu": true, "feishuPublishState": "published"}
+			default:
+				t.Fatalf("unexpected request: %+v", w)
+				return nil
+			}
+		}, "channel", "feishu", "credential", "demo", "--app", "shop", "--no-open-browser", "--output", "json")
+		if err != nil || len(capturedSpec.Fields) != 3 {
+			t.Fatalf("expected 3 fields for message_requester, got len=%d err=%v", len(capturedSpec.Fields), err)
+		}
+	})
+
+	// 3. T-05: Unbound manual initial binding matrix (M-09, M-10, guardRevision, PatchBindingContext).
+	t.Run("unbound manual initial bind enforces Complete() required fields and guardRevision", func(t *testing.T) {
+		// 3a. Unbound without --app-id fails with guidance.
+		_, err := runWave(t, func(w waveRequest) any {
+			return json.RawMessage(unboundFeishuAgent)
+		}, "channel", "feishu", "credential", "demo", "--app", "shop")
+		if err == nil || !strings.Contains(err.Error(), "--app-id") {
+			t.Fatalf("expected --app-id guidance error, got: %v", err)
+		}
+
+		// 3b. Unbound with --binding rejected before form.
+		_, err = runWave(t, func(w waveRequest) any {
+			return json.RawMessage(unboundFeishuAgent)
+		}, "channel", "feishu", "credential", "demo", "--app", "shop", "--binding", "b1", "--app-id", "cli_new")
+		if err == nil || !strings.Contains(err.Error(), "--binding cannot be used") {
+			t.Fatalf("expected --binding rejection on unbound agent, got: %v", err)
+		}
+
+		// 3c. Missing configVersion.id fails guardRevision BEFORE opening form.
+		uiOpened := false
+		runSecureInputFunc = func(context.Context, secureinput.SessionSpec, secureinput.SessionReady, secureinput.SubmitHandler) (secureinput.SubmitResult, error) {
+			uiOpened = true
+			return secureinput.SubmitResult{}, nil
+		}
+		_, err = runWave(t, func(w waveRequest) any {
+			return json.RawMessage(`{"key":"demo","appKey":"shop","name":"Demo","runtimeKey":"run","plugins":[]}`)
+		}, "channel", "feishu", "credential", "demo", "--app", "shop", "--app-id", "cli_new")
+		if err == nil || !strings.Contains(err.Error(), "configVersion.id") || uiOpened {
+			t.Fatalf("expected guardRevision failure before UI, got uiOpened=%v err=%v", uiOpened, err)
+		}
+
+		// 3d. Enabled manual bind with --fields omitting required encryptKey/verificationToken fails fast (M-09).
+		_, err = runWave(t, func(w waveRequest) any {
+			return json.RawMessage(unboundFeishuAgent)
+		}, "channel", "feishu", "credential", "demo", "--app", "shop", "--app-id", "cli_new", "--fields", "appSecret")
+		if err == nil || !strings.Contains(err.Error(), "encryptKey") || !strings.Contains(err.Error(), "verificationToken") {
+			t.Fatalf("expected missing required fields error, got: %v", err)
+		}
+
+		// 3e. Enabled fixed_agent_member manual bind requires all 4 fields and sends PatchBindingContext.
+		var capturedSpec secureinput.SessionSpec
+		var patchBody map[string]any
+		runSecureInputFunc = func(ctx context.Context, spec secureinput.SessionSpec, _ secureinput.SessionReady, onSubmit secureinput.SubmitHandler) (secureinput.SubmitResult, error) {
+			capturedSpec = spec
+			return onSubmit(ctx, map[string]string{
+				"appSecret":         "sec-1",
+				"encryptKey":        "enc-1",
+				"verificationToken": "vt-1",
+				"agentToken":        "at-1",
+			})
+		}
+		out, err := runWave(t, func(w waveRequest) any {
+			switch w.path + "|" + w.action {
+			case "agent/v1/agent|GetResource":
+				return json.RawMessage(unboundFeishuAgent)
+			case "agent/v1/agent/plugin-binding|UpdateResource":
+				patchBody = w.body
+				return json.RawMessage(`{"key":"demo","appKey":"shop","name":"Demo","runtimeKey":"run","configVersion":{"id":"rev2","version":2},"plugins":[{"id":"f_new","pluginKey":"channel_feishu","enabled":true,"config":{"appId":"cli_new","invocationMode":"fixed_agent_member","availabilityScope":{"mode":"all","memberIds":[],"departmentIds":[],"includeSubdepartments":false},"collectionPolicy":{"captureMode":"trigger_only"}},"bindingStatus":{"state":"active"}}]}`)
+			default:
+				t.Fatalf("unexpected request: %+v", w)
+				return nil
+			}
+		}, "channel", "feishu", "credential", "demo", "--app", "shop",
+			"--app-id", "cli_new", "--invocation-mode", "fixed_agent_member", "--no-open-browser", "--output", "json")
+		if err != nil {
+			t.Fatalf("manual initial bind failed: %v", err)
+		}
+		if capturedSpec.RequireAny || len(capturedSpec.Fields) != 4 {
+			t.Fatalf("expected 4 required fields on fixed_agent_member bind, got: %+v", capturedSpec)
+		}
+		for _, f := range capturedSpec.Fields {
+			if !f.Required {
+				t.Errorf("field %q must be Required=true on enabled fixed_agent_member bind", f.Name)
+			}
+		}
+		if patchBody["expectedConfigVersionId"] != "rev1" || patchBody["pluginKey"] != "channel_feishu" || patchBody["enabled"] != true {
+			t.Fatalf("unexpected manual bind patch: %+v", patchBody)
+		}
+		if strings.Contains(out, "sec-1") || !strings.Contains(out, `"appId": "cli_new"`) {
+			t.Fatalf("unexpected manual bind output: %s", out)
+		}
+
+		// 3f. Draft mode (--enabled=false) allows partial fields and reports missing fields cleanly.
+		runSecureInputFunc = func(ctx context.Context, spec secureinput.SessionSpec, _ secureinput.SessionReady, onSubmit secureinput.SubmitHandler) (secureinput.SubmitResult, error) {
+			capturedSpec = spec
+			return onSubmit(ctx, map[string]string{"appSecret": "draft-sec"})
+		}
+		draftOut, err := runWave(t, func(w waveRequest) any {
+			switch w.path + "|" + w.action {
+			case "agent/v1/agent|GetResource":
+				return json.RawMessage(unboundFeishuAgent)
+			case "agent/v1/agent/plugin-binding|UpdateResource":
+				return json.RawMessage(`{"key":"demo","appKey":"shop","name":"Demo","runtimeKey":"run","configVersion":{"id":"rev2","version":2},"plugins":[{"id":"f_draft","pluginKey":"channel_feishu","enabled":false,"config":{"appId":"cli_draft"},"bindingStatus":{"state":"incomplete","missing":["encryptKey","verificationToken"]}}]}`)
+			default:
+				t.Fatalf("unexpected request: %+v", w)
+				return nil
+			}
+		}, "channel", "feishu", "credential", "demo", "--app", "shop", "--app-id", "cli_draft", "--enabled=false", "--fields", "appSecret", "--no-open-browser", "--output", "table")
+		if err != nil || !capturedSpec.RequireAny || !strings.Contains(draftOut, "missing fields") {
+			t.Fatalf("draft manual bind failed: RequireAny=%v out=%s err=%v", capturedSpec.RequireAny, draftOut, err)
+		}
+
+		// 3g. Malformed channel_feishu binding (empty id) fails explicitly instead of entering unbound branch (M-10).
+		_, err = runWave(t, func(w waveRequest) any {
+			return json.RawMessage(`{"key":"demo","appKey":"shop","name":"Demo","runtimeKey":"run","configVersion":{"id":"rev1","version":1},"plugins":[{"id":"","pluginKey":"channel_feishu","enabled":true,"config":{}}]}`)
+		}, "channel", "feishu", "credential", "demo", "--app", "shop", "--app-id", "cli_new")
+		if err == nil || !strings.Contains(err.Error(), "malformed channel_feishu binding") {
+			t.Fatalf("expected malformed binding error, got: %v", err)
+		}
+	})
 }
 
 func TestAgentChannelFeishuValidationOffline(t *testing.T) {
@@ -190,10 +510,24 @@ func TestAgentChannelFeishuValidationOffline(t *testing.T) {
 		{"channel", "feishu", "register", "demo", "--app", "shop", "--availability", "partial"},
 		{"channel", "feishu", "register", "demo", "--app", "shop", "--availability", "all", "--member-ids", "123"},
 		{"channel", "feishu", "register", "demo", "--app", "shop", "--availability", "partial", "--member-ids", "0"},
+		// m-01: int64 overflow (> 9223372036854775807) rejected locally!
+		{"channel", "feishu", "register", "demo", "--app", "shop", "--availability", "partial", "--member-ids", "9223372036854775808"},
+		{"channel", "feishu", "register", "demo", "--app", "shop", "--availability", "partial", "--department-ids", "9999999999999999999"},
+		// m-02: botName > 120 runes, botDesc > 300 runes rejected locally!
+		{"channel", "feishu", "register", "demo", "--app", "shop", "--bot-name", strings.Repeat("字", 121)},
+		{"channel", "feishu", "register", "demo", "--app", "shop", "--bot-desc", strings.Repeat("述", 301)},
+		// m-03: blank --session-id or conflicting create flags rejected locally!
+		{"channel", "feishu", "register", "demo", "--app", "shop", "--session-id", ""},
+		{"channel", "feishu", "register", "demo", "--app", "shop", "--session-id", "freg_1", "--bot-name", "conflict"},
+		{"channel", "feishu", "register", "demo", "--app", "shop", "--session-id", "freg_1", "--no-wait"},
+		// M-08: upgrade_scopes rejects creation-only policy flags!
+		{"channel", "feishu", "register", "demo", "--app", "shop", "--mode", "upgrade_scopes", "--bot-name", "bad"},
+		{"channel", "feishu", "register", "demo", "--app", "shop", "--mode", "upgrade_scopes", "--capture-mode", "continuous"},
 		{"channel", "feishu", "register", "demo", "--app", "shop", "--capture-mode", "bad"},
 		{"channel", "feishu", "register", "demo", "--app", "shop", "--with-agent-token"},
 		{"channel", "feishu", "config", "demo", "--app", "shop"},
 		{"channel", "feishu", "credential", "demo", "--app", "shop", "--fields", "unknown"},
+		{"channel", "feishu", "credential", "demo", "--app", "shop", "--app-id", ""},
 	}
 	for _, args := range bad {
 		hits := 0
@@ -207,5 +541,92 @@ func TestAgentChannelFeishuValidationOffline(t *testing.T) {
 		if hits != 0 {
 			t.Errorf("args %v: made %d network requests before failing", args, hits)
 		}
+	}
+
+	// Verify max int64 (9223372036854775807) is accepted cleanly.
+	sc, err := buildAvailabilityScope("partial", []string{"9223372036854775807"}, []string{"0"}, true)
+	if err != nil || len(sc.MemberIDs) != 1 || sc.MemberIDs[0] != "9223372036854775807" {
+		t.Fatalf("expected max int64 accepted, got sc=%+v err=%v", sc, err)
+	}
+}
+
+// TestAgentManagementGuideExecutableExamples (T-10) parses and executes the new Feishu & Vault CLI examples
+// from internal/skillcontent/agent-management.md through the real Cobra command tree.
+func TestAgentManagementGuideExecutableExamples(t *testing.T) {
+	origRun := runSecureInputFunc
+	origSleep := feishuSleepFunc
+	origBrowser := openBrowserFunc
+	defer func() {
+		runSecureInputFunc = origRun
+		feishuSleepFunc = origSleep
+		openBrowserFunc = origBrowser
+	}()
+	feishuSleepFunc = func(_ context.Context, _ time.Duration) error { return nil }
+	openBrowserFunc = func(string) error { return nil }
+	runSecureInputFunc = func(ctx context.Context, spec secureinput.SessionSpec, _ secureinput.SessionReady, onSubmit secureinput.SubmitHandler) (secureinput.SubmitResult, error) {
+		vals := map[string]string{}
+		for _, f := range spec.Fields {
+			vals[f.Name] = "fixture-val-" + f.Name
+		}
+		return onSubmit(ctx, vals)
+	}
+
+	connID := "vc2_0123456789abcdef0123456789abcdef"
+	examples := [][]string{
+		{"vault", "list", "--app", "shop_beta_", "--category", "shared"},
+		{"vault", "get", connID, "--app", "shop_beta_"},
+		{"vault", "create", "--app", "shop_beta_", "--name", "GitLab", "--target", "https://git.qtech.cn", "--kind", "secret"},
+		{"vault", "create", "--app", "shop_beta_", "--name", "业务账号", "--target", "https://erp.internal", "--kind", "account_password", "--category", "shared"},
+		{"vault", "replace", connID, "--app", "shop_beta_", "--version", "1"},
+		{"vault", "delete", connID, "--app", "shop_beta_", "--yes"},
+		{"vault", "my-auth", "list"},
+		{"vault", "my-auth", "revoke", connID, "--yes"},
+		{"channel", "feishu", "register", "assistant", "--app", "shop_beta_", "--bot-name", "客服助手", "--availability", "all", "--capture-mode", "trigger_only"},
+		{"channel", "feishu", "register", "assistant", "--app", "shop_beta_", "--availability", "partial", "--department-ids", "0", "--include-subdepartments", "--capture-mode", "continuous"},
+		{"channel", "feishu", "sync", "assistant", "--app", "shop_beta_"},
+		{"channel", "feishu", "config", "assistant", "--app", "shop_beta_", "--capture-mode", "continuous", "--dry-run"},
+		{"channel", "feishu", "credential", "assistant", "--app", "shop_beta_"},
+	}
+
+	for _, args := range examples {
+		t.Run(strings.Join(args[:3], "_"), func(t *testing.T) {
+			isRegister := len(args) >= 3 && args[1] == "feishu" && args[2] == "register"
+			_, err := runWave(t, func(w waveRequest) any {
+				switch w.path + "|" + w.action {
+				case "meta/v1/app|GetResource":
+					return vaultMetaHandler("shop_beta_")
+				case "secret/v1/vault|Vault.ListCredentials", "secret/v1/vault|Vault.ListMyAuthorizations":
+					return map[string]any{"items": []map[string]any{}}
+				case "secret/v1/vault|Vault.GetCredential":
+					return map[string]any{"connectionId": connID, "category": "shared", "scopeType": "APP_SHARED", "lifecycle": "manual", "referenceName": "GitLab", "target": "https://git.qtech.cn", "kind": "secret", "version": 1}
+				case "secret/v1/vault|Vault.CreateCredential":
+					return map[string]any{"connectionId": connID, "category": "shared", "scopeType": "APP_SHARED", "lifecycle": "manual", "referenceName": "GitLab", "target": "https://git.qtech.cn", "kind": w.body["kind"], "version": 1}
+				case "secret/v1/vault|Vault.ReplaceCredential":
+					return map[string]any{"connectionId": connID, "category": "shared", "scopeType": "APP_SHARED", "lifecycle": "manual", "referenceName": "GitLab", "target": "https://git.qtech.cn", "kind": "secret", "version": 2}
+				case "secret/v1/vault|Vault.DeleteCredential", "secret/v1/vault|Vault.RevokeMyAuthorization":
+					return map[string]any{}
+				case "agent/v1/agent|GetResource":
+					if isRegister {
+						return json.RawMessage(`{"key":"assistant","appKey":"shop_beta_","name":"Assistant","runtimeKey":"run","configVersion":{"id":"rev1","version":1},"plugins":[]}`)
+					}
+					return json.RawMessage(`{"key":"assistant","appKey":"shop_beta_","name":"Assistant","runtimeKey":"run","configVersion":{"id":"rev1","version":1},"plugins":[{"id":"f1","pluginKey":"channel_feishu","enabled":true,"config":{"appId":"cli_123","invocationMode":"message_requester","availabilityScope":{"mode":"all","memberIds":[],"departmentIds":[],"includeSubdepartments":false},"collectionPolicy":{"captureMode":"trigger_only"}},"bindingStatus":{"state":"active"}}]}`)
+				case "agent/v1/agent/plugin-binding|UpdateResource":
+					return json.RawMessage(`{"key":"assistant","appKey":"shop_beta_","name":"Assistant","runtimeKey":"run","configVersion":{"id":"rev2","version":2},"plugins":[{"id":"f1","pluginKey":"channel_feishu","enabled":true,"config":{"appId":"cli_123","invocationMode":"message_requester","availabilityScope":{"mode":"all","memberIds":[],"departmentIds":[],"includeSubdepartments":false},"collectionPolicy":{"captureMode":"continuous"}},"bindingStatus":{"state":"active"}}]}`)
+				case "agent/v1/feishu-registration|CreateResource":
+					return map[string]any{"sessionId": "freg_ex", "verificationUrl": "https://open.feishu.cn/qr/ex", "expiresIn": 300, "pollInterval": 1}
+				case "agent/v1/feishu-registration|StatusResource":
+					return map[string]any{"status": "completed", "appId": "cli_ex", "feishuPublishState": "published"}
+				case "agent/v1/feishu-registration/provision|CreateResource":
+					return map[string]any{"feishuPublishState": "published", "message": "ok"}
+				case "agent/v1/feishu-registration/credential|UpdateResource":
+					return map[string]any{"syncedToFeishu": true, "feishuPublishState": "published"}
+				default:
+					return errors.New("unexpected: " + w.path + "|" + w.action)
+				}
+			}, args...)
+			if err != nil {
+				t.Fatalf("guide example %v failed: %v", args, err)
+			}
+		})
 	}
 }

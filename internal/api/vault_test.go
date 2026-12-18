@@ -49,7 +49,9 @@ func TestVaultClientCRUDAndSecurityIsolation(t *testing.T) {
 		case vaultTargetCreate:
 			var req VaultCreateRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				t.Fatalf("decode create: %v", err)
+				t.Errorf("decode create: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
 			}
 			if req.Credential != nil && req.Credential.Value != nil && *req.Credential.Value == "leak-canary-999" {
 				w.WriteHeader(http.StatusBadRequest)
@@ -62,10 +64,22 @@ func TestVaultClientCRUDAndSecurityIsolation(t *testing.T) {
 			})
 		case vaultTargetReplace:
 			var req VaultReplaceRequest
-			_ = json.NewDecoder(r.Body).Decode(&req)
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode replace: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
 			if req.Version == 99 {
 				w.WriteHeader(http.StatusConflict)
 				_ = json.NewEncoder(w).Encode(map[string]any{"code": 409, "msg": "vault credential version changed", "data": nil})
+				return
+			}
+			if req.Version == 50 {
+				// Simulate buggy backend returning non-incremented version.
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 200, "msg": "success",
+					"data": map[string]any{"connectionId": connID, "category": req.Category, "referenceName": "GitLab", "target": "https://git.qtech.cn", "kind": "secret", "version": 50},
+				})
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -108,14 +122,15 @@ func TestVaultClientCRUDAndSecurityIsolation(t *testing.T) {
 		t.Fatalf("GetVaultCredential: %+v err=%v", got, err)
 	}
 
-	// Secret reflection redaction check.
+	// Secret reflection redaction check (both Error() string and structured VaultError.Message).
 	canary := "leak-canary-999"
 	_, err = c.CreateVaultCredential(ctx, VaultCreateRequest{
 		VaultScope: scope, Category: VaultCategoryShared, ReferenceName: "GitLab", Target: "https://git.qtech.cn", Kind: VaultKindSecret,
 		Credential: &VaultCredentialInput{Value: &canary},
 	})
-	if err == nil || strings.Contains(err.Error(), canary) {
-		t.Fatalf("expected redacted error without canary, got: %v", err)
+	var ve *VaultError
+	if !errors.As(err, &ve) || ve.Code != 400 || strings.Contains(err.Error(), canary) || strings.Contains(ve.Message, canary) {
+		t.Fatalf("expected redacted VaultError without canary, got: err=%v ve=%+v", err, ve)
 	}
 
 	secretVal := "real-secret-token"
@@ -127,14 +142,23 @@ func TestVaultClientCRUDAndSecurityIsolation(t *testing.T) {
 		t.Fatalf("CreateVaultCredential: %+v err=%v", created, err)
 	}
 
-	// Version conflict -> BusinessConflictError.
+	// Version conflict -> BusinessConflictError + structured VaultError (code 409).
 	_, err = c.ReplaceVaultCredential(ctx, VaultReplaceRequest{
 		VaultScope: scope, Category: VaultCategoryShared, ConnectionID: connID, Version: 99,
 		Credential: &VaultCredentialInput{Value: &secretVal},
 	})
 	var conflictErr *BusinessConflictError
-	if !errors.As(err, &conflictErr) {
-		t.Fatalf("expected BusinessConflictError on 409, got: %v", err)
+	if !errors.As(err, &conflictErr) || !errors.As(err, &ve) || ve.Code != 409 || ve.Target != vaultTargetReplace {
+		t.Fatalf("expected BusinessConflictError + VaultError(409), got: %v", err)
+	}
+
+	// Non-incremented version in replace receipt must fail.
+	_, err = c.ReplaceVaultCredential(ctx, VaultReplaceRequest{
+		VaultScope: scope, Category: VaultCategoryShared, ConnectionID: connID, Version: 50,
+		Credential: &VaultCredentialInput{Value: &secretVal},
+	})
+	if err == nil || !strings.Contains(err.Error(), "版本号未递增") {
+		t.Fatalf("expected version-not-incremented error, got: %v", err)
 	}
 
 	replaced, err := c.ReplaceVaultCredential(ctx, VaultReplaceRequest{
@@ -153,5 +177,112 @@ func TestVaultClientCRUDAndSecurityIsolation(t *testing.T) {
 	}
 	if err := c.RevokeMyVaultAuthorization(ctx, connID); err != nil {
 		t.Fatalf("RevokeMyVaultAuthorization: %v", err)
+	}
+}
+
+func TestVaultClientErrorMatrixAndEmptyDataGuard(t *testing.T) {
+	connID := "vc2_0123456789abcdef0123456789abcdef"
+	scope := VaultScope{AppID: "6429", AppKey: "demo_beta_", AppRole: RoleBeta}
+
+	cases := []struct {
+		name       string
+		envelope   string
+		checkError func(t *testing.T, err error)
+	}{
+		{
+			name:     "401 maps to ErrAuthFailed + VaultError",
+			envelope: `{"code":401,"msg":"unauthenticated","data":null}`,
+			checkError: func(t *testing.T, err error) {
+				var ve *VaultError
+				if !errors.Is(err, ErrAuthFailed) || !errors.As(err, &ve) || ve.Code != 401 {
+					t.Fatalf("got %v", err)
+				}
+			},
+		},
+		{
+			name:     "403 maps to VaultError(403)",
+			envelope: `{"code":403,"msg":"forbidden","data":null}`,
+			checkError: func(t *testing.T, err error) {
+				var ve *VaultError
+				if !errors.As(err, &ve) || ve.Code != 403 {
+					t.Fatalf("got %v", err)
+				}
+			},
+		},
+		{
+			name:     "404 maps to ErrNotFound + VaultError",
+			envelope: `{"code":404,"msg":"not found","data":null}`,
+			checkError: func(t *testing.T, err error) {
+				var ve *VaultError
+				if !errors.Is(err, ErrNotFound) || !errors.As(err, &ve) || ve.Code != 404 {
+					t.Fatalf("got %v", err)
+				}
+			},
+		},
+		{
+			name:     "503 maps to VaultError(503)",
+			envelope: `{"code":503,"msg":"openbao unavailable","data":null}`,
+			checkError: func(t *testing.T, err error) {
+				var ve *VaultError
+				if !errors.As(err, &ve) || ve.Code != 503 {
+					t.Fatalf("got %v", err)
+				}
+			},
+		},
+		{
+			name:     "200 with null data rejected for list/get",
+			envelope: `{"code":200,"msg":"ok","data":null}`,
+			checkError: func(t *testing.T, err error) {
+				if err == nil || !strings.Contains(err.Error(), "缺少 data") {
+					t.Fatalf("expected missing data error, got %v", err)
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.envelope))
+			}))
+			defer srv.Close()
+			c := New(srv.URL, "tok")
+			_, err := c.GetVaultCredential(context.Background(), scope, VaultCategoryShared, connID)
+			tc.checkError(t, err)
+		})
+	}
+}
+
+func TestPatchBindingContextCancellationAndRedaction(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": 400,
+			"msg":  "invalid appSecret canary-bind-secret-999",
+			"data": map[string]any{"reason": "invalid_config"},
+		})
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "tok")
+	cfg := map[string]any{"appId": "cli_1", "appSecret": "canary-bind-secret-999"}
+	_, err := c.PatchBindingContext(context.Background(), BindingPatch{
+		BindingMutation: BindingMutation{BindingTarget: BindingTarget{AppKey: "shop", AgentKey: "demo", PluginKey: "channel_feishu"}},
+		Config:          &cfg,
+	})
+	if err == nil || strings.Contains(err.Error(), "canary-bind-secret-999") {
+		t.Fatalf("expected redacted PatchBindingContext error, got: %v", err)
+	}
+
+	// Cancelled context fails promptly without hanging.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = c.PatchBindingContext(ctx, BindingPatch{
+		BindingMutation: BindingMutation{BindingTarget: BindingTarget{AppKey: "shop", AgentKey: "demo", PluginKey: "channel_feishu"}},
+		Config:          &cfg,
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got: %v", err)
 	}
 }

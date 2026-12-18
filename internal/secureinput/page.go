@@ -20,6 +20,7 @@ type formPageData struct {
 	SubmitURL        string
 	CancelURL        string
 	RemainingSeconds int
+	RemainingMs      int64
 	MaxAttempts      int
 }
 
@@ -810,14 +811,14 @@ const formPageHTML = `<!DOCTYPE html>
             <path d="M8 1.8 13 3.8v3.9c0 3.2-2.1 5.6-5 6.5-2.9-.9-5-3.3-5-6.5V3.8L8 1.8Z" stroke-linejoin="round"/>
             <path d="M5.7 8.1 7.2 9.6l3.2-3.3" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
-          <span>密值经本机直达 Make 保险箱，绝不进入 AI 对话与命令行历史</span>
+          <span>密值经本机直达 Make 服务端，不进入 AI 对话与命令行历史</span>
         </li>
         <li>
           <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
             <rect x="3" y="7" width="10" height="7" rx="1.5"/>
             <path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7" stroke-linecap="round"/>
           </svg>
-          <span>一次性随机端口会话，提交、取消或超时后自动释放并清空内存</span>
+          <span>一次性随机端口会话，提交、取消或超时后立即关闭监听并清除表单与请求缓冲</span>
         </li>
       </ul>
     </aside>
@@ -854,7 +855,7 @@ const formPageHTML = `<!DOCTYPE html>
           <div class="field" data-field-wrap="{{.Name}}">
             <div class="field-head">
               <label for="f-{{.Name}}">{{.Label}}{{if .Required}}<span class="req">*</span>{{end}}</label>
-              {{if gt .MaxBytes 0}}<span class="counter" id="cnt-{{.Name}}">0 / {{.MaxBytes}} B</span>{{end}}
+              {{if gt .MaxBytes 0}}<span class="counter" id="cnt-{{.Name}}">0 / {{.MaxBytes}} B</span>{{else if gt .MaxRunes 0}}<span class="counter" id="cnt-{{.Name}}">0 / {{.MaxRunes}} 字</span>{{end}}
             </div>
             <div class="input-wrap">
               <input
@@ -871,6 +872,7 @@ const formPageHTML = `<!DOCTYPE html>
                 data-secret="{{if .Secret}}1{{else}}0{{end}}"
                 data-required="{{if .Required}}1{{else}}0{{end}}"
                 data-maxbytes="{{.MaxBytes}}"
+                data-maxrunes="{{.MaxRunes}}"
               >
               {{if .Secret}}
               <button type="button" class="eye-btn" id="eye-{{.Name}}" data-toggle="{{.Name}}" tabindex="-1" aria-label="显示输入内容" title="显示">
@@ -931,11 +933,14 @@ const formPageHTML = `<!DOCTYPE html>
   const submitURL = {{.SubmitURL}};
   const cancelURL = {{.CancelURL}};
   const requireAny = {{.Spec.RequireAny}};
-  let remaining = {{.RemainingSeconds}};
+  const initialRemainingMs = {{.RemainingMs}};
+  const deadlineMs = Date.now() + Math.max(0, initialRemainingMs);
   let closed = false;
+  let submitting = false;
 
   const MASK = "••••••••••••";
   const LINE_BREAK = /[\r\n]/;
+  const EDGE_LINE_BREAKS = /^[\r\n]+|[\r\n]+$/g;
   const encoder = new TextEncoder();
 
   const form = document.getElementById("secret-form");
@@ -959,12 +964,35 @@ const formPageHTML = `<!DOCTYPE html>
   const inputs = Array.from(form.querySelectorAll("input[name]"));
   const origSubmitText = submitLabel.textContent;
 
-  // 对多行粘贴内容（如私钥）保留原始值，避免 <input type="password"> 丢弃换行。
+  // 对多行粘贴内容（如私钥）保留原始值，避免 <input type="password"> 丢弃换行；
+  // 同时记录每个字段的显隐状态，确保离开多行状态时准确恢复原始类型与显隐按钮。
   const rawValues = new Map();
-  for (const el of inputs) { rawValues.set(el.name, ""); }
+  const revealedState = new Map();
+  for (const el of inputs) {
+    rawValues.set(el.name, "");
+    revealedState.set(el.name, false);
+  }
 
   function getFieldValue(el) {
     return rawValues.get(el.name) || "";
+  }
+
+  function stripEdgeLineBreaks(val) {
+    return val.replace(EDGE_LINE_BREAKS, "");
+  }
+
+  function syncEyeButton(el) {
+    const isSecret = el.dataset.secret === "1";
+    const shown = isSecret && Boolean(revealedState.get(el.name));
+    el.type = isSecret ? (shown ? "text" : "password") : "text";
+    const eye = document.getElementById("eye-" + el.name);
+    if (!eye) return;
+    eye.setAttribute("aria-label", shown ? "隐藏输入内容" : "显示输入内容");
+    eye.setAttribute("title", shown ? "隐藏" : "显示");
+    const eyeOff = eye.querySelector(".icon-eye-off");
+    const eyeOn = eye.querySelector(".icon-eye-on");
+    if (eyeOff) eyeOff.classList.toggle("hidden", shown);
+    if (eyeOn) eyeOn.classList.toggle("hidden", !shown);
   }
 
   function showError(msg) {
@@ -978,11 +1006,16 @@ const formPageHTML = `<!DOCTYPE html>
   function clearInputs() {
     for (const el of inputs) {
       rawValues.set(el.name, "");
+      revealedState.set(el.name, false);
       el.value = "";
       el.readOnly = false;
       el.classList.remove("multiline-locked");
+      syncEyeButton(el);
+      const eye = document.getElementById("eye-" + el.name);
+      if (eye) { eye.classList.remove("hidden-eye"); }
       const assist = document.getElementById("assist-" + el.name);
       if (assist) { assist.textContent = ""; assist.classList.remove("show"); }
+      updateCounter(el);
     }
   }
   function setBusy(busy) {
@@ -995,22 +1028,38 @@ const formPageHTML = `<!DOCTYPE html>
   function updateCounter(el) {
     const val = getFieldValue(el);
     const maxB = Number(el.dataset.maxbytes || "0");
-    if (maxB <= 0) return true;
-    const n = encoder.encode(val).length;
+    const maxR = Number(el.dataset.maxrunes || "0");
     const cnt = document.getElementById("cnt-" + el.name);
-    if (cnt) {
-      cnt.textContent = n + " / " + maxB + " B";
-      cnt.classList.toggle("over", n > maxB);
+    let ok = true;
+    if (maxB > 0) {
+      const n = encoder.encode(val).length;
+      if (cnt) {
+        cnt.textContent = n + " / " + maxB + " B";
+        cnt.classList.toggle("over", n > maxB);
+      }
+      if (n > maxB) ok = false;
+    } else if (maxR > 0) {
+      const n = Array.from(val).length;
+      if (cnt) {
+        cnt.textContent = n + " / " + maxR + " 字";
+        cnt.classList.toggle("over", n > maxR);
+      }
+      if (n > maxR) ok = false;
     }
-    return n <= maxB;
+    if (maxB > 0 && maxR > 0 && Array.from(val).length > maxR) {
+      ok = false;
+      if (cnt) cnt.classList.add("over");
+    }
+    return ok;
   }
 
   function syncFieldUI(el) {
     const val = getFieldValue(el);
     const isMultiline = LINE_BREAK.test(val);
+    const noEdgeBreaks = stripEdgeLineBreaks(val);
+    const edgeBreakOnly = isMultiline && noEdgeBreaks.length > 0 && !LINE_BREAK.test(noEdgeBreaks);
     const trimmed = val.trim();
-    const hasEdgeWhitespace = Boolean(trimmed) && trimmed !== val;
-    const edgeBreakOnly = isMultiline && Boolean(trimmed) && !LINE_BREAK.test(trimmed);
+    const hasEdgeWhitespace = !isMultiline && Boolean(trimmed) && trimmed !== val;
     const eye = document.getElementById("eye-" + el.name);
     const assist = document.getElementById("assist-" + el.name);
 
@@ -1023,6 +1072,7 @@ const formPageHTML = `<!DOCTYPE html>
     } else {
       el.readOnly = false;
       el.classList.remove("multiline-locked");
+      syncEyeButton(el);
       if (el.value !== val) { el.value = val; }
       if (eye) { eye.classList.remove("hidden-eye"); }
     }
@@ -1033,20 +1083,32 @@ const formPageHTML = `<!DOCTYPE html>
         const bytes = encoder.encode(val).length;
         const msg = document.createElement("span");
         msg.textContent = edgeBreakOnly
-          ? "检测到首尾换行符，可去除后按单行编辑"
+          ? "检测到首尾换行符，可仅去除首尾换行后按单行编辑"
           : "已保留多行内容（" + bytes + " B），可重新粘贴替换";
         assist.appendChild(msg);
         if (edgeBreakOnly) {
-          const trimBtn = document.createElement("button");
-          trimBtn.type = "button";
-          trimBtn.className = "link-btn";
-          trimBtn.textContent = "去除首尾换行";
-          trimBtn.addEventListener("click", () => {
-            rawValues.set(el.name, trimmed);
+          const trimBreaksBtn = document.createElement("button");
+          trimBreaksBtn.type = "button";
+          trimBreaksBtn.className = "link-btn";
+          trimBreaksBtn.textContent = "去除首尾换行";
+          trimBreaksBtn.addEventListener("click", () => {
+            rawValues.set(el.name, noEdgeBreaks);
             syncFieldUI(el);
             el.focus();
           });
-          assist.appendChild(trimBtn);
+          assist.appendChild(trimBreaksBtn);
+          if (Boolean(trimmed) && trimmed !== noEdgeBreaks) {
+            const trimAllBtn = document.createElement("button");
+            trimAllBtn.type = "button";
+            trimAllBtn.className = "link-btn";
+            trimAllBtn.textContent = "去除首尾空白";
+            trimAllBtn.addEventListener("click", () => {
+              rawValues.set(el.name, trimmed);
+              syncFieldUI(el);
+              el.focus();
+            });
+            assist.appendChild(trimAllBtn);
+          }
         }
         const clrBtn = document.createElement("button");
         clrBtn.type = "button";
@@ -1114,14 +1176,8 @@ const formPageHTML = `<!DOCTYPE html>
       const name = btn.dataset.toggle;
       const target = document.getElementById("f-" + name);
       if (!target || target.readOnly) return;
-      const show = target.type === "password";
-      target.type = show ? "text" : "password";
-      btn.setAttribute("aria-label", show ? "隐藏输入内容" : "显示输入内容");
-      btn.setAttribute("title", show ? "隐藏" : "显示");
-      const eyeOff = btn.querySelector(".icon-eye-off");
-      const eyeOn = btn.querySelector(".icon-eye-on");
-      if (eyeOff) eyeOff.classList.toggle("hidden", show);
-      if (eyeOn) eyeOn.classList.toggle("hidden", !show);
+      revealedState.set(name, !revealedState.get(name));
+      syncEyeButton(target);
     });
   }
 
@@ -1166,50 +1222,82 @@ const formPageHTML = `<!DOCTYPE html>
     }
   }
 
-  function renderClock() {
-    const m = Math.floor(remaining / 60);
-    const s = remaining % 60;
-    countdownText.textContent = String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
-    countdownBadge.classList.toggle("urgent", remaining <= 60);
+  function remainingSecondsNow() {
+    return Math.max(0, Math.ceil((deadlineMs - Date.now()) / 1000));
   }
-  renderClock();
-  const timer = setInterval(() => {
-    if (closed) { clearInterval(timer); return; }
-    remaining = Math.max(0, remaining - 1);
-    renderClock();
-    if (remaining === 0) {
+
+  function renderClock() {
+    const rem = remainingSecondsNow();
+    const m = Math.floor(rem / 60);
+    const s = rem % 60;
+    countdownText.textContent = String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
+    countdownBadge.classList.toggle("urgent", rem <= 60);
+    if (rem === 0 && !closed) {
       clearInterval(timer);
       closed = true;
+      clearInputs();
       setBusy(true);
-      showError("本次安全录入会话已超时关闭，请返回终端重新发起命令。");
+      showError("本次安全录入会话已超时关闭，请返回终端核对状态或重新发起命令。");
     }
-  }, 1000);
+  }
+  const timer = setInterval(() => {
+    if (closed) { clearInterval(timer); return; }
+    renderClock();
+  }, 500);
+  renderClock();
+  if (typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", () => {
+      if (!closed) { renderClock(); }
+    });
+  }
 
   cancelBtn.addEventListener("click", async () => {
-    if (closed) return;
+    if (closed || submitting) return;
     clearError();
     setBusy(true);
     try {
-      await fetch(cancelURL, {
+      const resp = await fetch(cancelURL, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
         body: "{}"
       });
-    } catch (_) {}
-    clearInterval(timer);
-    showResult("已取消本次安全录入", "本机一次性端口已自动关闭，未向服务端发送任何凭据。可以关闭此标签页。", [], true);
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data.ok && data.cancelled === true) {
+        clearInterval(timer);
+        showResult("已取消本次安全录入", "本机一次性端口已自动关闭，未向服务端发送任何凭据。可以关闭此标签页。", [], true);
+        return;
+      }
+      if (resp.status === 409 || data.code === "submit_in_progress") {
+        showError(data.message || "提交正在处理中，无法取消，请等待完成并以终端最终结果为准。");
+        setBusy(submitting);
+        return;
+      }
+      if (resp.status === 410 || data.code === "session_closed" || data.code === "session_expired") {
+        clearInterval(timer);
+        closed = true;
+        clearInputs();
+        setBusy(true);
+        showError(data.message || "会话已结束，无法确认取消状态，请返回终端查看最终结果。");
+        return;
+      }
+      showError(data.message || "取消请求未被会话确认，请返回终端核对最终结果。");
+      setBusy(false);
+    } catch (_) {
+      showError("无法连接本机 CLI 会话，取消结果未知（会话可能已提交、取消或超时），请返回终端确认最终状态。");
+      setBusy(false);
+    }
   });
 
   form.addEventListener("submit", async (ev) => {
     ev.preventDefault();
-    if (closed) return;
+    if (closed || submitting) return;
     clearError();
     const values = {};
     let filled = 0;
     for (const el of inputs) {
       const val = getFieldValue(el);
       if (!updateCounter(el)) {
-        showError("字段「" + el.dataset.label + "」超出字节上限，请检查后再提交。");
+        showError("字段「" + el.dataset.label + "」超出长度上限，请检查后再提交。");
         el.focus();
         return;
       }
@@ -1227,6 +1315,7 @@ const formPageHTML = `<!DOCTYPE html>
       showError("请至少填写一个需要更新的凭据字段。");
       return;
     }
+    submitting = true;
     setBusy(true);
     submitLabel.textContent = "正在加密提交...";
     try {
@@ -1238,6 +1327,7 @@ const formPageHTML = `<!DOCTYPE html>
       const data = await resp.json().catch(() => ({}));
       if (resp.ok && data.ok) {
         clearInterval(timer);
+        submitting = false;
         const r = data.result || {};
         showResult(
           r.title || "凭据已安全保存",
@@ -1247,6 +1337,7 @@ const formPageHTML = `<!DOCTYPE html>
         );
         return;
       }
+      submitting = false;
       if (resp.status === 410 || data.code === "submit_failed" || data.code === "session_expired" || data.code === "session_closed" || data.code === "max_attempts_exceeded") {
         clearInterval(timer);
         closed = true;
@@ -1260,7 +1351,8 @@ const formPageHTML = `<!DOCTYPE html>
       submitLabel.textContent = origSubmitText;
       setBusy(false);
     } catch (_) {
-      showError("无法连接本机 CLI 会话（可能已超时或被终端中止）。");
+      submitting = false;
+      showError("无法连接本机 CLI 会话（可能已超时或被终端中止），请返回终端确认最终状态。");
       submitLabel.textContent = origSubmitText;
       setBusy(false);
     }

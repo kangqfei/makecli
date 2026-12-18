@@ -27,6 +27,10 @@ const (
 	FeishuRegistrationStatusDenied         = "denied"
 	FeishuRegistrationStatusTenantMismatch = "tenant_mismatch"
 	FeishuRegistrationStatusCompleted      = "completed"
+
+	FeishuPrecheckStatusPending  = "pending"
+	FeishuPrecheckStatusMismatch = "mismatch"
+	FeishuPrecheckStatusVerified = "verified"
 )
 
 // ChannelAvailabilityScope 表达飞书渠道的可用范围（全员或部分成员/部门）。
@@ -52,13 +56,27 @@ type FeishuRegistrationStartRequest struct {
 	TargetAppID             string                    `json:"targetAppId,omitempty"`
 }
 
-// FeishuRegistrationStartResponse 返回飞书扫码会话坐标与授权链接（不含任何应用密钥）。
+// FeishuRegistrationStartResponse 返回飞书扫码会话坐标、可选扫码预检链接与授权链接（不含任何应用密钥）。
 type FeishuRegistrationStartResponse struct {
-	SessionID       string `json:"sessionId"`
-	VerificationURL string `json:"verificationUrl"`
-	UserCode        string `json:"userCode,omitempty"`
-	ExpiresIn       int    `json:"expiresIn"`
-	PollInterval    int    `json:"pollInterval"`
+	SessionID         string `json:"sessionId"`
+	VerificationURL   string `json:"verificationUrl"`
+	QrVerificationURL string `json:"qrVerificationUrl,omitempty"`
+	PrecheckEnabled   bool   `json:"precheckEnabled,omitempty"`
+	ExpectedOrgName   string `json:"expectedOrgName,omitempty"`
+	UserCode          string `json:"userCode,omitempty"`
+	ExpiresIn         int    `json:"expiresIn"`
+	PollInterval      int    `json:"pollInterval"`
+}
+
+// LaunchURL 返回实际应打开的扫码入口：启用企业归属预检且返回 qrVerificationUrl 时优先使用预检链接。
+func (r *FeishuRegistrationStartResponse) LaunchURL() string {
+	if r == nil {
+		return ""
+	}
+	if r.PrecheckEnabled && r.QrVerificationURL != "" {
+		return r.QrVerificationURL
+	}
+	return r.VerificationURL
 }
 
 // FeishuRegistrationPollRequest 轮询扫码结果并在通过后推进自动配置与发布。
@@ -78,18 +96,21 @@ type FeishuProvisionStep struct {
 
 // FeishuRegistrationPollResponse 描述飞书扫码轮询与自动配置编排的当前态或终态。
 type FeishuRegistrationPollResponse struct {
-	Status             string                `json:"status"`
-	PollInterval       int                   `json:"pollInterval,omitempty"`
-	AppID              string                `json:"appId,omitempty"`
-	ExpectedOrgName    string                `json:"expectedOrgName,omitempty"`
-	ActualOrgName      string                `json:"actualOrgName,omitempty"`
-	FeishuPublishState string                `json:"feishuPublishState,omitempty"`
-	UnauditVersionID   string                `json:"unauditVersionId,omitempty"`
-	CanAutoSyncConfig  *bool                 `json:"canAutoSyncConfig,omitempty"`
-	Steps              []FeishuProvisionStep `json:"steps,omitempty"`
-	ErrorCode          string                `json:"errorCode,omitempty"`
-	Message            string                `json:"message,omitempty"`
-	Agent              *Agent                `json:"agent,omitempty"`
+	Status                string                `json:"status"`
+	PollInterval          int                   `json:"pollInterval,omitempty"`
+	AppID                 string                `json:"appId,omitempty"`
+	ExpectedOrgName       string                `json:"expectedOrgName,omitempty"`
+	ActualOrgName         string                `json:"actualOrgName,omitempty"`
+	PrecheckStatus        string                `json:"precheckStatus,omitempty"`
+	PrecheckMismatchOrg   string                `json:"precheckMismatchOrg,omitempty"`
+	PrecheckMismatchCount int                   `json:"precheckMismatchCount,omitempty"`
+	FeishuPublishState    string                `json:"feishuPublishState,omitempty"`
+	UnauditVersionID      string                `json:"unauditVersionId,omitempty"`
+	CanAutoSyncConfig     *bool                 `json:"canAutoSyncConfig,omitempty"`
+	Steps                 []FeishuProvisionStep `json:"steps,omitempty"`
+	ErrorCode             string                `json:"errorCode,omitempty"`
+	Message               string                `json:"message,omitempty"`
+	Agent                 *Agent                `json:"agent,omitempty"`
 }
 
 // FeishuProvisionSyncRequest 幂等续跑已落库绑定的自动配置或刷新审批发布状态。

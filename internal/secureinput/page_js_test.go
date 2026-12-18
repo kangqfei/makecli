@@ -1,0 +1,328 @@
+package secureinput
+
+import (
+	"bytes"
+	"encoding/json"
+	"os/exec"
+	"regexp"
+	"strings"
+	"testing"
+)
+
+var inlineScriptRe = regexp.MustCompile(`(?s)<script nonce="[^"]+">(.*?)</script>`)
+
+// TestPageScriptDOMBehavior extracts the exact inline JavaScript rendered by renderFormPage
+// and executes it in Node.js against a lightweight DOM harness covering multiline paste,
+// space-preserving edge newline stripping, non-secret type restoration, eye-toggle state,
+// cancel error handling (409/410/network/200), submit receipt, and absolute deadline drift.
+func TestPageScriptDOMBehavior(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available in PATH; skipping page JS behavior tests")
+	}
+
+	var buf bytes.Buffer
+	err = renderFormPage(&buf, formPageData{
+		Nonce: "testnonce1234",
+		Spec: SessionSpec{
+			Title:       "新增保险箱凭据",
+			Subtitle:    "测试账号与密码双框行为",
+			Environment: "dev",
+			Fields: []FieldSpec{
+				{Name: "username", Label: "账号", Secret: false, Required: true, MaxBytes: 1024},
+				{Name: "password", Label: "密码", Secret: true, Required: true, MaxBytes: 8192},
+			},
+			SubmitLabel: "保存至保险箱",
+		},
+		CSRFToken:        strings.Repeat("a", 64),
+		VerificationCode: "K7P-4M9",
+		SubmitURL:        "/s/tok/submit",
+		CancelURL:        "/s/tok/cancel",
+		RemainingSeconds: 120,
+		RemainingMs:      120000,
+		MaxAttempts:      5,
+	})
+	if err != nil {
+		t.Fatalf("renderFormPage failed: %v", err)
+	}
+	m := inlineScriptRe.FindStringSubmatch(buf.String())
+	if len(m) != 2 {
+		t.Fatalf("failed to extract inline script from rendered page")
+	}
+	pageScriptJSON, _ := json.Marshal(m[1])
+
+	harness := `
+const assert = require("assert");
+const vm = require("vm");
+const pageScript = ` + string(pageScriptJSON) + `;
+
+function makeClassList() {
+  const set = new Set();
+  return {
+    add(...xs) { for (const x of xs) set.add(x); },
+    remove(...xs) { for (const x of xs) set.delete(x); },
+    contains(x) { return set.has(x); },
+    toggle(x, force) {
+      if (force === undefined) {
+        if (set.has(x)) { set.delete(x); return false; }
+        set.add(x); return true;
+      }
+      if (force) set.add(x); else set.delete(x);
+      return Boolean(force);
+    }
+  };
+}
+
+function makeEl(tag, opts = {}) {
+  const listeners = new Map();
+  const children = [];
+  const attrs = new Map();
+  const el = {
+    tagName: tag.toUpperCase(),
+    id: opts.id || "",
+    name: opts.name || "",
+    type: opts.type || "",
+    value: "",
+    readOnly: false,
+    disabled: false,
+    selectionStart: 0,
+    selectionEnd: 0,
+    dataset: Object.assign({}, opts.dataset || {}),
+    classList: makeClassList(),
+    className: "",
+    children,
+    focused: false,
+    _text: opts.text || "",
+    get textContent() { return this._text; },
+    set textContent(v) { this._text = String(v); children.length = 0; },
+    appendChild(child) { children.push(child); return child; },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.get(k); },
+    focus() { this.focused = true; },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    async dispatch(type, ev = {}) {
+      ev.preventDefault = ev.preventDefault || (() => { ev.defaultPrevented = true; });
+      const list = listeners.get(type) || [];
+      for (const fn of list) { await fn(ev); }
+    },
+    querySelector(sel) {
+      if (sel.startsWith(".")) {
+        const cls = sel.slice(1);
+        return children.find(c => c.classList.contains(cls)) || null;
+      }
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === "input[name]") return opts.inputs || [];
+      if (sel === "button[data-toggle]") return opts.toggles || [];
+      return [];
+    }
+  };
+  if (opts.classes) { for (const c of opts.classes) el.classList.add(c); }
+  return el;
+}
+
+function runScenario(fetchImpl) {
+  let fakeNow = 1000000;
+  let intervalFn = null;
+  let intervalCleared = false;
+  const docListeners = new Map();
+
+  const userInput = makeEl("input", {
+    id: "f-username", name: "username", type: "text",
+    dataset: { label: "账号", secret: "0", required: "1", maxbytes: "1024", maxrunes: "0" }
+  });
+  const passInput = makeEl("input", {
+    id: "f-password", name: "password", type: "password",
+    dataset: { label: "密码", secret: "1", required: "1", maxbytes: "8192", maxrunes: "0" }
+  });
+  const eyeOff = makeEl("svg", { classes: ["icon-eye-off"] });
+  const eyeOn = makeEl("svg", { classes: ["icon-eye-on", "hidden"] });
+  const eyeBtn = makeEl("button", { id: "eye-password", dataset: { toggle: "password" } });
+  eyeBtn.appendChild(eyeOff);
+  eyeBtn.appendChild(eyeOn);
+
+  const form = makeEl("form", { id: "secret-form", inputs: [userInput, passInput], toggles: [eyeBtn] });
+  const byId = {
+    "secret-form": form,
+    "err-box": makeEl("div", { id: "err-box" }),
+    "err-text": makeEl("span", { id: "err-text" }),
+    "submit-btn": makeEl("button", { id: "submit-btn" }),
+    "submit-spinner": makeEl("span", { id: "submit-spinner", classes: ["hidden"] }),
+    "submit-label": makeEl("span", { id: "submit-label", text: "保存至保险箱" }),
+    "cancel-btn": makeEl("button", { id: "cancel-btn" }),
+    "countdown": makeEl("span", { id: "countdown" }),
+    "countdown-text": makeEl("span", { id: "countdown-text" }),
+    "form-view": makeEl("div", { id: "form-view" }),
+    "result-view": makeEl("div", { id: "result-view", classes: ["hidden"] }),
+    "result-icon": makeEl("div", { id: "result-icon" }),
+    "icon-ok": makeEl("svg", { id: "icon-ok" }),
+    "icon-cancel": makeEl("svg", { id: "icon-cancel", classes: ["hidden"] }),
+    "result-title": makeEl("h1", { id: "result-title" }),
+    "result-msg": makeEl("p", { id: "result-msg" }),
+    "result-summary-wrap": makeEl("div", { id: "result-summary-wrap", classes: ["hidden"] }),
+    "result-summary": makeEl("dl", { id: "result-summary" }),
+    "f-username": userInput,
+    "f-password": passInput,
+    "eye-password": eyeBtn,
+    "cnt-username": makeEl("span", { id: "cnt-username" }),
+    "cnt-password": makeEl("span", { id: "cnt-password" }),
+    "assist-username": makeEl("div", { id: "assist-username" }),
+    "assist-password": makeEl("div", { id: "assist-password" }),
+  };
+
+  const FakeDate = { now: () => fakeNow };
+  const sandbox = {
+    Date: FakeDate,
+    TextEncoder,
+    Map,
+    Array,
+    Number,
+    Boolean,
+    String,
+    Math,
+    JSON,
+    navigator: { clipboard: { writeText: async () => {} } },
+    setInterval(fn) { intervalFn = fn; return 1; },
+    clearInterval() { intervalCleared = true; },
+    setTimeout(fn) { return 1; },
+    fetch: fetchImpl,
+    document: {
+      getElementById(id) { return byId[id] || null; },
+      createElement(tag) { return makeEl(tag); },
+      addEventListener(type, fn) { docListeners.set(type, fn); }
+    }
+  };
+  vm.runInNewContext(pageScript, sandbox);
+  return {
+    byId, userInput, passInput, eyeBtn, eyeOff, eyeOn, form,
+    advanceMs(ms) { fakeNow += ms; if (intervalFn) intervalFn(); },
+    triggerVisibility() { const fn = docListeners.get("visibilitychange"); if (fn) fn(); },
+    isCleared: () => intervalCleared
+  };
+}
+
+(async () => {
+  // 1. M-11 + m-14: edge newline stripping MUST preserve spaces AND non-secret username MUST restore type="text".
+  {
+    let submittedPayload = null;
+    const env = runScenario(async (url, opts) => {
+      submittedPayload = JSON.parse(opts.body);
+      return { ok: true, status: 200, json: async () => ({ ok: true, result: { title: "ok", summary: [{ label: "Connection ID", value: "vc2_0123456789abcdef0123456789abcdef", mono: true }] } }) };
+    });
+
+    // Paste multiline into plain username field: locks to password mask temporarily.
+    await env.userInput.dispatch("paste", { clipboardData: { getData: () => " svc-user \r\n" } });
+    assert.strictEqual(env.userInput.type, "password");
+    assert.strictEqual(env.userInput.readOnly, true);
+
+    const userAssist = env.byId["assist-username"];
+    const stripBreaksBtn = userAssist.children.find(c => c.tagName === "BUTTON" && c.textContent === "去除首尾换行");
+    assert.ok(stripBreaksBtn, "expected 去除首尾换行 button");
+    await stripBreaksBtn.dispatch("click");
+    // Must preserve surrounding spaces AND restore type="text" for non-secret field!
+    assert.strictEqual(env.userInput.value, " svc-user ");
+    assert.strictEqual(env.userInput.type, "text");
+    assert.strictEqual(env.userInput.readOnly, false);
+    assert.strictEqual(env.byId["cnt-username"].textContent, "10 / 1024 B");
+
+    // Now user can explicitly click 去除首尾空白 if they wish.
+    const trimSpaceBtn = userAssist.children.find(c => c.tagName === "BUTTON" && c.textContent === "去除首尾空白");
+    assert.ok(trimSpaceBtn, "expected 去除首尾空白 button after newline strip");
+    await trimSpaceBtn.dispatch("click");
+    assert.strictEqual(env.userInput.value, "svc-user");
+    assert.strictEqual(env.userInput.type, "text");
+
+    // Secret field: reveal -> paste multiline -> strip newline -> stays revealed & preserves spaces!
+    await env.eyeBtn.dispatch("click");
+    assert.strictEqual(env.passInput.type, "text");
+    await env.passInput.dispatch("paste", { clipboardData: { getData: () => " abc \r\n" } });
+    assert.strictEqual(env.passInput.type, "password");
+    const passStripBtn = env.byId["assist-password"].children.find(c => c.tagName === "BUTTON" && c.textContent === "去除首尾换行");
+    assert.ok(passStripBtn, "expected 去除首尾换行 on password");
+    await passStripBtn.dispatch("click");
+    assert.strictEqual(env.passInput.value, " abc ");
+    assert.strictEqual(env.passInput.type, "text", "secret field should restore previous revealed state");
+
+    // Submit preserves exact " abc " spaces in payload and clears DOM afterward.
+    await env.form.dispatch("submit");
+    assert.deepStrictEqual(submittedPayload, { values: { username: "svc-user", password: " abc " } });
+    assert.strictEqual(env.userInput.value, "");
+    assert.strictEqual(env.passInput.value, "");
+    assert.strictEqual(env.passInput.type, "password", "clearInputs resets secret field back to password");
+    assert.strictEqual(env.byId["result-view"].classList.contains("hidden"), false);
+  }
+
+  // 2. M-04: Cancel returning HTTP 409 must NOT show cancelled success.
+  {
+    const env = runScenario(async () => ({
+      ok: false, status: 409,
+      json: async () => ({ ok: false, code: "submit_in_progress", message: "正在提交中，无法取消。" })
+    }));
+    await env.byId["cancel-btn"].dispatch("click");
+    assert.strictEqual(env.byId["result-view"].classList.contains("hidden"), true, "409 cancel must not switch to cancelled result view");
+    assert.ok(env.byId["err-text"].textContent.includes("无法取消"), "409 cancel must display server error");
+  }
+
+  // 3. M-04: Cancel returning HTTP 410 must close with error, NOT claim no secret sent.
+  {
+    const env = runScenario(async () => ({
+      ok: false, status: 410,
+      json: async () => ({ ok: false, code: "session_closed", message: "会话已结束。" })
+    }));
+    await env.byId["cancel-btn"].dispatch("click");
+    assert.strictEqual(env.byId["result-view"].classList.contains("hidden"), true);
+    assert.ok(env.byId["err-text"].textContent.includes("会话已结束"));
+    assert.strictEqual(env.byId["submit-btn"].disabled, true);
+  }
+
+  // 4. M-04: Cancel network failure must NOT claim cancelled.
+  {
+    const env = runScenario(async () => { throw new Error("ECONNREFUSED"); });
+    await env.byId["cancel-btn"].dispatch("click");
+    assert.strictEqual(env.byId["result-view"].classList.contains("hidden"), true);
+    assert.ok(env.byId["err-text"].textContent.includes("取消结果未知"));
+  }
+
+  // 5. M-04: Cancel returning 200 ok+cancelled=true shows cancelled result view.
+  {
+    const env = runScenario(async () => ({
+      ok: true, status: 200,
+      json: async () => ({ ok: true, cancelled: true })
+    }));
+    await env.byId["cancel-btn"].dispatch("click");
+    assert.strictEqual(env.byId["result-view"].classList.contains("hidden"), false);
+    assert.strictEqual(env.byId["result-title"].textContent, "已取消本次安全录入");
+  }
+
+  // 6. m-15: Absolute deadline countdown handles background tab sleep accurately.
+  {
+    const env = runScenario(async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }));
+    assert.strictEqual(env.byId["countdown-text"].textContent, "02:00");
+    env.advanceMs(90000);
+    assert.strictEqual(env.byId["countdown-text"].textContent, "00:30");
+    assert.strictEqual(env.byId["countdown"].classList.contains("urgent"), true);
+    env.advanceMs(35000);
+    assert.strictEqual(env.byId["countdown-text"].textContent, "00:00");
+    assert.strictEqual(env.byId["submit-btn"].disabled, true);
+    assert.ok(env.byId["err-text"].textContent.includes("已超时关闭"));
+  }
+
+  console.log("ALL_PAGE_JS_TESTS_PASSED");
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	cmd := exec.Command(nodeBin, "-e", harness)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node JS verification failed: %v\noutput:\n%s", err, string(out))
+	}
+	if !strings.Contains(string(out), "ALL_PAGE_JS_TESTS_PASSED") {
+		t.Fatalf("unexpected node output: %s", string(out))
+	}
+}

@@ -265,5 +265,9 @@ func OpenBrowser(authURL string) error {
 	default:
 		return fmt.Errorf("unsupported platform for browser auto-open")
 	}
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }

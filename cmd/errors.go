@@ -14,6 +14,7 @@ import (
 	"io"
 
 	"github.com/qfeius/makecli/internal/api"
+	"github.com/qfeius/makecli/internal/secureinput"
 )
 
 // commandOutputError assigns diagnostic output to the command's process worker.
@@ -109,6 +110,7 @@ type jsonAgentError struct {
 func reportExecuteError(w io.Writer, err error) {
 	var owned *commandOutputError
 	var remote *api.AgentError
+	var vaultErr *api.VaultError
 	if errors.As(err, &owned) {
 		return
 	}
@@ -135,6 +137,20 @@ func reportExecuteError(w io.Writer, err error) {
 			out.PluginKey = ctxErr.PluginKey
 			out.Version = ctxErr.Version
 			out.ManifestDigest = ctxErr.ManifestDigest
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	case resolvedOutput == outputJSON && errors.As(err, &vaultErr):
+		out := jsonAgentError{
+			Code:    vaultErr.Code,
+			Message: vaultErr.Message,
+			Stage:   vaultErr.Target,
+		}
+		if ctxErr != nil {
+			if ctxErr.Stage != "" {
+				out.Stage = ctxErr.Stage
+			}
+			out.ResourceKey = ctxErr.ResourceKey
+			out.RequestID = ctxErr.RequestID
 		}
 		_ = json.NewEncoder(w).Encode(out)
 	case resolvedOutput == outputJSON && ctxErr != nil:
@@ -164,9 +180,9 @@ func ExitCode(err error) int {
 		return 0
 	case errors.Is(err, errBuildFailed), errors.Is(err, errPromoteFailed), errors.Is(err, errAppDeleteFailed):
 		return 2
-	case errors.Is(err, errWaitTimeout):
+	case errors.Is(err, errWaitTimeout), errors.Is(err, secureinput.ErrTimedOut):
 		return 124
-	case errors.Is(err, errLogsInterrupted):
+	case errors.Is(err, errLogsInterrupted), errors.Is(err, secureinput.ErrCancelled):
 		return 130
 	default:
 		return 1

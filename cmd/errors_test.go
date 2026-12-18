@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/qfeius/makecli/internal/api"
+	"github.com/qfeius/makecli/internal/secureinput"
 )
 
 // TestReportExecuteError 锁定错误呈现单一出口的契约：
@@ -86,6 +87,8 @@ func TestExitCode(t *testing.T) {
 		{"build failed maps to 2", fmt.Errorf("%w（status: FAILED）", errBuildFailed), 2},
 		{"app deletion failed maps to 2", fmt.Errorf("%w: ARCHIVE_DATA", errAppDeleteFailed), 2},
 		{"wait timeout maps to 124", fmt.Errorf("%w（5m0s）", errWaitTimeout), 124},
+		{"secure input timeout maps to 124", secureinput.ErrTimedOut, 124},
+		{"secure input cancel maps to 130", secureinput.ErrCancelled, 130},
 		{"generic error maps to 1", errors.New("boom"), 1},
 		{"diff sentinel keeps 1", errDiffFound, 1},
 	}
@@ -171,6 +174,23 @@ func TestReportExecuteErrorJSONPreservesCommandContext(t *testing.T) {
 		}
 		if decoded["stage"] != "skill_lock_save" || decoded["requestId"] != "req-lock-999" || decoded["pluginKey"] != "skill_remote" || decoded["version"] != float64(3) || decoded["manifestDigest"] != strings.Repeat("b", 64) {
 			t.Fatalf("missing lock recovery metadata: %+v", decoded)
+		}
+	})
+
+	t.Run("VaultError emits structured JSON with numeric code and target stage", func(t *testing.T) {
+		err := &api.VaultError{
+			Code:    409,
+			Target:  "Vault.ReplaceCredential",
+			Message: "version conflict",
+		}
+		var buf bytes.Buffer
+		reportExecuteError(&buf, err)
+		var decoded map[string]any
+		if uerr := json.Unmarshal(buf.Bytes(), &decoded); uerr != nil {
+			t.Fatalf("invalid JSON error output: %v\n%s", uerr, buf.String())
+		}
+		if decoded["code"] != float64(409) || decoded["stage"] != "Vault.ReplaceCredential" || decoded["msg"] != "version conflict" {
+			t.Fatalf("unexpected VaultError JSON payload: %+v", decoded)
 		}
 	})
 }

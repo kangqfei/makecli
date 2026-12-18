@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -307,4 +309,214 @@ func TestRunRetryableValidationThenSuccessAndTimeout(t *testing.T) {
 	if !errors.Is(err, ErrTimedOut) {
 		t.Fatalf("expected ErrTimedOut, got %v", err)
 	}
+}
+
+func postJSON(t *testing.T, endpoint, origin, csrf, body string) (int, map[string]any, error) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, endpoint, strings.NewReader(body))
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", origin)
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("X-CSRF-Token", csrf)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var decoded map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&decoded)
+	return resp.StatusCode, decoded, nil
+}
+
+func TestRunConcurrentDoubleSubmitAndCancelDuringSubmit(t *testing.T) {
+	var handlerCalls atomic.Int32
+	entered := make(chan struct{})
+	release := make(chan struct{})
+
+	info, doneCh := startTestSession(t, context.Background(), baseTestSpec(), func(_ context.Context, values map[string]string) (SubmitResult, error) {
+		if handlerCalls.Add(1) == 1 {
+			close(entered)
+		}
+		<-release
+		return SubmitResult{Title: "saved:" + values["value"]}, nil
+	})
+	_, _, csrf := fetchFormAndCSRF(t, info.URL)
+	u, _ := url.Parse(info.URL)
+	origin := "http://" + u.Host
+
+	var wg sync.WaitGroup
+	var status1, status2, cancelStatus int
+	var cancelData map[string]any
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var err error
+		status1, _, err = postJSON(t, info.URL+"/submit", origin, csrf, `{"values":{"value":"first"}}`)
+		if err != nil {
+			t.Errorf("first submit error: %v", err)
+		}
+	}()
+
+	<-entered
+	// Second concurrent submit must receive 409 submit_in_progress without invoking handler.
+	var err error
+	status2, _, err = postJSON(t, info.URL+"/submit", origin, csrf, `{"values":{"value":"second"}}`)
+	if err != nil {
+		t.Fatalf("second submit transport error: %v", err)
+	}
+	// Cancel while submitting must also receive 409 submit_in_progress.
+	cancelStatus, cancelData, err = postJSON(t, info.URL+"/cancel", origin, csrf, `{}`)
+	if err != nil {
+		t.Fatalf("cancel during submit transport error: %v", err)
+	}
+
+	close(release)
+	wg.Wait()
+
+	if status1 != http.StatusOK {
+		t.Fatalf("first submit status = %d, want 200", status1)
+	}
+	if status2 != http.StatusConflict {
+		t.Fatalf("second concurrent submit status = %d, want 409", status2)
+	}
+	if cancelStatus != http.StatusConflict || cancelData["code"] != "submit_in_progress" {
+		t.Fatalf("cancel during submit = %d %+v, want 409 submit_in_progress", cancelStatus, cancelData)
+	}
+	if got := handlerCalls.Load(); got != 1 {
+		t.Fatalf("onSubmit called %d times, want 1", got)
+	}
+	out := <-doneCh
+	if out.err != nil || out.result.Title != "saved:first" {
+		t.Fatalf("unexpected Run outcome: %+v", out)
+	}
+	// After Run returns, listener must be closed.
+	if resp, err := http.Get(info.URL); err == nil {
+		_ = resp.Body.Close()
+		t.Fatalf("expected closed listener after Run returned, got HTTP %d", resp.StatusCode)
+	}
+}
+
+func TestRunInFlightCancelAndTimeoutPropagateBaseContext(t *testing.T) {
+	t.Run("parent cancel propagates to onSubmit ctx and reports unknown outcome", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		entered := make(chan struct{})
+		info, doneCh := startTestSession(t, ctx, baseTestSpec(), func(submitCtx context.Context, _ map[string]string) (SubmitResult, error) {
+			close(entered)
+			<-submitCtx.Done()
+			return SubmitResult{}, submitCtx.Err()
+		})
+		_, _, csrf := fetchFormAndCSRF(t, info.URL)
+		u, _ := url.Parse(info.URL)
+		origin := "http://" + u.Host
+
+		go func() {
+			_, _, _ = postJSON(t, info.URL+"/submit", origin, csrf, `{"values":{"value":"inflight"}}`)
+		}()
+		<-entered
+		cancel()
+
+		out := <-doneCh
+		if !errors.Is(out.err, ErrSubmitOutcomeUnknown) || !errors.Is(out.err, ErrCancelled) {
+			t.Fatalf("expected ErrSubmitOutcomeUnknown wrapping ErrCancelled, got: %v", out.err)
+		}
+	})
+
+	t.Run("session timeout propagates to onSubmit ctx and reports unknown outcome", func(t *testing.T) {
+		spec := baseTestSpec()
+		spec.Timeout = 250 * time.Millisecond
+		entered := make(chan struct{})
+		info, doneCh := startTestSession(t, context.Background(), spec, func(submitCtx context.Context, _ map[string]string) (SubmitResult, error) {
+			close(entered)
+			<-submitCtx.Done()
+			return SubmitResult{}, submitCtx.Err()
+		})
+		_, _, csrf := fetchFormAndCSRF(t, info.URL)
+		u, _ := url.Parse(info.URL)
+		origin := "http://" + u.Host
+
+		go func() {
+			_, _, _ = postJSON(t, info.URL+"/submit", origin, csrf, `{"values":{"value":"inflight-timeout"}}`)
+		}()
+		<-entered
+
+		out := <-doneCh
+		if !errors.Is(out.err, ErrSubmitOutcomeUnknown) || !errors.Is(out.err, ErrTimedOut) {
+			t.Fatalf("expected ErrSubmitOutcomeUnknown wrapping ErrTimedOut, got: %v", out.err)
+		}
+	})
+
+	t.Run("in-flight submit succeeding right at cancel preserves success", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		entered := make(chan struct{})
+		info, doneCh := startTestSession(t, ctx, baseTestSpec(), func(submitCtx context.Context, _ map[string]string) (SubmitResult, error) {
+			close(entered)
+			<-submitCtx.Done()
+			return SubmitResult{Title: "already-committed"}, nil
+		})
+		_, _, csrf := fetchFormAndCSRF(t, info.URL)
+		u, _ := url.Parse(info.URL)
+		origin := "http://" + u.Host
+
+		go func() {
+			_, _, _ = postJSON(t, info.URL+"/submit", origin, csrf, `{"values":{"value":"committed"}}`)
+		}()
+		<-entered
+		cancel()
+
+		out := <-doneCh
+		if out.err != nil || out.result.Title != "already-committed" {
+			t.Fatalf("expected committed success preserved, got: %+v", out)
+		}
+	})
+}
+
+func TestRunMaxAttemptsExceededAndMaxRunesAndSubSecondRender(t *testing.T) {
+	spec := baseTestSpec()
+	spec.Fields = []FieldSpec{{Name: "tok", Label: "Token", Secret: true, Required: true, MaxRunes: 4}}
+	info, doneCh := startTestSession(t, context.Background(), spec, func(_ context.Context, _ map[string]string) (SubmitResult, error) {
+		return SubmitResult{}, &ValidationError{Message: "bad token"}
+	})
+	_, _, csrf := fetchFormAndCSRF(t, info.URL)
+	u, _ := url.Parse(info.URL)
+	origin := "http://" + u.Host
+
+	// Attempt 1: >MaxRunes (5 runes) -> 422
+	code, _, err := postJSON(t, info.URL+"/submit", origin, csrf, `{"values":{"tok":"一二三四五"}}`)
+	if err != nil || code != http.StatusUnprocessableEntity {
+		t.Fatalf("attempt 1 (>MaxRunes): code=%d err=%v", code, err)
+	}
+	// Attempts 2..4: valid runes, handler returns ValidationError -> 422
+	for attempt := 2; attempt <= 4; attempt++ {
+		code, _, err = postJSON(t, info.URL+"/submit", origin, csrf, `{"values":{"tok":"abcd"}}`)
+		if err != nil || code != http.StatusUnprocessableEntity {
+			t.Fatalf("attempt %d: code=%d err=%v", attempt, code, err)
+		}
+	}
+	// Attempt 5: reaches maxSubmitAttempts -> 410 max_attempts_exceeded and closes session
+	code, data, err := postJSON(t, info.URL+"/submit", origin, csrf, `{"values":{"tok":"abcd"}}`)
+	if err != nil || code != http.StatusGone || data["code"] != "max_attempts_exceeded" {
+		t.Fatalf("attempt 5: code=%d data=%+v err=%v", code, data, err)
+	}
+	out := <-doneCh
+	if out.err == nil || !strings.Contains(out.err.Error(), "bad token") {
+		t.Fatalf("expected terminal validation error, got %v", out.err)
+	}
+
+	// Sub-second remaining timeout must still render HTTP 200 (ceil remaining seconds, not premature 410).
+	shortSpec := baseTestSpec()
+	shortSpec.Timeout = 450 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	shortInfo, shortDone := startTestSession(t, ctx, shortSpec, func(_ context.Context, _ map[string]string) (SubmitResult, error) {
+		return SubmitResult{Title: "ok"}, nil
+	})
+	body, _, _ := fetchFormAndCSRF(t, shortInfo.URL)
+	if !strings.Contains(body, "const initialRemainingMs =") {
+		t.Fatalf("expected absolute deadline remainingMs in rendered page")
+	}
+	cancel()
+	<-shortDone
 }

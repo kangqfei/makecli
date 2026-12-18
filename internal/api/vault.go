@@ -1,6 +1,6 @@
 /**
- * [INPUT]: 依赖 context、encoding/json、fmt、net/http、time，复用 client.go 与 secret.go 的 hideBody 隔离和 redactSecretError 错误脱敏
- * [OUTPUT]: 对外提供 VaultScope / VaultCredentialInput / VaultCredentialMetadata / VaultListResult / VaultListRequest / VaultCreateRequest / VaultReplaceRequest 及 Client.ListVaultCredentials / GetVaultCredential / CreateVaultCredential / ReplaceVaultCredential / DeleteVaultCredential / ListMyVaultAuthorizations / RevokeMyVaultAuthorization
+ * [INPUT]: 依赖 context、encoding/json、errors、fmt、net/http、strings、time，复用 client.go 与 secret.go 的 hideBody 隔离和 redactSecretError 错误脱敏
+ * [OUTPUT]: 对外提供 VaultError / VaultScope / VaultCredentialInput / VaultCredentialMetadata / VaultListResult / VaultListRequest / VaultCreateRequest / VaultReplaceRequest / VaultLifecycle* 及 Client.ListVaultCredentials / GetVaultCredential / CreateVaultCredential / ReplaceVaultCredential / DeleteVaultCredential / ListMyVaultAuthorizations / RevokeMyVaultAuthorization
  * [POS]: internal/api 的 Agent 保险箱客户端（POST /secret/v1/vault），全程只封装元数据与写删轮换接口，严禁封装明文回看（RevealCredentialField）；所有请求隔离 ?appRole=、关闭 X-Dry-Run 并强制隐藏 debug 正文
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -8,10 +8,13 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -37,7 +40,27 @@ const (
 	VaultScopeTypeAppShared    = "APP_SHARED"
 	VaultScopeTypeTenantShared = "TENANT_SHARED"
 	VaultScopeTypeUserPersonal = "USER_PERSONAL"
+
+	VaultLifecycleManual         = "manual"
+	VaultLifecycleConnectorBound = "connector_bound"
 )
+
+// VaultError 保留保险箱服务端返回的结构化业务码与操作名，便于 --output json 与脚本精确分类处理。
+type VaultError struct {
+	Code    int    `json:"code"`
+	Target  string `json:"target,omitempty"`
+	Message string `json:"msg"`
+	cause   error
+}
+
+func (e *VaultError) Error() string {
+	if e.cause != nil {
+		return e.cause.Error()
+	}
+	return fmt.Sprintf("保险箱 API 错误 [%d]: %s", e.Code, e.Message)
+}
+
+func (e *VaultError) Unwrap() error { return e.cause }
 
 // VaultScope 定位保险箱所属的物理应用环境（beta 的 appKey 以 _beta_ 结尾且 appId 为 Beta 实例 ID）。
 type VaultScope struct {
@@ -121,7 +144,7 @@ func (c *Client) vaultClient(appKey string) *Client {
 	return &scoped
 }
 
-func vaultDo[T any](ctx context.Context, c *Client, appKey, target string, body any) (*T, error) {
+func vaultDo[T any](ctx context.Context, c *Client, appKey, target string, body any, requireData bool) (*T, error) {
 	var envelope struct {
 		Code    int             `json:"code"`
 		Message string          `json:"msg"`
@@ -133,27 +156,56 @@ func vaultDo[T any](ctx context.Context, c *Client, appKey, target string, body 
 	switch envelope.Code {
 	case 200:
 	case 401:
-		return nil, authFailedErr(envelope.Code, envelope.Message)
+		return nil, &VaultError{Code: envelope.Code, Target: target, Message: envelope.Message, cause: authFailedErr(envelope.Code, envelope.Message)}
 	case 404:
-		return nil, fmt.Errorf("%w: %s", ErrNotFound, envelope.Message)
+		return nil, &VaultError{Code: envelope.Code, Target: target, Message: envelope.Message, cause: fmt.Errorf("%w: %s", ErrNotFound, envelope.Message)}
 	case 409:
-		return nil, writeStatusErr(envelope.Code, envelope.Message, envelope.Data)
+		return nil, &VaultError{Code: envelope.Code, Target: target, Message: envelope.Message, cause: writeStatusErr(envelope.Code, envelope.Message, envelope.Data)}
 	default:
-		return nil, fmt.Errorf("保险箱 API 错误 [%d]: %s", envelope.Code, envelope.Message)
+		return nil, &VaultError{Code: envelope.Code, Target: target, Message: envelope.Message}
 	}
-	var out T
-	if len(envelope.Data) == 0 || string(envelope.Data) == "null" {
+	trimmed := bytes.TrimSpace(envelope.Data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		if requireData {
+			return nil, fmt.Errorf("保险箱响应缺少 data")
+		}
+		var out T
 		return &out, nil
 	}
-	if err := json.Unmarshal(envelope.Data, &out); err != nil {
+	var out T
+	if err := json.Unmarshal(trimmed, &out); err != nil {
 		return nil, fmt.Errorf("无效的保险箱响应: %w", err)
 	}
 	return &out, nil
 }
 
+func redactSecretString(s string, values ...*string) string {
+	out := s
+	for _, value := range values {
+		if value == nil || *value == "" {
+			continue
+		}
+		encoded, _ := json.Marshal(*value)
+		out = strings.ReplaceAll(out, string(encoded[1:len(encoded)-1]), "[REDACTED]")
+		out = strings.ReplaceAll(out, *value, "[REDACTED]")
+	}
+	return out
+}
+
 func redactVaultCredError(err error, cred *VaultCredentialInput) error {
 	if err == nil || cred == nil {
 		return err
+	}
+	var ve *VaultError
+	if errors.As(err, &ve) {
+		sanitized := *ve
+		sanitized.Message = redactSecretString(ve.Message, cred.Value, cred.Username, cred.Password)
+		if sanitized.cause != nil {
+			sanitized.cause = redactSecretError(sanitized.cause, cred.Value)
+			sanitized.cause = redactSecretError(sanitized.cause, cred.Username)
+			sanitized.cause = redactSecretError(sanitized.cause, cred.Password)
+		}
+		return &sanitized
 	}
 	err = redactSecretError(err, cred.Value)
 	err = redactSecretError(err, cred.Username)
@@ -163,7 +215,7 @@ func redactVaultCredError(err error, cred *VaultCredentialInput) error {
 
 // ListVaultCredentials 查询应用保险箱中的凭据元数据列表。
 func (c *Client) ListVaultCredentials(ctx context.Context, req VaultListRequest) (*VaultListResult, error) {
-	res, err := vaultDo[VaultListResult](ctx, c, req.AppKey, vaultTargetList, req)
+	res, err := vaultDo[VaultListResult](ctx, c, req.AppKey, vaultTargetList, req, true)
 	if err != nil {
 		return nil, err
 	}
@@ -184,19 +236,19 @@ func (c *Client) GetVaultCredential(ctx context.Context, scope VaultScope, categ
 		Category:     category,
 		ConnectionID: connectionID,
 	}
-	res, err := vaultDo[VaultCredentialMetadata](ctx, c, scope.AppKey, vaultTargetGet, body)
+	res, err := vaultDo[VaultCredentialMetadata](ctx, c, scope.AppKey, vaultTargetGet, body, true)
 	if err != nil {
 		return nil, err
 	}
-	if res.ConnectionID == "" || res.ConnectionID != connectionID {
-		return nil, fmt.Errorf("保险箱响应 connectionId 不一致")
+	if res.ConnectionID == "" || res.ConnectionID != connectionID || res.Version < 1 {
+		return nil, fmt.Errorf("保险箱响应 connectionId 不一致或缺少有效版本")
 	}
 	return res, nil
 }
 
 // CreateVaultCredential 在保险箱创建一条新凭据，返回脱敏元数据。
 func (c *Client) CreateVaultCredential(ctx context.Context, req VaultCreateRequest) (*VaultCredentialMetadata, error) {
-	res, err := vaultDo[VaultCredentialMetadata](ctx, c, req.AppKey, vaultTargetCreate, req)
+	res, err := vaultDo[VaultCredentialMetadata](ctx, c, req.AppKey, vaultTargetCreate, req, true)
 	if err != nil {
 		return nil, redactVaultCredError(err, req.Credential)
 	}
@@ -208,12 +260,15 @@ func (c *Client) CreateVaultCredential(ctx context.Context, req VaultCreateReque
 
 // ReplaceVaultCredential 基于当前版本号乐观锁轮换保险箱凭据密值。
 func (c *Client) ReplaceVaultCredential(ctx context.Context, req VaultReplaceRequest) (*VaultCredentialMetadata, error) {
-	res, err := vaultDo[VaultCredentialMetadata](ctx, c, req.AppKey, vaultTargetReplace, req)
+	res, err := vaultDo[VaultCredentialMetadata](ctx, c, req.AppKey, vaultTargetReplace, req, true)
 	if err != nil {
 		return nil, redactVaultCredError(err, req.Credential)
 	}
 	if res.ConnectionID == "" || res.ConnectionID != req.ConnectionID {
 		return nil, fmt.Errorf("保险箱轮换响应 connectionId 不一致")
+	}
+	if res.Version <= req.Version {
+		return nil, fmt.Errorf("保险箱轮换响应版本号未递增（expected > %d, got %d）", req.Version, res.Version)
 	}
 	return res, nil
 }
@@ -229,7 +284,7 @@ func (c *Client) DeleteVaultCredential(ctx context.Context, scope VaultScope, ca
 		Category:     category,
 		ConnectionID: connectionID,
 	}
-	_, err := vaultDo[map[string]any](ctx, c, scope.AppKey, vaultTargetDelete, body)
+	_, err := vaultDo[map[string]any](ctx, c, scope.AppKey, vaultTargetDelete, body, false)
 	return err
 }
 
@@ -244,7 +299,7 @@ func (c *Client) ListMyVaultAuthorizations(ctx context.Context, providerID strin
 		Limit:      limit,
 		After:      after,
 	}
-	res, err := vaultDo[VaultListResult](ctx, c, "", vaultTargetListMyAuth, body)
+	res, err := vaultDo[VaultListResult](ctx, c, "", vaultTargetListMyAuth, body, true)
 	if err != nil {
 		return nil, err
 	}
@@ -259,6 +314,6 @@ func (c *Client) RevokeMyVaultAuthorization(ctx context.Context, connectionID st
 	body := struct {
 		ConnectionID string `json:"connectionId"`
 	}{ConnectionID: connectionID}
-	_, err := vaultDo[map[string]any](ctx, c, "", vaultTargetRevokeMyAuth, body)
+	_, err := vaultDo[map[string]any](ctx, c, "", vaultTargetRevokeMyAuth, body, false)
 	return err
 }

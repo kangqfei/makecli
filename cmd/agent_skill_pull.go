@@ -27,9 +27,12 @@ func skillPullCommand() *cobra.Command {
 	_ = cmd.MarkFlagRequired("out")
 	version := f.Int("version", 0, "specific version")
 	force := f.Bool("force", false, "replace a nonempty destination directory")
-	addAgentTargetPrecheck(cmd, &app, func(_ *cobra.Command, args []string) error {
+	addAgentTargetPrecheck(cmd, &app, func(cmd *cobra.Command, args []string) error {
 		if !validPluginKey(args[0]) {
 			return fmt.Errorf("invalid pluginKey %q", args[0])
+		}
+		if err := validatePluginVersionFlag(cmd, "version", *version); err != nil {
+			return err
 		}
 		return validatePullOutputPrecheck(*out, *force)
 	})

@@ -1,7 +1,7 @@
 /**
- * [INPUT]: 依赖标准库 crypto/rand、crypto/subtle、encoding/json、errors、fmt、io、net、net/http、strings、sync、time、unicode/utf8
- * [OUTPUT]: 对外提供 SessionSpec / FieldSpec / ContextItem / SubmitResult / SubmitHandler / SessionResult / Run / DefaultTimeout / ErrCancelled / ErrTimedOut / ValidationError
- * [POS]: internal/secureinput 的核心安全会话引擎——仅监听 127.0.0.1 随机端口，强制 Host/Origin/Sec-Fetch-Site/双随机令牌(session+CSRF)/CSP nonce/One-Shot 状态机；密值仅在内存中经 SubmitHandler 直达远端 API 后清零，绝不落盘、不入对话、不入日志
+ * [INPUT]: 依赖标准库 crypto/rand、crypto/subtle、encoding/json、errors、fmt、io、math、net、net/http、strings、sync、time、unicode/utf8
+ * [OUTPUT]: 对外提供 SessionSpec / FieldSpec / ContextItem / SubmitResult / SubmitHandler / SessionResult / Run / DefaultTimeout / ErrCancelled / ErrTimedOut / ErrSubmitOutcomeUnknown / ValidationError
+ * [POS]: internal/secureinput 的核心安全会话引擎——仅监听 127.0.0.1 随机端口，强制 Host/Origin/Sec-Fetch-Site/双随机令牌(session+CSRF)/CSP nonce/One-Shot 状态机；每会话独立 sync.Mutex 仅保护状态与重试计数、不跨网络 I/O；请求上下文经 BaseContext 继承会话超时与中断；密值不落盘、不入命令行参数/日志/对话，提交完成后立即关闭监听并显式清零可控字节缓冲与表单映射
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 
@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"strings"
@@ -29,9 +30,10 @@ const (
 	// DefaultTimeout 是一次性安全输入会话的默认过期时长。
 	DefaultTimeout = 5 * time.Minute
 
-	maxSubmitBodyBytes = 64 << 10
-	maxSubmitAttempts  = 5
-	gracefulCloseDelay = 250 * time.Millisecond
+	maxSubmitBodyBytes    = 64 << 10
+	maxSubmitAttempts     = 5
+	gracefulCloseDelay    = 250 * time.Millisecond
+	inFlightShutdownGrace = 2 * time.Second
 )
 
 // ErrCancelled 表示用户在网页或终端主动取消了本次安全录入。
@@ -39,6 +41,9 @@ var ErrCancelled = errors.New("secure input cancelled by user")
 
 // ErrTimedOut 表示安全录入会话在超时前未完成提交。
 var ErrTimedOut = errors.New("secure input session timed out")
+
+// ErrSubmitOutcomeUnknown 表示提交已发往远端期间会话被中断或超时，CLI 无法确认远端是否已落库。
+var ErrSubmitOutcomeUnknown = errors.New("secure input interrupted while submission was in flight; verify current state in target environment")
 
 // ValidationError 表示提交回调返回了可由用户在当前页面修正的输入错误（不得回显密值）。
 type ValidationError struct {
@@ -56,6 +61,7 @@ type FieldSpec struct {
 	Secret      bool   // true 时渲染密码框并附带本地显示/隐藏切换
 	Required    bool   // true 时禁止留空
 	MaxBytes    int    // UTF-8 字节上限（<=0 表示不设自定义上限，仍受 64KiB 请求体保护）
+	MaxRunes    int    // Unicode 字符上限（<=0 表示不设字符上限；用于对齐 OpenAPI maxLength）
 }
 
 // ContextItem 描述顶部操作摘要卡片中的一条上下文核对信息。
@@ -123,13 +129,16 @@ type session struct {
 	csrf       string
 	verifyCode string
 	expiresAt  time.Time
+	runCtx     context.Context
 	onSubmit   SubmitHandler
 
-	mu       sync.Mutex
-	state    sessionState
-	attempts int
-	doneOnce sync.Once
-	doneCh   chan outcome
+	// mu 仅保护单个一次性会话的 state、attempts 与 submitStarted 转换，绝不持锁执行任何网络 I/O（已获人工评审授权）。
+	mu            sync.Mutex
+	state         sessionState
+	attempts      int
+	submitStarted bool
+	doneOnce      sync.Once
+	doneCh        chan outcome
 }
 
 // Run 启动仅监听 127.0.0.1 随机端口的一次性安全输入会话，等待用户提交、取消或超时后自动关闭监听。
@@ -179,12 +188,14 @@ func Run(ctx context.Context, spec SessionSpec, onReady SessionReady, onSubmit S
 		csrf:       csrf,
 		verifyCode: verifyCode,
 		expiresAt:  expiresAt,
+		runCtx:     runCtx,
 		onSubmit:   onSubmit,
 		doneCh:     make(chan outcome, 1),
 	}
 
 	server := &http.Server{
 		Handler:           http.HandlerFunc(s.serveHTTP),
+		BaseContext:       func(net.Listener) context.Context { return runCtx },
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -199,9 +210,11 @@ func Run(ctx context.Context, spec SessionSpec, onReady SessionReady, onSubmit S
 	}()
 
 	defer func() {
-		shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), inFlightShutdownGrace)
 		defer shutCancel()
-		_ = server.Shutdown(shutCtx)
+		if shutErr := server.Shutdown(shutCtx); shutErr != nil {
+			_ = server.Close()
+		}
 	}()
 
 	if onReady != nil {
@@ -214,25 +227,60 @@ func Run(ctx context.Context, spec SessionSpec, onReady SessionReady, onSubmit S
 
 	select {
 	case out := <-s.doneCh:
-		// 留出极短窗口让已写入响应体的字节刷新到浏览器，随后 defer 执行 Shutdown。
+		if out.err == nil {
+			// 留出极短窗口让已写入响应体的字节刷新到浏览器，随后 defer 执行 Shutdown。
+			time.Sleep(gracefulCloseDelay)
+			return out.result, nil
+		}
+		if (errors.Is(out.err, context.Canceled) || errors.Is(out.err, context.DeadlineExceeded)) && runCtx.Err() != nil {
+			return SubmitResult{}, fmt.Errorf("%w: %w", ErrSubmitOutcomeUnknown, sessionTerminateErr(ctx, runCtx))
+		}
 		time.Sleep(gracefulCloseDelay)
 		return out.result, out.err
 	case err := <-serveErrCh:
 		return SubmitResult{}, fmt.Errorf("secure input server failed: %w", err)
 	case <-runCtx.Done():
 		s.mu.Lock()
-		if s.state == stateOpen {
+		st := s.state
+		inFlightOrSubmitted := s.submitStarted
+		if st == stateOpen {
 			s.state = stateFailed
 		}
 		s.mu.Unlock()
-		if errors.Is(ctx.Err(), context.Canceled) {
+		termErr := sessionTerminateErr(ctx, runCtx)
+		if st == stateCancelled {
 			return SubmitResult{}, ErrCancelled
 		}
-		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-			return SubmitResult{}, ErrTimedOut
+		if !inFlightOrSubmitted {
+			return SubmitResult{}, termErr
 		}
-		return SubmitResult{}, runCtx.Err()
+		// 已有提交调用 onSubmit：优先收敛 doneCh，避免 select 调度竞态丢失已提交结果或误报取消。
+		grace := time.NewTimer(inFlightShutdownGrace)
+		defer grace.Stop()
+		select {
+		case out := <-s.doneCh:
+			if out.err == nil {
+				time.Sleep(gracefulCloseDelay)
+				return out.result, nil
+			}
+			if errors.Is(out.err, context.Canceled) || errors.Is(out.err, context.DeadlineExceeded) {
+				return SubmitResult{}, fmt.Errorf("%w: %w", ErrSubmitOutcomeUnknown, termErr)
+			}
+			return SubmitResult{}, out.err
+		case <-grace.C:
+			return SubmitResult{}, fmt.Errorf("%w: %w", ErrSubmitOutcomeUnknown, termErr)
+		}
 	}
+}
+
+func sessionTerminateErr(parentCtx, runCtx context.Context) error {
+	if errors.Is(parentCtx.Err(), context.Canceled) {
+		return ErrCancelled
+	}
+	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		return ErrTimedOut
+	}
+	return runCtx.Err()
 }
 
 func validateSpec(spec SessionSpec) error {
@@ -295,13 +343,15 @@ func (s *session) handlePage(w http.ResponseWriter, nonce string) {
 	st := s.state
 	s.mu.Unlock()
 
-	remaining := max(int(time.Until(s.expiresAt).Seconds()), 0)
-	if st != stateOpen || remaining == 0 {
+	remDur := time.Until(s.expiresAt)
+	if st != stateOpen || remDur <= 0 {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusGone)
 		_ = renderClosedPage(w, nonce, s.spec.Title, st)
 		return
 	}
+	remainingSec := max(int(math.Ceil(remDur.Seconds())), 1)
+	remainingMs := max(remDur.Milliseconds(), 1)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_ = renderFormPage(w, formPageData{
@@ -311,7 +361,8 @@ func (s *session) handlePage(w http.ResponseWriter, nonce string) {
 		VerificationCode: s.verifyCode,
 		SubmitURL:        "/s/" + s.token + "/submit",
 		CancelURL:        "/s/" + s.token + "/cancel",
-		RemainingSeconds: remaining,
+		RemainingSeconds: remainingSec,
+		RemainingMs:      remainingMs,
 		MaxAttempts:      maxSubmitAttempts,
 	})
 }
@@ -391,18 +442,34 @@ func (s *session) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.runCtx.Err() != nil {
+		clearStringMap(values)
+		s.mu.Lock()
+		s.state = stateFailed
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusGone, "session_expired", "本次安全录入会话已超时或被中断，未向服务端发送凭据。")
+		return
+	}
+	s.mu.Lock()
+	s.submitStarted = true
+	s.mu.Unlock()
+
 	res, err := s.onSubmit(r.Context(), values)
 	clearStringMap(values)
 	if err != nil {
 		var valErr *ValidationError
-		if errors.As(err, &valErr) {
+		if errors.As(err, &valErr) && s.runCtx.Err() == nil {
 			s.failOrReopen(w, attempts, valErr, true)
 			return
 		}
 		s.mu.Lock()
 		s.state = stateFailed
 		s.mu.Unlock()
-		writeJSONError(w, http.StatusBadRequest, "submit_failed", "远端提交失败，请返回终端查看脱敏错误信息。")
+		if s.runCtx.Err() != nil {
+			writeJSONError(w, http.StatusGone, "session_closed", "会话已超时或被中断，请返回终端核对最终状态。")
+		} else {
+			writeJSONError(w, http.StatusBadRequest, "submit_failed", "远端提交失败，请返回终端查看脱敏错误信息。")
+		}
 		s.finish(outcome{err: err})
 		return
 	}
@@ -431,6 +498,7 @@ func (s *session) failOrReopen(w http.ResponseWriter, attempts int, err error, r
 	s.mu.Lock()
 	if s.state == stateSubmitting {
 		s.state = stateOpen
+		s.submitStarted = false
 	}
 	s.mu.Unlock()
 	writeJSONError(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
@@ -482,6 +550,9 @@ func (s *session) validateSubmittedValues(raw map[string]string) (map[string]str
 		}
 		if f.MaxBytes > 0 && len(val) > f.MaxBytes {
 			return nil, fmt.Errorf("字段「%s」超过最大 %d 字节限制", f.Label, f.MaxBytes)
+		}
+		if f.MaxRunes > 0 && utf8.RuneCountInString(val) > f.MaxRunes {
+			return nil, fmt.Errorf("字段「%s」超过最大 %d 字符限制", f.Label, f.MaxRunes)
 		}
 		if val != "" {
 			filled++

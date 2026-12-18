@@ -1,7 +1,10 @@
 // 单绑定读写。config 使用指针区分省略与显式空对象。
 package api
 
-import "fmt"
+import (
+	"context"
+	"fmt"
+)
 
 const bindingPath = "agent/plugin-binding"
 
@@ -40,15 +43,28 @@ func (c *Client) ReadBinding(t BindingTarget, verify bool) (*AgentPlugin, error)
 }
 
 func (c *Client) PatchBinding(p BindingPatch) (*Agent, error) {
-	return c.mutateBinding(p.BindingTarget, "UpdateResource", p)
+	return c.PatchBindingContext(context.Background(), p)
+}
+
+// PatchBindingContext 在可取消上下文中执行单绑定更新（供本机安全输入页等需继承会话生命周期的调用方使用）。
+func (c *Client) PatchBindingContext(ctx context.Context, p BindingPatch) (*Agent, error) {
+	a, err := c.mutateBindingContext(ctx, p.BindingTarget, "UpdateResource", p)
+	if err != nil && p.Config != nil {
+		for _, secretKey := range []string{"appSecret", "encryptKey", "verificationToken", "agentToken"} {
+			if raw, ok := (*p.Config)[secretKey].(string); ok && raw != "" {
+				err = redactSecretError(err, &raw)
+			}
+		}
+	}
+	return a, err
 }
 
 func (c *Client) DeleteBinding(p BindingMutation) (*Agent, error) {
-	return c.mutateBinding(p.BindingTarget, "DeleteResource", p)
+	return c.mutateBindingContext(context.Background(), p.BindingTarget, "DeleteResource", p)
 }
 
-func (c *Client) mutateBinding(t BindingTarget, verb string, body any) (*Agent, error) {
-	a, err := agentCall[Agent](c, t.AppKey, bindingPath, verb, body)
+func (c *Client) mutateBindingContext(ctx context.Context, t BindingTarget, verb string, body any) (*Agent, error) {
+	a, err := agentCallContext[Agent](ctx, c, t.AppKey, bindingPath, verb, body)
 	if err != nil {
 		return nil, err
 	}

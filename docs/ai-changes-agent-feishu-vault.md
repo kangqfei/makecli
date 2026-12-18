@@ -17,9 +17,25 @@
   - `cmd/agent.go` 对所有 Agent 管理与目录子命令递归设置 `SilenceUsage = true`，避免校验或 409 错误刷屏帮助文本。
   - 更新内嵌操作指南 `internal/skillcontent/agent-management.md` 与 `skills read makecli` 入口摘要，使 Coding Agent 可通过自然语言串联完成 Agent 创建、模型选择、提示词配置、飞书群聊配置与保险箱凭据管理。
 
+## Review 修复与加固（Wave A → C）
+
+- **数据正确性与安全输入页加固（Wave A）**：
+  - `vault replace` 前置拦截 `connector_bound`、`mcp_oauth` 与 `targetKey` 以 `slot:` 开头的工作负载受管记录，引导通过连接器重授权或对应工作负载轮换，移除页面对所有引用保持不变的绝对承诺。
+  - 将插件整数 `--version` / `--expected-version` 校验移出共享 `cmd/agent_target.go` 预检，交由各插件/Skill 命令显式校验，修复 `vault replace --version`（`int64`）被 `pflag.GetInt` 误拒的问题；显式版本不符前置返回 409，服务端 409 不自动重试。
+  - `vault delete --yes` 直接调用 `Vault.DeleteCredential`，交互模式在活动 GET 返回 404 时仍允许按 `connectionId` 确认重试，对齐后端先下线后重试清理 OpenBao 的幂等删除契约。
+  - 新建/轮换/删除与脱敏回执清晰区分物理定位应用与真实三层作用域（`APP_SHARED` / `TENANT_SHARED` / `USER_PERSONAL`），并对跨应用/跨环境影响做显式提示；修复 `resolveVaultScope` 原始 `appRole` 校验、`providerId` 小写归一化、`--kind secret --input stdin --username` 冲突拦截、`my-auth` 更新检查、`OpenBrowser` 异步进程回收、`VaultError` 结构化 JSON 输出与空 `data`/轮换版本递增校验。
+  - `internal/secureinput/session.go` 通过 `http.Server.BaseContext` 继承会话取消与超时，为 `PatchBinding` 新增 `PatchBindingContext`，并在 `stateSubmitting` 遇到中断/超时时短窗收敛区分明确成功、明确业务错与 `ErrSubmitOutcomeUnknown`（优雅关闭失败降级 `server.Close()`）；保留经评审确认的每会话独立 `sync.Mutex`（仅保护状态机与计数，不跨网络 I/O）。
+  - `internal/secureinput/page.go` 将“去除首尾换行”与“去除首尾空白”分离（保留空格）、离开多行粘贴后准确还原普通字段 `type="text"` 与密码显隐状态、严格按 `resp.ok && data.ok && data.cancelled === true` 判定取消成功（409/410/断网不再误报取消）、改用绝对截止时间计算倒计时并调整内存保证措辞为可验证表述。
+- **飞书契约与流程收口（Wave B）**：
+  - 补齐 `StartResponse` / `PollResponse` 的 6 个组织预检字段（`qrVerificationUrl` / `precheckEnabled` / `expectedOrgName` / `precheckStatus` / `precheckMismatchOrg` / `precheckMismatchCount`），启用预检时优先打开 `qrVerificationUrl` 并在等待期间按变化输出跨组织提示。
+  - `feishu register` 区分首次创建、显式替换（`--replace` / `--replacing-app-id`）与 `upgrade_scopes`（拒绝创建策略参数且不发默认策略），用 `Flags().Changed("session-id")` 校验续跑与参数互斥；轮询错误/超时/中断统一保留 `sessionId` 续跑指引与退出码 124/130，并区分 `app_id_mismatch`。
+  - `feishu credential` 打开表单前一次性解析首次手动绑定 vs 已有绑定更新：首次启用按后端 `Complete()` 动态标记必填项（`appSecret` / `encryptKey` / `verificationToken`，`fixed_agent_member` 另含 `agentToken`）并前置 `guardRevision`；已有绑定拒绝混传 `--app-id` 或策略参数，存量缺省 `invocationMode` 对齐后端回退 `fixed_agent_member`；表单字段与参数长度严格对齐 OpenAPI（`botName` 120、`botDesc` 300、密钥 512、`agentToken` 2048，成员/部门 ID 严格 `int64`）。
+  - `feishu config` 仅改 `--enabled` 时省略 `config` 字段，`--dry-run` 返回脱敏非敏感策略投影（`feishuConfigReport`）。
+  - 新增离线 OpenAPI 快照 [console.feishu.openapi.json](file:///Users/edy/Documents/Make/makecli/internal/api/testdata/console.feishu.openapi.json) 与 `TestFeishuContractSchemas` 离线 Schema 校验（备注：后端 `/feishu-registration*` 当前声明 `x-make-audience: console`，待后端正式同步放开 CLI 受众后升级入公共契约套件）。
+
 ## 验证范围
 
-- `internal/secureinput/session_test.go`：覆盖安全响应头、CSP nonce、XSS 转义、Host DNS Rebinding 拒绝、Origin/Sec-Fetch-Site/Content-Type/CSRF 拒绝、字节上限、One-Shot 防重放、可重试校验、取消与超时。
-- `internal/api/agent_feishu_test.go`、`internal/api/vault_test.go`：覆盖协议路由、动作头、隔离 `?appRole=` 与 `X-Dry-Run`、409 版本冲突与凭据错误脱敏。
-- `cmd/agent_channel_feishu_test.go`、`cmd/agent_vault_test.go`：覆盖飞书注册轮询/同步/策略更新/启停/凭据安全页、保险箱完整 CRUD/物理 Beta `appID` 解析/真实 `127.0.0.1` 网页提交闭环/无 reveal 命令/`SilenceUsage` 与离线安全校验。
+- `internal/secureinput/session_test.go` + `page_js_test.go`：覆盖安全响应头、CSP nonce、XSS 转义、Host/Origin/Sec-Fetch-Site/Content-Type/CSRF 拒绝、字节/字符上限、One-Shot 与真实并发双提交、提交中取消、父上下文/超时在途传播、第 5 次校验终止，以及 Node.js 真实执行渲染 `<script>` 的 DOM 行为验证。
+- `internal/api/agent_feishu_test.go`、`internal/api/vault_test.go`：覆盖 4 组飞书接口离线 JSON Schema 校验、组织预检 6 字段、`PatchBindingContext` 取消与脱敏、保险箱 401/403/404/409/503 错误矩阵、空 `data` 拒绝与轮换版本递增校验。
+- `cmd/agent_channel_feishu_test.go`、`cmd/agent_vault_test.go`、`cmd/errors_test.go`：覆盖真实 `--input stdin` 全边界矩阵、显式 `--version` 乐观锁与 409 不重试、`connector_bound`/工作负载拦截、`delete` 404 清理重试、三层作用域提示、飞书 4 模式意图与状态机、内嵌文档示例 Cobra 可执行契约及 `VaultError` JSON / 退出码 124/130。
 - 全量门禁：`go vet ./...`、`go test -race -count=1 ./...`、`golangci-lint run ./...`、`node --test "npm/*.test.js"`、跨平台编译及 Dev 真实环境端到端验收。

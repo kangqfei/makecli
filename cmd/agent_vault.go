@@ -9,6 +9,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -71,6 +72,9 @@ func resolveVaultScope(c *api.Client, resolvedAppKey string) (api.VaultScope, er
 	if appID == "" {
 		return api.VaultScope{}, fmt.Errorf("app %q metadata missing appID required for Vault", resolvedAppKey)
 	}
+	if raw, ok := meta.Meta["appRole"]; ok && raw != api.RoleBeta && raw != api.RoleProd {
+		return api.VaultScope{}, fmt.Errorf("app %q has unsupported appRole %q", resolvedAppKey, raw)
+	}
 	role := meta.Role()
 	if role != api.RoleBeta && role != api.RoleProd {
 		return api.VaultScope{}, fmt.Errorf("app %q has unsupported appRole %q", resolvedAppKey, role)
@@ -79,6 +83,31 @@ func resolveVaultScope(c *api.Client, resolvedAppKey string) (api.VaultScope, er
 		return api.VaultScope{}, fmt.Errorf("app %q does not match physical role %q", resolvedAppKey, role)
 	}
 	return api.VaultScope{AppID: appID, AppKey: resolvedAppKey, AppRole: role}, nil
+}
+
+func checkVaultReplaceable(meta *api.VaultCredentialMetadata) error {
+	if meta == nil {
+		return fmt.Errorf("vault credential metadata is required")
+	}
+	lifecycle := strings.TrimSpace(meta.Lifecycle)
+	if lifecycle == api.VaultLifecycleConnectorBound || strings.EqualFold(strings.TrimSpace(meta.ProviderID), "mcp_oauth") {
+		return fmt.Errorf("credential %s is managed by a connector (lifecycle=%s, provider=%s); ordinary vault replace would overwrite structured authorization state — re-authorize through the corresponding connector instead",
+			meta.ConnectionID, firstNonEmpty(lifecycle, api.VaultLifecycleConnectorBound), firstNonEmpty(meta.ProviderID, "-"))
+	}
+	if strings.HasPrefix(strings.TrimSpace(meta.TargetKey), "slot:") {
+		return fmt.Errorf("credential %s is a workload-managed record (targetKey=%s); ordinary vault replace would detach the workload binding — rotate it via the owning workload instead",
+			meta.ConnectionID, meta.TargetKey)
+	}
+	if lifecycle != "" && lifecycle != api.VaultLifecycleManual {
+		return fmt.Errorf("credential %s has non-manual lifecycle %q and cannot be rotated with ordinary vault replace", meta.ConnectionID, lifecycle)
+	}
+	return nil
+}
+
+func runLocalSecureInput(spec secureinput.SessionSpec, noOpenBrowser bool, onSubmit secureinput.SubmitHandler) (secureinput.SubmitResult, error) {
+	interrupted, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	return runSecureInputFunc(interrupted, spec, secureReadyPrinter(noOpenBrowser), onSubmit)
 }
 
 func validateVaultCategory(category string) error {
@@ -133,6 +162,11 @@ func validateVaultMetadataText(flagName, value string, maxRunes int) error {
 }
 
 func readBoundedSecretStdin(r io.Reader, maxBytes int) (string, error) {
+	if f, ok := r.(*os.File); ok {
+		if fi, statErr := f.Stat(); statErr == nil && fi.Mode()&os.ModeCharDevice != 0 {
+			fmt.Fprintln(os.Stderr, "Reading secret value from stdin (type or paste value, then press Ctrl+D / EOF)...")
+		}
+	}
 	raw, err := io.ReadAll(io.LimitReader(r, int64(maxBytes)+3))
 	if err != nil {
 		return "", fmt.Errorf("read secret from stdin: %w", err)
@@ -209,7 +243,7 @@ func newAgentVaultListCmd() *cobra.Command {
 				VaultScope: scope,
 				Category:   category,
 				ScopeType:  scopeType,
-				ProviderID: strings.TrimSpace(providerID),
+				ProviderID: strings.ToLower(strings.TrimSpace(providerID)),
 				Limit:      &pageLimit,
 				After:      curAfter,
 			})
@@ -220,6 +254,9 @@ func newAgentVaultListCmd() *cobra.Command {
 			nextAfter = res.NextAfter
 			if !all || nextAfter == "" {
 				break
+			}
+			if nextAfter == curAfter {
+				return fmt.Errorf("vault list pagination cursor did not advance (%s)", nextAfter)
 			}
 			curAfter = nextAfter
 		}
@@ -329,6 +366,9 @@ func newAgentVaultCreateCmd() *cobra.Command {
 		if stdinUsername != "" && inputMode != "stdin" {
 			return fmt.Errorf("--username is only used with --input stdin; web mode collects username on the secure page")
 		}
+		if stdinUsername != "" && kind != api.VaultKindAccountPassword {
+			return fmt.Errorf("--username is only valid with --kind account_password")
+		}
 		if timeout <= 0 {
 			return fmt.Errorf("--timeout must be positive")
 		}
@@ -344,11 +384,12 @@ func newAgentVaultCreateCmd() *cobra.Command {
 		if err != nil {
 			return err
 		}
+		normProvider := strings.ToLower(strings.TrimSpace(providerID))
 		baseReq := api.VaultCreateRequest{
 			VaultScope:    scope,
 			Category:      category,
 			ScopeType:     scopeType,
-			ProviderID:    strings.TrimSpace(providerID),
+			ProviderID:    normProvider,
 			TargetKey:     strings.TrimSpace(targetKey),
 			ReferenceName: refName,
 			Target:        target,
@@ -371,10 +412,20 @@ func newAgentVaultCreateCmd() *cobra.Command {
 			return renderVaultDetail(created)
 		}
 
-		interrupted, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-		defer stop()
-		ctx, cancel := context.WithTimeout(interrupted, timeout)
-		defer cancel()
+		ctxItems := []secureinput.ContextItem{
+			{Label: "引用名", Value: refName},
+			{Label: "使用目标", Value: target, Mono: true},
+			{Label: "分类 / 类型", Value: fmt.Sprintf("%s · %s", vaultCategoryLabel(category), vaultKindLabel(kind))},
+			{Label: "凭据作用域", Value: vaultCreateScopeDisplay(scopeType, category, scope)},
+			{Label: "定位应用", Value: fmt.Sprintf("%s (%s · #%s)", scope.AppKey, scope.AppRole, scope.AppID), Mono: true},
+		}
+		if normProvider != "" {
+			ctxItems = append(ctxItems, secureinput.ContextItem{Label: "Provider ID", Value: normProvider, Mono: true})
+		}
+		if notice := vaultCrossAppImpactNote(scopeType, category); notice != "" {
+			ctxItems = append(ctxItems, secureinput.ContextItem{Label: "影响范围", Value: notice})
+		}
+		ctxItems = append(ctxItems, secureinput.ContextItem{Label: "服务端", Value: ep.server, Mono: true})
 
 		var created *api.VaultCredentialMetadata
 		spec := secureinput.SessionSpec{
@@ -382,18 +433,12 @@ func newAgentVaultCreateCmd() *cobra.Command {
 			Subtitle:    "在当前设备安全填写凭据内容，提交后直接加密写入 Make 保险箱。",
 			Environment: ep.context,
 			ProdWarning: ep.context == "production" || scope.AppRole == api.RoleProd,
-			Context: []secureinput.ContextItem{
-				{Label: "引用名", Value: refName},
-				{Label: "使用目标", Value: target, Mono: true},
-				{Label: "分类 / 类型", Value: fmt.Sprintf("%s · %s", vaultCategoryLabel(category), vaultKindLabel(kind))},
-				{Label: "目标应用", Value: fmt.Sprintf("%s (%s · #%s)", scope.AppKey, scope.AppRole, scope.AppID), Mono: true},
-				{Label: "服务端", Value: ep.server, Mono: true},
-			},
+			Context:     ctxItems,
 			Fields:      vaultSecureFields(kind),
 			SubmitLabel: "保存至保险箱",
 			Timeout:     timeout,
 		}
-		_, err = runSecureInputFunc(ctx, spec, secureReadyPrinter(noOpenBrowser), func(submitCtx context.Context, values map[string]string) (secureinput.SubmitResult, error) {
+		_, err = runLocalSecureInput(spec, noOpenBrowser, func(submitCtx context.Context, values map[string]string) (secureinput.SubmitResult, error) {
 			req := baseReq
 			req.Credential = vaultCredFromValues(kind, values)
 			meta, callErr := c.CreateVaultCredential(submitCtx, req)
@@ -406,6 +451,8 @@ func newAgentVaultCreateCmd() *cobra.Command {
 				Summary: []secureinput.ContextItem{
 					{Label: "Connection ID", Value: meta.ConnectionID, Mono: true},
 					{Label: "引用名称", Value: meta.ReferenceName},
+					{Label: "实际作用域", Value: firstNonEmpty(meta.ScopeType, "-"), Mono: true},
+					{Label: "Provider ID", Value: firstNonEmpty(meta.ProviderID, "-"), Mono: true},
 					{Label: "目标地址", Value: meta.Target, Mono: true},
 					{Label: "版本", Value: fmt.Sprint(meta.Version), Mono: true},
 				},
@@ -482,11 +529,23 @@ func newAgentVaultReplaceCmd() *cobra.Command {
 		if err != nil {
 			return err
 		}
+		if err := checkVaultReplaceable(current); err != nil {
+			return err
+		}
 		expectedVer := version
 		if expectedVer == 0 {
 			expectedVer = current.Version
+		} else if expectedVer != current.Version {
+			return &api.VaultError{
+				Code:    409,
+				Target:  "Vault.ReplaceCredential",
+				Message: fmt.Sprintf("expected version %d does not match current version %d for %s", expectedVer, current.Version, connID),
+			}
 		}
 		if inputMode == "stdin" {
+			if current.Kind == api.VaultKindSecret && stdinUsername != "" {
+				return fmt.Errorf("credential %s is kind secret; --username is only valid for account_password", connID)
+			}
 			if current.Kind == api.VaultKindAccountPassword && strings.TrimSpace(stdinUsername) == "" {
 				return fmt.Errorf("credential %s is account_password; pass --username with --input stdin", connID)
 			}
@@ -510,30 +569,32 @@ func newAgentVaultReplaceCmd() *cobra.Command {
 			return renderVaultDetail(updated)
 		}
 
-		interrupted, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-		defer stop()
-		ctx, cancel := context.WithTimeout(interrupted, timeout)
-		defer cancel()
+		ctxItems := []secureinput.ContextItem{
+			{Label: "引用名", Value: current.ReferenceName},
+			{Label: "使用目标", Value: current.Target, Mono: true},
+			{Label: "类型 / 当前版本", Value: fmt.Sprintf("%s · v%d", vaultKindLabel(current.Kind), expectedVer)},
+			{Label: "实际作用域", Value: vaultExistingScopeDisplay(current.ScopeType, current.Category, scope)},
+			{Label: "管理方式 / Provider", Value: fmt.Sprintf("%s · %s", firstNonEmpty(current.Lifecycle, api.VaultLifecycleManual), firstNonEmpty(current.ProviderID, "-")), Mono: true},
+			{Label: "Connection ID", Value: current.ConnectionID, Mono: true},
+			{Label: "定位应用", Value: fmt.Sprintf("%s (%s · #%s)", scope.AppKey, scope.AppRole, scope.AppID), Mono: true},
+		}
+		if notice := vaultCrossAppImpactNote(current.ScopeType, current.Category); notice != "" {
+			ctxItems = append(ctxItems, secureinput.ContextItem{Label: "影响范围", Value: notice})
+		}
+		ctxItems = append(ctxItems, secureinput.ContextItem{Label: "服务端", Value: ep.server, Mono: true})
 
 		var replaced *api.VaultCredentialMetadata
 		spec := secureinput.SessionSpec{
 			Title:       "轮换保险箱凭据",
-			Subtitle:    "基于当前版本号乐观锁替换为新密值，既有连接 ID 与 Agent 引用保持不变。",
+			Subtitle:    "基于当前版本号乐观锁替换为新密值并保留既有 Connection ID（仅适用于手动管理凭据）。",
 			Environment: ep.context,
 			ProdWarning: ep.context == "production" || scope.AppRole == api.RoleProd,
-			Context: []secureinput.ContextItem{
-				{Label: "引用名", Value: current.ReferenceName},
-				{Label: "使用目标", Value: current.Target, Mono: true},
-				{Label: "类型 / 当前版本", Value: fmt.Sprintf("%s · v%d", vaultKindLabel(current.Kind), expectedVer)},
-				{Label: "Connection ID", Value: current.ConnectionID, Mono: true},
-				{Label: "目标应用", Value: fmt.Sprintf("%s (%s · #%s)", scope.AppKey, scope.AppRole, scope.AppID), Mono: true},
-				{Label: "服务端", Value: ep.server, Mono: true},
-			},
+			Context:     ctxItems,
 			Fields:      vaultSecureFields(current.Kind),
 			SubmitLabel: "确认轮换密值",
 			Timeout:     timeout,
 		}
-		_, err = runSecureInputFunc(ctx, spec, secureReadyPrinter(noOpenBrowser), func(submitCtx context.Context, values map[string]string) (secureinput.SubmitResult, error) {
+		_, err = runLocalSecureInput(spec, noOpenBrowser, func(submitCtx context.Context, values map[string]string) (secureinput.SubmitResult, error) {
 			meta, callErr := c.ReplaceVaultCredential(submitCtx, api.VaultReplaceRequest{
 				VaultScope:   scope,
 				Category:     category,
@@ -550,6 +611,7 @@ func newAgentVaultReplaceCmd() *cobra.Command {
 				Summary: []secureinput.ContextItem{
 					{Label: "Connection ID", Value: meta.ConnectionID, Mono: true},
 					{Label: "引用名称", Value: meta.ReferenceName},
+					{Label: "实际作用域", Value: firstNonEmpty(meta.ScopeType, "-"), Mono: true},
 					{Label: "新版本", Value: fmt.Sprint(meta.Version), Mono: true},
 				},
 			}, nil
@@ -597,12 +659,26 @@ func newAgentVaultDeleteCmd() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		meta, err := c.GetVaultCredential(context.Background(), scope, category, connID)
-		if err != nil {
-			return err
-		}
+		var meta *api.VaultCredentialMetadata
 		if !yes {
-			desc := fmt.Sprintf("vault %s credential %q (%s) from app %q", category, meta.ReferenceName, connID, scope.AppKey)
+			var getErr error
+			meta, getErr = c.GetVaultCredential(context.Background(), scope, category, connID)
+			if getErr != nil && !errors.Is(getErr, api.ErrNotFound) {
+				return getErr
+			}
+			var desc string
+			if meta != nil {
+				desc = fmt.Sprintf("vault %s credential %q (%s, scope=%s, provider=%s, lifecycle=%s) via app %q",
+					category, meta.ReferenceName, connID,
+					firstNonEmpty(meta.ScopeType, "-"), firstNonEmpty(meta.ProviderID, "-"), firstNonEmpty(meta.Lifecycle, api.VaultLifecycleManual),
+					scope.AppKey)
+				if notice := vaultCrossAppImpactNote(meta.ScopeType, meta.Category); notice != "" {
+					desc += " [" + notice + "]"
+				}
+			} else {
+				// 后端删除会先下线记录再清理存储；若上次清理返回 503，活动 GET 返回 404，需允许按 ID 重试清理。
+				desc = fmt.Sprintf("vault %s credential %s (not in active records; may retry pending cleanup) via app %q", category, connID, scope.AppKey)
+			}
 			if err := confirmVaultDeleteFunc(connID, desc); err != nil {
 				return err
 			}
@@ -611,9 +687,18 @@ func newAgentVaultDeleteCmd() *cobra.Command {
 			return err
 		}
 		if s.json() {
-			return writeJSON(map[string]any{"connectionId": connID, "appKey": scope.AppKey, "category": category, "deleted": true})
+			out := map[string]any{"connectionId": connID, "appKey": scope.AppKey, "category": category, "deleted": true}
+			if meta != nil && meta.ScopeType != "" {
+				out["scopeType"] = meta.ScopeType
+			}
+			return writeJSON(out)
 		}
-		fmt.Printf("Vault credential '%s' (%s) deleted successfully from app '%s'\n", connID, meta.ReferenceName, scope.AppKey)
+		if meta != nil {
+			fmt.Printf("Vault credential '%s' (%s, scope=%s) deleted successfully (via app '%s')\n",
+				connID, meta.ReferenceName, firstNonEmpty(meta.ScopeType, "-"), scope.AppKey)
+			return nil
+		}
+		fmt.Printf("Vault credential '%s' deleted successfully (via app '%s')\n", connID, scope.AppKey)
 		return nil
 	}
 	return cmd
@@ -647,12 +732,13 @@ func newAgentVaultMyAuthCmd() *cobra.Command {
 					return err
 				}
 			}
+			notifyAgentValidated()
 			c, err := newClientFromProfile()
 			if err != nil {
 				return err
 			}
 			pageLimit := limit
-			res, err := c.ListMyVaultAuthorizations(context.Background(), strings.TrimSpace(providerID), &pageLimit, after)
+			res, err := c.ListMyVaultAuthorizations(context.Background(), strings.ToLower(strings.TrimSpace(providerID)), &pageLimit, after)
 			if err != nil {
 				return err
 			}
@@ -682,6 +768,7 @@ func newAgentVaultMyAuthCmd() *cobra.Command {
 			if err := validateVaultConnectionID(connID); err != nil {
 				return err
 			}
+			notifyAgentValidated()
 			if !revokeYes {
 				if err := confirmVaultDeleteFunc(connID, fmt.Sprintf("personal authorization %q", connID)); err != nil {
 					return err
@@ -722,6 +809,49 @@ func vaultKindLabel(kind string) string {
 		return "账号与密码"
 	}
 	return "API 密钥 / Token"
+}
+
+func vaultCreateScopeDisplay(scopeType, category string, appScope api.VaultScope) string {
+	switch scopeType {
+	case api.VaultScopeTypeAppShared:
+		return fmt.Sprintf("APP_SHARED（当前应用族 %s 环境）", appScope.AppRole)
+	case api.VaultScopeTypeTenantShared:
+		return "TENANT_SHARED（租户级共享，跨应用/环境生效）"
+	case api.VaultScopeTypeUserPersonal:
+		return "USER_PERSONAL（当前用户租户内个人授权）"
+	default:
+		if category == api.VaultCategoryPersonal {
+			return "USER_PERSONAL（服务端默认：当前用户租户内个人授权）"
+		}
+		return "由服务端推导（默认 APP_SHARED，特定隧道/provider 可能推导为 TENANT_SHARED）"
+	}
+}
+
+func vaultExistingScopeDisplay(scopeType, category string, appScope api.VaultScope) string {
+	switch scopeType {
+	case api.VaultScopeTypeAppShared:
+		return fmt.Sprintf("APP_SHARED（当前应用族 %s 环境）", appScope.AppRole)
+	case api.VaultScopeTypeTenantShared:
+		return "TENANT_SHARED（租户级共享，跨应用与 Beta/Prod 生效）"
+	case api.VaultScopeTypeUserPersonal:
+		return "USER_PERSONAL（当前用户租户内跨应用个人授权）"
+	default:
+		if category == api.VaultCategoryPersonal {
+			return "USER_PERSONAL"
+		}
+		return firstNonEmpty(scopeType, "APP_SHARED")
+	}
+}
+
+func vaultCrossAppImpactNote(scopeType, category string) string {
+	switch {
+	case scopeType == api.VaultScopeTypeTenantShared:
+		return "跨应用与跨 Beta/Prod 环境共享，变更会影响整个租户内的引用方"
+	case scopeType == api.VaultScopeTypeUserPersonal || category == api.VaultCategoryPersonal:
+		return "属于当前用户在整个租户内的个人授权，跨应用生效"
+	default:
+		return ""
+	}
 }
 
 func vaultSecureFields(kind string) []secureinput.FieldSpec {

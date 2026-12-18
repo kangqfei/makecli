@@ -106,6 +106,9 @@ func bindingCommand(verb string) *cobra.Command {
 		if verb == "enable" || verb == "disable" {
 			p.Enabled = boolPtr(verb == "enable")
 		}
+		if err := validatePluginVersionFlag(cmd, "version", version); err != nil {
+			return err
+		}
 		if version != 0 {
 			p.PluginVersion = &version
 		}

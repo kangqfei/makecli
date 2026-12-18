@@ -33,6 +33,11 @@ type waveTransport func(*http.Request) (*http.Response, error)
 func (f waveTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 func runWave(t *testing.T, reply func(waveRequest) any, args ...string) (string, error) {
 	t.Helper()
+	return runWaveWithStdin(t, nil, reply, args...)
+}
+
+func runWaveWithStdin(t *testing.T, stdin io.Reader, reply func(waveRequest) any, args ...string) (string, error) {
+	t.Helper()
 	agentCreateTestRoot(t, "https://example.invalid")
 	prev := http.DefaultTransport
 	defer func() { http.DefaultTransport = prev }()
@@ -57,6 +62,9 @@ func runWave(t *testing.T, reply func(waveRequest) any, args ...string) (string,
 	})
 	cmd := newAgentCmd()
 	cmd.SilenceErrors = true
+	if stdin != nil {
+		cmd.SetIn(stdin)
+	}
 	cmd.SetArgs(args)
 	var err error
 	out := captureStdout(t, func() { err = cmd.Execute() })
