@@ -176,7 +176,7 @@ func (o *automationOptions) execute(cmd *cobra.Command, op string, args []string
 	if (op == "list" || op == "runs") && (o.page < 1 || o.size < 1 || o.size > 100) {
 		return fmt.Errorf("page must be positive and size must be 1–100")
 	}
-	appKey, err := (appVariableOptions{appKey: o.app}).resolveAppKey()
+	appKey, err := appKeyFromFlagOrManifest(o.app)
 	if err != nil {
 		return err
 	}

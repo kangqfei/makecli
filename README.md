@@ -502,6 +502,26 @@ makecli app deploy --wait --timeout 8m
 
 ---
 
+### 重新构建
+
+`makecli app redeploy` 对应控制台的「重新构建」。它直接使用目标环境最近一次构建的代码，即使上次构建失败。该提交可能与当前线上版本不同。命令不推送本地代码，也不会额外调用 Beta 配置应用接口。
+
+```bash
+makecli app redeploy                                     # 当前项目的 Beta
+makecli app redeploy --app myapp --wait                   # 指定应用，等待 Beta 就绪
+makecli app redeploy --app myapp --appRole prod --wait    # 立即重建 Prod，无确认提示
+makecli app redeploy --status --output json               # 只读查询当前项目 Beta 最新任务
+makecli app redeploy --status --wait --timeout 10m        # 等待查询时选中的任务
+```
+
+`--app` 优先，未指定时读取 `apps/dsl/app.yaml`。应用角色默认 `beta`，显式传 `--appRole prod` 才操作 Prod。无需本地 Git 仓库。每次发起都会创建新任务。
+
+- 不带 `--wait` 时，成功表示拿到创建回执或状态快照。JSON 的 `status` 是构建状态。
+- `--wait` 默认等待 5 分钟，构建成功且同一任务、同一提交的部署为 Ready 时退出 0。构建失败、取消或部署失败退出 2。其他错误退出 1。
+- 超时退出 124，已取得的任务回执会保留。用相同应用、角色、后端和凭证执行 `--status`，核对 `buildTaskId`。其他人可能已经发起更新的构建。
+
+---
+
 ### 自动化
 
 自动化规则让应用在指定时间或数据发生变更时，按设定的条件执行动作，例如发送 HTTP 请求或飞书消息。
