@@ -1,5 +1,12 @@
 //go:build darwin || linux
 
+/**
+ * [INPUT]: os.Root、unix.Renameat 和平台交换原语
+ * [OUTPUT]: 同级空目录原子替换、目录交换与恢复
+ * [POS]: cmd 模块中 Skill 拉取的 Unix 目录操作
+ * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
+ */
+
 package cmd
 
 import (
@@ -11,10 +18,21 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// replaceEmptySkillDirAt 在 Unix 上直接使用具有原子空目录替换语义的 parentRoot.Rename（POSIX renameat），
-// 由内核原语在单次系统调用中拒绝非空目标，无需先交换暴露再回滚。
+// macOS 上 os.Root.Rename 替换空目录可能返回 EEXIST。限定为同级目录名后，
+// 直接用 renameat 让内核在替换时原子拒绝非空目标。
 func replaceEmptySkillDirAt(parentRoot *os.Root, stageName, destName string, _ os.FileInfo) error {
-	if err := parentRoot.Rename(stageName, destName); err != nil {
+	for _, name := range []string{stageName, destName} {
+		if name == "." || !filepath.IsLocal(name) || filepath.Base(name) != name {
+			return os.ErrInvalid
+		}
+	}
+	parent, err := parentRoot.Open(".")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = parent.Close() }()
+	fd := int(parent.Fd())
+	if err := unix.Renameat(fd, stageName, fd, destName); err != nil {
 		if errors.Is(err, unix.ENOTEMPTY) || errors.Is(err, unix.EEXIST) {
 			return fmt.Errorf("destination no longer empty: %w", err)
 		}

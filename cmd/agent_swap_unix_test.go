@@ -1,5 +1,12 @@
 //go:build darwin || linux
 
+/**
+ * [INPUT]: 临时目录、目录替换函数和模拟交换错误
+ * [OUTPUT]: 验证路径限制及交换失败时的降级条件
+ * [POS]: cmd 模块中 Skill 拉取的 Unix 目录操作测试
+ * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
+ */
+
 package cmd
 
 import (
@@ -115,5 +122,21 @@ func TestFinalizeExchangedSkillDirRestorePrimitiveErrorNeverFallsBackToRemoveAll
 				t.Fatalf("original CWD directory file lost on restore failure: %q %v", got, rerr)
 			}
 		})
+	}
+}
+
+func TestReplaceEmptySkillDirAtRequiresSiblingNames(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	for _, name := range []string{"", ".", "..", "../outside", "/absolute", "nested/dir"} {
+		if err := replaceEmptySkillDirAt(root, "stage", name, nil); !errors.Is(err, os.ErrInvalid) {
+			t.Errorf("destination %q: %v", name, err)
+		}
+		if err := replaceEmptySkillDirAt(root, name, "dest", nil); !errors.Is(err, os.ErrInvalid) {
+			t.Errorf("source %q: %v", name, err)
+		}
 	}
 }
