@@ -151,6 +151,27 @@ func TestFeishuRegistrationFlowAndRedaction(t *testing.T) {
 	if err != nil || !upd.SyncedToFeishu {
 		t.Fatalf("UpdateFeishuCredentials failed: res=%+v err=%v", upd, err)
 	}
+
+	// m-04: Reject missing required syncedToFeishu field while accepting explicit syncedToFeishu=false.
+	cEmpty := New("https://example.invalid/api/make", "tok", WithAppRole(RoleBeta))
+	cEmpty.httpClient.Transport = agentTransport(func(_ *http.Request) (*http.Response, error) {
+		return testResponse(200, `{"code":200,"msg":"ok","data":{}}`), nil
+	})
+	if _, err := cEmpty.UpdateFeishuCredentials(ctx, FeishuCredentialsUpdateRequest{
+		AppKey: "demo_beta_", AgentKey: "bot1", AppSecret: "sec",
+	}); err == nil || !strings.Contains(err.Error(), "syncedToFeishu") {
+		t.Fatalf("expected missing syncedToFeishu error, got: %v", err)
+	}
+	cFalse := New("https://example.invalid/api/make", "tok", WithAppRole(RoleBeta))
+	cFalse.httpClient.Transport = agentTransport(func(_ *http.Request) (*http.Response, error) {
+		return testResponse(200, `{"code":200,"msg":"ok","data":{"syncedToFeishu":false,"syncWarning":"skipped"}}`), nil
+	})
+	updFalse, err := cFalse.UpdateFeishuCredentials(ctx, FeishuCredentialsUpdateRequest{
+		AppKey: "demo_beta_", AgentKey: "bot1", AppSecret: "sec",
+	})
+	if err != nil || updFalse.SyncedToFeishu || updFalse.SyncWarning != "skipped" {
+		t.Fatalf("expected explicit syncedToFeishu=false accepted, got res=%+v err=%v", updFalse, err)
+	}
 }
 
 // TestFeishuContractSchemas validates all 4 Feishu registration/sync/credential requests and responses

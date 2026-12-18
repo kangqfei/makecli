@@ -40,6 +40,10 @@
 - **三轮复审边界收口**：
   - `feishu register` / `config` / `credential` 新增 `validateExplicitScopeFlags`，传入 `--member-ids`、`--department-ids` 或 `--include-subdepartments` 时强制显式指定 `--availability partial`，彻底消除 `--replace` 搭配 partial 附属参数时默认落回 `availability=all` 的扩权风险；`--replace --with-agent-token` 支持在省略 `--invocation-mode` 时继承已有 `fixed_agent_member` 模式并在非固定身份绑定上前拦截。
   - `internal/secureinput/session.go` 将 `http.Server.WriteTimeout` 调整为 `45s` 并为 `onSubmit` 注入 `35s` 上限（严格高于远端 30s HTTP 超时），保证远端超时后有充足写回窗口向浏览器输出 `504 submit_outcome_unknown`；同时收敛 `Run` 的 `doneCh` 分支确保会话中止在途错误稳定保留 `ErrCancelled`/`ErrTimedOut`；`page.go` 在提交断连（`catch`）时立即清理计时器、清空已显露明文密码、恢复 `type="password"` 并关闭页面防二次提交。
+- **四轮全量复审安全与边界收口**：
+  - `internal/secureinput/page.go` 移除 `resp.json().catch(() => ({}))` 吞错，仅允许显式 `422 validation_error` 保留输入重试；响应正文中断、截断 JSON 或其他异常响应一律立即清屏、恢复密码遮罩、停表并锁死表单。
+  - `internal/secureinput/session.go` + `page.go` 强化无脚本安全降级：CSP `form-action` 收紧为 `'none'`、表单显式 `method="post"`、`<input>` 移除 HTML `name` 改为 `data-field` 且控件默认 `disabled` 配合 `<noscript>` 提示，仅在 JS 注册拦截器后开放交互；`isAmbiguousSubmitError` 细化区分建连前 `dial` 失败与发包后 `ECONNRESET`/`EPIPE`/读写入中断，并统一 `failOrReopen` 在状态锁内判别 `runCtx.Err()` 消除校验失败与取消交错竞态。
+  - `cmd/agent_vault.go` 拒绝 `--input stdin` 在开启回显的真实交互 TTY 中直接录入密值，明确引导使用管道/重定向或默认 `127.0.0.1` 安全输入页；`cmd/agent_channel_feishu.go`、`cmd/agent_channel.go` 与 `internal/api/agent_feishu.go` 同步收口配置范围提示顺序、重复飞书绑定错误区分及 `UpdateFeishuCredentials` `syncedToFeishu` 必填字段校验。
 
 ## 验证范围
 

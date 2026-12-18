@@ -129,12 +129,25 @@ func newAgentChannelCmd() *cobra.Command {
 					if err != nil {
 						return err
 					}
-					b, err := uniqueBinding(current, "channel_"+name)
-					if err != nil {
-						if name == "feishu" {
+					var b *api.AgentPlugin
+					if name == "feishu" {
+						bindings, bErr := inspectFeishuBindings(current)
+						if bErr != nil {
+							return bErr
+						}
+						if len(bindings) == 0 {
 							return fmt.Errorf("no channel_feishu binding found; run `makecli agent channel feishu register %s` first", args[0])
 						}
-						return err
+						if len(bindings) > 1 {
+							return fmt.Errorf("agent %q has %d channel_feishu bindings; clean up duplicate bindings before toggling", args[0], len(bindings))
+						}
+						b = bindings[0]
+					} else {
+						var bErr error
+						b, bErr = uniqueBinding(current, "channel_"+name)
+						if bErr != nil {
+							return bErr
+						}
 					}
 					t.BindingID = b.ID
 					if err := guardRevision(&mutation, current); err != nil {

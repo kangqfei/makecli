@@ -185,11 +185,28 @@ func (c *Client) SyncFeishuProvision(ctx context.Context, req FeishuProvisionSyn
 	return agentCallContext[FeishuProvisionSyncResponse](ctx, c, req.AppKey, feishuRegistrationProvisionPath, "CreateResource", req)
 }
 
+type feishuCredentialsUpdateWire struct {
+	SyncedToFeishu     *bool  `json:"syncedToFeishu"`
+	SyncWarning        string `json:"syncWarning,omitempty"`
+	FeishuPublishState string `json:"feishuPublishState,omitempty"`
+	UnauditVersionID   string `json:"unauditVersionId,omitempty"`
+	Agent              *Agent `json:"agent,omitempty"`
+}
+
 // UpdateFeishuCredentials 受控更新已绑定飞书应用的密钥并按需同步飞书后台。
 func (c *Client) UpdateFeishuCredentials(ctx context.Context, req FeishuCredentialsUpdateRequest) (*FeishuCredentialsUpdateResponse, error) {
-	res, err := agentCallContext[FeishuCredentialsUpdateResponse](ctx, c, req.AppKey, feishuRegistrationCredentialPath, "UpdateResource", req)
+	wire, err := agentCallContext[feishuCredentialsUpdateWire](ctx, c, req.AppKey, feishuRegistrationCredentialPath, "UpdateResource", req)
 	if err != nil {
 		return nil, redactSecretsFromErr(err, req.AppSecret, req.EncryptKey, req.VerificationToken, req.AgentToken)
 	}
-	return res, nil
+	if wire.SyncedToFeishu == nil {
+		return nil, fmt.Errorf("飞书凭据更新响应缺少 syncedToFeishu")
+	}
+	return &FeishuCredentialsUpdateResponse{
+		SyncedToFeishu:     *wire.SyncedToFeishu,
+		SyncWarning:        wire.SyncWarning,
+		FeishuPublishState: wire.FeishuPublishState,
+		UnauditVersionID:   wire.UnauditVersionID,
+		Agent:              wire.Agent,
+	}, nil
 }

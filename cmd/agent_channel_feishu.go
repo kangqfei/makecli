@@ -898,11 +898,11 @@ func newAgentChannelFeishuConfigCmd() *cobra.Command {
 			return fmt.Errorf("specify at least one setting to update (--availability, --capture-mode, --invocation-mode, or --enabled)")
 		}
 		if hasScopeChange {
-			if !changed("availability") {
-				return fmt.Errorf("specify --availability all|partial when changing availability scope")
-			}
 			if err := validateExplicitScopeFlags(cmd, availability); err != nil {
 				return err
+			}
+			if !changed("availability") {
+				return fmt.Errorf("specify --availability all|partial when changing availability scope")
 			}
 			var err error
 			preparedScope, err = buildAvailabilityScope(availability, memberIDs, departmentIDs, includeSub)

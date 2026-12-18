@@ -850,7 +850,13 @@ const formPageHTML = `<!DOCTYPE html>
           <span id="err-text"></span>
         </div>
 
-        <form id="secret-form" autocomplete="off" novalidate>
+        <noscript>
+          <div class="notice error show" role="alert">
+            <span>本页面需要启用 JavaScript 以通过同源安全通道提交密值；脚本未加载时表单保持禁用，请启用脚本或返回终端改用管道 --input stdin。</span>
+          </div>
+        </noscript>
+
+        <form id="secret-form" method="post" autocomplete="off" novalidate>
           {{range .Spec.Fields}}
           <div class="field" data-field-wrap="{{.Name}}">
             <div class="field-head">
@@ -860,7 +866,6 @@ const formPageHTML = `<!DOCTYPE html>
             <div class="input-wrap">
               <input
                 id="f-{{.Name}}"
-                name="{{.Name}}"
                 type="{{if .Secret}}password{{else}}text{{end}}"
                 class="{{if not .Secret}}plain{{end}}"
                 placeholder="{{.Placeholder}}"
@@ -868,6 +873,8 @@ const formPageHTML = `<!DOCTYPE html>
                 autocapitalize="off"
                 autocorrect="off"
                 spellcheck="false"
+                disabled
+                data-field="{{.Name}}"
                 data-label="{{.Label}}"
                 data-secret="{{if .Secret}}1{{else}}0{{end}}"
                 data-required="{{if .Required}}1{{else}}0{{end}}"
@@ -875,7 +882,7 @@ const formPageHTML = `<!DOCTYPE html>
                 data-maxrunes="{{.MaxRunes}}"
               >
               {{if .Secret}}
-              <button type="button" class="eye-btn" id="eye-{{.Name}}" data-toggle="{{.Name}}" tabindex="-1" aria-label="显示输入内容" title="显示">
+              <button type="button" class="eye-btn" id="eye-{{.Name}}" data-toggle="{{.Name}}" tabindex="-1" aria-label="显示输入内容" title="显示" disabled>
                 <svg class="icon-eye-off" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
                   <path d="M2.2 2.2 13.8 13.8" stroke-linecap="round"/>
                   <path d="M6.6 6.7a1.9 1.9 0 0 0 2.7 2.7" stroke-linecap="round"/>
@@ -896,8 +903,8 @@ const formPageHTML = `<!DOCTYPE html>
           <div class="actions">
             <span class="shortcut-hint">按 Enter 或点击右侧按钮提交</span>
             <div class="action-group">
-              <button type="button" id="cancel-btn" class="btn btn-default">取消</button>
-              <button type="submit" id="submit-btn" class="btn btn-primary">
+              <button type="button" id="cancel-btn" class="btn btn-default" disabled>取消</button>
+              <button type="submit" id="submit-btn" class="btn btn-primary" disabled>
                 <span class="spinner hidden" id="submit-spinner" aria-hidden="true"></span>
                 <span id="submit-label">{{.Spec.SubmitLabel}}</span>
               </button>
@@ -961,20 +968,25 @@ const formPageHTML = `<!DOCTYPE html>
   const resultMsg = document.getElementById("result-msg");
   const resultSummaryWrap = document.getElementById("result-summary-wrap");
   const resultSummary = document.getElementById("result-summary");
-  const inputs = Array.from(form.querySelectorAll("input[name]"));
+  const inputs = Array.from(form.querySelectorAll("input[data-field]"));
   const origSubmitText = submitLabel.textContent;
+
+  function fieldKey(el) {
+    return el.dataset.field || "";
+  }
 
   // 对多行粘贴内容（如私钥）保留原始值，避免 <input type="password"> 丢弃换行；
   // 同时记录每个字段的显隐状态，确保离开多行状态时准确恢复原始类型与显隐按钮。
   const rawValues = new Map();
   const revealedState = new Map();
   for (const el of inputs) {
-    rawValues.set(el.name, "");
-    revealedState.set(el.name, false);
+    const key = fieldKey(el);
+    rawValues.set(key, "");
+    revealedState.set(key, false);
   }
 
   function getFieldValue(el) {
-    return rawValues.get(el.name) || "";
+    return rawValues.get(fieldKey(el)) || "";
   }
 
   function stripEdgeLineBreaks(val) {
@@ -982,10 +994,11 @@ const formPageHTML = `<!DOCTYPE html>
   }
 
   function syncEyeButton(el) {
+    const key = fieldKey(el);
     const isSecret = el.dataset.secret === "1";
-    const shown = isSecret && Boolean(revealedState.get(el.name));
+    const shown = isSecret && Boolean(revealedState.get(key));
     el.type = isSecret ? (shown ? "text" : "password") : "text";
-    const eye = document.getElementById("eye-" + el.name);
+    const eye = document.getElementById("eye-" + key);
     if (!eye) return;
     eye.setAttribute("aria-label", shown ? "隐藏输入内容" : "显示输入内容");
     eye.setAttribute("title", shown ? "隐藏" : "显示");
@@ -1005,15 +1018,16 @@ const formPageHTML = `<!DOCTYPE html>
   }
   function clearInputs() {
     for (const el of inputs) {
-      rawValues.set(el.name, "");
-      revealedState.set(el.name, false);
+      const key = fieldKey(el);
+      rawValues.set(key, "");
+      revealedState.set(key, false);
       el.value = "";
       el.readOnly = false;
       el.classList.remove("multiline-locked");
       syncEyeButton(el);
-      const eye = document.getElementById("eye-" + el.name);
+      const eye = document.getElementById("eye-" + key);
       if (eye) { eye.classList.remove("hidden-eye"); }
-      const assist = document.getElementById("assist-" + el.name);
+      const assist = document.getElementById("assist-" + key);
       if (assist) { assist.textContent = ""; assist.classList.remove("show"); }
       updateCounter(el);
     }
@@ -1024,7 +1038,7 @@ const formPageHTML = `<!DOCTYPE html>
     for (const el of inputs) { el.disabled = disabled; }
     for (const btn of form.querySelectorAll("button[data-toggle]")) { btn.disabled = disabled; }
     for (const el of inputs) {
-      const assist = document.getElementById("assist-" + el.name);
+      const assist = document.getElementById("assist-" + fieldKey(el));
       if (assist && Array.isArray(assist.children)) {
         for (const child of assist.children) {
           if (child.tagName === "BUTTON") { child.disabled = disabled; }
@@ -1051,7 +1065,7 @@ const formPageHTML = `<!DOCTYPE html>
     const val = getFieldValue(el);
     const maxB = Number(el.dataset.maxbytes || "0");
     const maxR = Number(el.dataset.maxrunes || "0");
-    const cnt = document.getElementById("cnt-" + el.name);
+    const cnt = document.getElementById("cnt-" + fieldKey(el));
     let ok = true;
     if (maxB > 0) {
       const n = encoder.encode(val).length;
@@ -1076,14 +1090,15 @@ const formPageHTML = `<!DOCTYPE html>
   }
 
   function syncFieldUI(el) {
+    const key = fieldKey(el);
     const val = getFieldValue(el);
     const isMultiline = LINE_BREAK.test(val);
     const noEdgeBreaks = stripEdgeLineBreaks(val);
     const edgeBreakOnly = isMultiline && noEdgeBreaks.length > 0 && !LINE_BREAK.test(noEdgeBreaks);
     const trimmed = val.trim();
     const hasEdgeWhitespace = !isMultiline && Boolean(trimmed) && trimmed !== val;
-    const eye = document.getElementById("eye-" + el.name);
-    const assist = document.getElementById("assist-" + el.name);
+    const eye = document.getElementById("eye-" + key);
+    const assist = document.getElementById("assist-" + key);
 
     if (isMultiline) {
       el.type = "password";
@@ -1116,7 +1131,7 @@ const formPageHTML = `<!DOCTYPE html>
           trimBreaksBtn.disabled = submitting || closed;
           trimBreaksBtn.addEventListener("click", () => {
             if (submitting || closed) return;
-            rawValues.set(el.name, noEdgeBreaks);
+            rawValues.set(key, noEdgeBreaks);
             syncFieldUI(el);
             el.focus();
           });
@@ -1129,7 +1144,7 @@ const formPageHTML = `<!DOCTYPE html>
             trimAllBtn.disabled = submitting || closed;
             trimAllBtn.addEventListener("click", () => {
               if (submitting || closed) return;
-              rawValues.set(el.name, trimmed);
+              rawValues.set(key, trimmed);
               syncFieldUI(el);
               el.focus();
             });
@@ -1143,7 +1158,7 @@ const formPageHTML = `<!DOCTYPE html>
         clrBtn.disabled = submitting || closed;
         clrBtn.addEventListener("click", () => {
           if (submitting || closed) return;
-          rawValues.set(el.name, "");
+          rawValues.set(key, "");
           syncFieldUI(el);
           el.focus();
         });
@@ -1159,7 +1174,7 @@ const formPageHTML = `<!DOCTYPE html>
         trimBtn.disabled = submitting || closed;
         trimBtn.addEventListener("click", () => {
           if (submitting || closed) return;
-          rawValues.set(el.name, trimmed);
+          rawValues.set(key, trimmed);
           syncFieldUI(el);
           el.focus();
         });
@@ -1174,10 +1189,11 @@ const formPageHTML = `<!DOCTYPE html>
   }
 
   for (const el of inputs) {
+    const key = fieldKey(el);
     el.addEventListener("input", () => {
       clearError();
       if (!el.readOnly) {
-        rawValues.set(el.name, el.value);
+        rawValues.set(key, el.value);
         syncFieldUI(el);
       }
     });
@@ -1190,11 +1206,11 @@ const formPageHTML = `<!DOCTYPE html>
       ev.preventDefault();
       clearError();
       if (curMulti) {
-        rawValues.set(el.name, text);
+        rawValues.set(key, text);
       } else {
         const start = el.selectionStart ?? cur.length;
         const end = el.selectionEnd ?? start;
-        rawValues.set(el.name, cur.slice(0, start) + text + cur.slice(end));
+        rawValues.set(key, cur.slice(0, start) + text + cur.slice(end));
       }
       syncFieldUI(el);
     });
@@ -1336,7 +1352,7 @@ const formPageHTML = `<!DOCTYPE html>
         return;
       }
       if (val !== "") {
-        values[el.name] = val;
+        values[fieldKey(el)] = val;
         filled++;
       }
     }
@@ -1352,8 +1368,24 @@ const formPageHTML = `<!DOCTYPE html>
         headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
         body: JSON.stringify({ values })
       });
-      const data = await resp.json().catch(() => ({}));
-      if (resp.ok && data.ok) {
+      let data;
+      try {
+        data = await resp.json();
+      } catch (_) {
+        clearInterval(timer);
+        clearInputs();
+        setClosedState();
+        showError("读取本机 CLI 响应时连接中断或响应不完整，远端是否已写入未知；页面已清除输入并关闭，请返回终端核对最终状态后再决定是否重试。");
+        return;
+      }
+      if (!data || typeof data !== "object") {
+        clearInterval(timer);
+        clearInputs();
+        setClosedState();
+        showError("本机 CLI 响应格式无效，远端是否已写入未知；页面已清除输入并关闭，请返回终端核对最终状态后再决定是否重试。");
+        return;
+      }
+      if (resp.ok && data.ok === true) {
         clearInterval(timer);
         setSubmitting(false);
         const r = data.result || {};
@@ -1365,16 +1397,16 @@ const formPageHTML = `<!DOCTYPE html>
         );
         return;
       }
-      if (resp.status === 410 || resp.status === 504 || data.code === "submit_failed" || data.code === "submit_outcome_unknown" || data.code === "session_expired" || data.code === "session_closed" || data.code === "max_attempts_exceeded") {
-        clearInterval(timer);
-        clearInputs();
-        setClosedState();
-        showError(data.message || "会话已结束，请返回终端查看脱敏错误信息。");
+      if (resp.status === 422 && data.code === "validation_error") {
+        showError(data.message || "提交未通过校验，请检查后重试。");
+        submitLabel.textContent = origSubmitText;
+        setSubmitting(false);
         return;
       }
-      showError(data.message || "提交未通过校验，请检查后重试。");
-      submitLabel.textContent = origSubmitText;
-      setSubmitting(false);
+      clearInterval(timer);
+      clearInputs();
+      setClosedState();
+      showError(data.message || "会话已结束或提交结果未知，请返回终端核对最终状态。");
     } catch (_) {
       clearInterval(timer);
       clearInputs();
@@ -1383,7 +1415,11 @@ const formPageHTML = `<!DOCTYPE html>
     }
   });
 
-  if (inputs.length > 0) { inputs[0].focus(); }
+  // 仅在提交监听器和安全控制全部就绪且会话未关闭后开放表单交互。
+  if (!closed) {
+    setInteractiveDisabled(false);
+    if (inputs.length > 0) { inputs[0].focus(); }
+  }
 })();
 </script>
 </body>

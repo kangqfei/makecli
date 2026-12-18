@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -100,10 +101,13 @@ func TestRunSecurityHeadersAndSuccessfulSubmit(t *testing.T) {
 	body, hdr, csrf := fetchFormAndCSRF(t, info.URL)
 	// Verify strict security headers.
 	csp := hdr.Get("Content-Security-Policy")
-	for _, want := range []string{"default-src 'none'", "frame-ancestors 'none'", "base-uri 'none'", "connect-src 'self'", "style-src 'nonce-", "script-src 'nonce-"} {
+	for _, want := range []string{"default-src 'none'", "frame-ancestors 'none'", "base-uri 'none'", "form-action 'none'", "connect-src 'self'", "style-src 'nonce-", "script-src 'nonce-"} {
 		if !strings.Contains(csp, want) {
 			t.Fatalf("CSP missing %q: %s", want, csp)
 		}
+	}
+	if strings.Contains(csp, "form-action 'self'") {
+		t.Fatalf("CSP must not allow form-action 'self': %s", csp)
 	}
 	if hdr.Get("X-Frame-Options") != "DENY" || hdr.Get("X-Content-Type-Options") != "nosniff" ||
 		hdr.Get("Referrer-Policy") != "no-referrer" || !strings.Contains(hdr.Get("Cache-Control"), "no-store") {
@@ -603,6 +607,148 @@ func TestRunInFlightCancelAndTimeoutPropagateBaseContext(t *testing.T) {
 		out := <-doneCh
 		if !errors.Is(out.err, ErrCancelled) || errors.Is(out.err, ErrSubmitOutcomeUnknown) || called.Load() {
 			t.Fatalf("expected clean ErrCancelled without ErrSubmitOutcomeUnknown, got err=%v called=%v", out.err, called.Load())
+		}
+	})
+
+	t.Run("real remote TCP reset (ECONNRESET) after POST dispatch maps to 504 submit_outcome_unknown", func(t *testing.T) {
+		rstServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Errorf("ResponseWriter does not support Hijacker")
+				return
+			}
+			conn, _, err := hj.Hijack()
+			if err != nil {
+				t.Errorf("hijack failed: %v", err)
+				return
+			}
+			if tc, ok := conn.(*net.TCPConn); ok {
+				_ = tc.SetLinger(0)
+			}
+			_ = conn.Close()
+		}))
+		defer rstServer.Close()
+
+		remoteClient := &http.Client{Timeout: 5 * time.Second}
+		info, doneCh := startTestSession(t, context.Background(), baseTestSpec(), func(submitCtx context.Context, _ map[string]string) (SubmitResult, error) {
+			req, _ := http.NewRequestWithContext(submitCtx, http.MethodPost, rstServer.URL, strings.NewReader(`{"secret":"x"}`))
+			resp, err := remoteClient.Do(req)
+			if err != nil {
+				return SubmitResult{}, err
+			}
+			_ = resp.Body.Close()
+			return SubmitResult{Title: "unexpected"}, nil
+		})
+		_, _, csrf := fetchFormAndCSRF(t, info.URL)
+		u, _ := url.Parse(info.URL)
+		origin := "http://" + u.Host
+
+		status, data, err := postJSON(t, info.URL+"/submit", origin, csrf, `{"values":{"value":"rst-case"}}`)
+		if err != nil || status != http.StatusGatewayTimeout || data["code"] != "submit_outcome_unknown" {
+			t.Fatalf("expected 504 submit_outcome_unknown on TCP RST, got status=%d data=%+v err=%v", status, data, err)
+		}
+		out := <-doneCh
+		if !errors.Is(out.err, ErrSubmitOutcomeUnknown) {
+			t.Fatalf("expected ErrSubmitOutcomeUnknown on TCP RST, got: %v", out.err)
+		}
+	})
+
+	t.Run("pre-send dial ECONNREFUSED remains definite submit_failed (not ErrSubmitOutcomeUnknown)", func(t *testing.T) {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("allocate closed port: %v", err)
+		}
+		closedAddr := ln.Addr().String()
+		_ = ln.Close()
+
+		remoteClient := &http.Client{Timeout: 2 * time.Second}
+		info, doneCh := startTestSession(t, context.Background(), baseTestSpec(), func(submitCtx context.Context, _ map[string]string) (SubmitResult, error) {
+			req, _ := http.NewRequestWithContext(submitCtx, http.MethodPost, "http://"+closedAddr+"/api", strings.NewReader(`{}`))
+			resp, err := remoteClient.Do(req)
+			if err != nil {
+				return SubmitResult{}, err
+			}
+			_ = resp.Body.Close()
+			return SubmitResult{Title: "unexpected"}, nil
+		})
+		_, _, csrf := fetchFormAndCSRF(t, info.URL)
+		u, _ := url.Parse(info.URL)
+		origin := "http://" + u.Host
+
+		status, data, err := postJSON(t, info.URL+"/submit", origin, csrf, `{"values":{"value":"dial-refused"}}`)
+		if err != nil || status != http.StatusBadRequest || data["code"] != "submit_failed" {
+			t.Fatalf("expected 400 submit_failed on dial ECONNREFUSED, got status=%d data=%+v err=%v", status, data, err)
+		}
+		out := <-doneCh
+		if out.err == nil || errors.Is(out.err, ErrSubmitOutcomeUnknown) {
+			t.Fatalf("dial ECONNREFUSED must NOT wrap ErrSubmitOutcomeUnknown, got: %v", out.err)
+		}
+	})
+
+	t.Run("m-01: ValidationError racing with parent cancel returns ErrCancelled without ErrSubmitOutcomeUnknown", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		entered := make(chan struct{})
+		info, doneCh := startTestSession(t, ctx, baseTestSpec(), func(submitCtx context.Context, _ map[string]string) (SubmitResult, error) {
+			close(entered)
+			<-submitCtx.Done()
+			return SubmitResult{}, &ValidationError{Message: "local whitespace check failed"}
+		})
+		_, _, csrf := fetchFormAndCSRF(t, info.URL)
+		u, _ := url.Parse(info.URL)
+		origin := "http://" + u.Host
+
+		go func() {
+			_, _, _ = postJSON(t, info.URL+"/submit", origin, csrf, `{"values":{"value":"bad"}}`)
+		}()
+		waitSignal(t, entered, "onSubmit entry")
+		cancel()
+
+		out := <-doneCh
+		if !errors.Is(out.err, ErrCancelled) || errors.Is(out.err, ErrSubmitOutcomeUnknown) {
+			t.Fatalf("expected clean ErrCancelled (no ErrSubmitOutcomeUnknown) when ValidationError races cancel, got: %v", out.err)
+		}
+	})
+
+	t.Run("T-03: parent cancel during POST body read before onSubmit returns ErrCancelled without invoking handler", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var called atomic.Bool
+		info, doneCh := startTestSession(t, ctx, baseTestSpec(), func(_ context.Context, _ map[string]string) (SubmitResult, error) {
+			called.Store(true)
+			return SubmitResult{}, nil
+		})
+		_, _, csrf := fetchFormAndCSRF(t, info.URL)
+		u, _ := url.Parse(info.URL)
+		origin := "http://" + u.Host
+
+		pr, pw := io.Pipe()
+		bodyReading := make(chan struct{})
+		go func() {
+			_, _ = pw.Write([]byte(`{"values":{"val`))
+			close(bodyReading)
+		}()
+		reqDone := make(chan struct{})
+		go func() {
+			defer close(reqDone)
+			req, _ := http.NewRequest(http.MethodPost, info.URL+"/submit", pr)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Origin", origin)
+			req.Header.Set("Sec-Fetch-Site", "same-origin")
+			req.Header.Set("X-CSRF-Token", csrf)
+			resp, err := http.DefaultClient.Do(req)
+			if err == nil {
+				_ = resp.Body.Close()
+			}
+		}()
+		waitSignal(t, bodyReading, "server started reading POST body")
+		time.Sleep(25 * time.Millisecond)
+		cancel()
+		_ = pw.Close()
+
+		out := <-doneCh
+		<-reqDone
+		if !errors.Is(out.err, ErrCancelled) || errors.Is(out.err, ErrSubmitOutcomeUnknown) || called.Load() {
+			t.Fatalf("expected clean ErrCancelled before onSubmit, got err=%v called=%v", out.err, called.Load())
 		}
 	})
 

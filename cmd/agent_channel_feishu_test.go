@@ -55,6 +55,18 @@ func TestAgentChannelFeishuEnableDisableAndConfig(t *testing.T) {
 		t.Fatalf("expected unbound feishu enable guidance error, got: %v", err)
 	}
 
+	// 2b. m-03: Duplicate channel_feishu bindings on enable/disable MUST report duplicate bindings, NOT unbound.
+	dupFeishuAgent := `{"key":"demo","appKey":"shop","name":"Demo","runtimeKey":"run","configVersion":{"id":"rev2","version":2},"plugins":[{"id":"f1","pluginKey":"channel_feishu","enabled":true,"config":{"appId":"cli_1"}},{"id":"f2","pluginKey":"channel_feishu","enabled":true,"config":{"appId":"cli_2"}}]}`
+	_, err = runWave(t, func(w waveRequest) any {
+		if w.action != "GetResource" {
+			t.Fatalf("unexpected write on duplicate feishu bindings: %+v", w)
+		}
+		return json.RawMessage(dupFeishuAgent)
+	}, "channel", "disable", "demo", "--app", "shop", "--channel", "feishu")
+	if err == nil || !strings.Contains(err.Error(), "2 channel_feishu bindings") || strings.Contains(err.Error(), "no channel_feishu binding") {
+		t.Fatalf("expected duplicate feishu bindings error, got: %v", err)
+	}
+
 	// 3. Config --dry-run returns updated non-secret policy projection without touching secrets (m-06).
 	lastPatch = nil
 	cfgOut, err := runWave(t, func(w waveRequest) any {
@@ -727,6 +739,15 @@ func TestAgentChannelFeishuValidationOffline(t *testing.T) {
 		if hits != 0 {
 			t.Errorf("args %v: made %d network requests before failing", args, hits)
 		}
+	}
+
+	// m-02: config with --include-subdepartments alone directly guides toward explicit --availability partial.
+	_, cfgScopeErr := runWave(t, func(w waveRequest) any {
+		t.Fatalf("unexpected network call on invalid config scope flags: %+v", w)
+		return nil
+	}, "channel", "feishu", "config", "demo", "--app", "shop", "--include-subdepartments")
+	if cfgScopeErr == nil || !strings.Contains(cfgScopeErr.Error(), "explicit --availability partial") {
+		t.Fatalf("expected explicit --availability partial error, got: %v", cfgScopeErr)
 	}
 
 	// Verify max int64 (9223372036854775807) is accepted cleanly.

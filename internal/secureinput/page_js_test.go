@@ -45,7 +45,24 @@ func TestPageScriptDOMBehavior(t *testing.T) {
 	if err != nil {
 		t.Fatalf("renderFormPage failed: %v", err)
 	}
-	m := inlineScriptRe.FindStringSubmatch(buf.String())
+	htmlOut := buf.String()
+	// R4 Major #3: native HTML form safety when JS is disabled or fails to initialize.
+	for _, want := range []string{
+		`<noscript>`,
+		`<form id="secret-form" method="post" autocomplete="off" novalidate>`,
+		`data-field="username"`,
+		`data-field="password"`,
+		`id="submit-btn" class="btn btn-primary" disabled`,
+		`id="cancel-btn" class="btn btn-default" disabled`,
+	} {
+		if !strings.Contains(htmlOut, want) {
+			t.Fatalf("rendered page missing no-JS safety contract %q", want)
+		}
+	}
+	if regexp.MustCompile(`<input[^>]*\bname=`).MatchString(htmlOut) {
+		t.Fatalf("rendered <input> must not declare HTML name attribute to prevent native GET/form serialization")
+	}
+	m := inlineScriptRe.FindStringSubmatch(htmlOut)
 	if len(m) != 2 {
 		t.Fatalf("failed to extract inline script from rendered page")
 	}
@@ -84,7 +101,7 @@ function makeEl(tag, opts = {}) {
     type: opts.type || "",
     value: "",
     readOnly: false,
-    disabled: false,
+    disabled: Boolean(opts.disabled),
     selectionStart: 0,
     selectionEnd: 0,
     dataset: Object.assign({}, opts.dataset || {}),
@@ -116,7 +133,7 @@ function makeEl(tag, opts = {}) {
       return null;
     },
     querySelectorAll(sel) {
-      if (sel === "input[name]") return opts.inputs || [];
+      if (sel === "input[data-field]") return opts.inputs || [];
       if (sel === "button[data-toggle]") return opts.toggles || [];
       return [];
     }
@@ -132,16 +149,16 @@ function runScenario(fetchImpl) {
   const docListeners = new Map();
 
   const userInput = makeEl("input", {
-    id: "f-username", name: "username", type: "text",
-    dataset: { label: "账号", secret: "0", required: "1", maxbytes: "1024", maxrunes: "0" }
+    id: "f-username", type: "text", disabled: true,
+    dataset: { field: "username", label: "账号", secret: "0", required: "1", maxbytes: "1024", maxrunes: "0" }
   });
   const passInput = makeEl("input", {
-    id: "f-password", name: "password", type: "password",
-    dataset: { label: "密码", secret: "1", required: "1", maxbytes: "8192", maxrunes: "0" }
+    id: "f-password", type: "password", disabled: true,
+    dataset: { field: "password", label: "密码", secret: "1", required: "1", maxbytes: "8192", maxrunes: "0" }
   });
   const eyeOff = makeEl("svg", { classes: ["icon-eye-off"] });
   const eyeOn = makeEl("svg", { classes: ["icon-eye-on", "hidden"] });
-  const eyeBtn = makeEl("button", { id: "eye-password", dataset: { toggle: "password" } });
+  const eyeBtn = makeEl("button", { id: "eye-password", disabled: true, dataset: { toggle: "password" } });
   eyeBtn.appendChild(eyeOff);
   eyeBtn.appendChild(eyeOn);
 
@@ -150,10 +167,10 @@ function runScenario(fetchImpl) {
     "secret-form": form,
     "err-box": makeEl("div", { id: "err-box" }),
     "err-text": makeEl("span", { id: "err-text" }),
-    "submit-btn": makeEl("button", { id: "submit-btn" }),
+    "submit-btn": makeEl("button", { id: "submit-btn", disabled: true }),
     "submit-spinner": makeEl("span", { id: "submit-spinner", classes: ["hidden"] }),
     "submit-label": makeEl("span", { id: "submit-label", text: "保存至保险箱" }),
-    "cancel-btn": makeEl("button", { id: "cancel-btn" }),
+    "cancel-btn": makeEl("button", { id: "cancel-btn", disabled: true }),
     "countdown": makeEl("span", { id: "countdown" }),
     "countdown-text": makeEl("span", { id: "countdown-text" }),
     "form-view": makeEl("div", { id: "form-view" }),
@@ -360,6 +377,65 @@ function runScenario(fetchImpl) {
     assert.strictEqual(env.byId["submit-spinner"].classList.contains("hidden"), true, "spinner hidden on terminal disconnect");
     assert.strictEqual(env.isCleared(), true, "countdown timer cleared on terminal disconnect");
     assert.ok(env.byId["err-text"].textContent.includes("远端是否已写入未知"), "error instructs checking terminal state");
+  }
+
+  // 9. R4 Major #1 & #3: script boot unlocks initially disabled controls; response body disconnect / truncated JSON on HTTP 200 & 400 wipes revealed password & blocks re-submit, while HTTP 422 validation_error stays retryable.
+  for (const tc of [
+    { name: "HTTP 200 body stream interrupted", resp: { ok: true, status: 200, json: async () => { throw new Error("body stream reset"); } } },
+    { name: "HTTP 200 truncated JSON", resp: { ok: true, status: 200, json: async () => { throw new SyntaxError("Unexpected end of JSON input"); } } },
+    { name: "HTTP 400 body read interrupted", resp: { ok: false, status: 400, json: async () => { throw new Error("ECONNRESET mid-body"); } } },
+    { name: "HTTP 200 malformed non-object JSON", resp: { ok: true, status: 200, json: async () => null } },
+  ]) {
+    let fetchCalls = 0;
+    const env = runScenario(async () => {
+      fetchCalls++;
+      return tc.resp;
+    });
+    // Script init MUST unlock inputs & buttons that started disabled in raw HTML.
+    assert.strictEqual(env.userInput.disabled, false, tc.name + ": init unlocks username");
+    assert.strictEqual(env.passInput.disabled, false, tc.name + ": init unlocks password");
+    assert.strictEqual(env.byId["submit-btn"].disabled, false, tc.name + ": init unlocks submit");
+    assert.strictEqual(env.byId["cancel-btn"].disabled, false, tc.name + ": init unlocks cancel");
+
+    env.userInput.value = "svc-user";
+    await env.userInput.dispatch("input");
+    env.passInput.value = "revealed-secret-value";
+    await env.passInput.dispatch("input");
+    await env.eyeBtn.dispatch("click");
+    assert.strictEqual(env.passInput.type, "text");
+
+    await env.form.dispatch("submit");
+    assert.strictEqual(env.userInput.value, "", tc.name + ": username cleared");
+    assert.strictEqual(env.passInput.value, "", tc.name + ": revealed password wiped");
+    assert.strictEqual(env.passInput.type, "password", tc.name + ": mask restored");
+    assert.strictEqual(env.byId["submit-btn"].disabled, true, tc.name + ": submit locked");
+    assert.strictEqual(env.byId["cancel-btn"].disabled, true, tc.name + ": cancel locked");
+    assert.strictEqual(env.eyeBtn.disabled, true, tc.name + ": eye locked");
+    assert.strictEqual(env.byId["submit-spinner"].classList.contains("hidden"), true, tc.name + ": spinner hidden");
+    assert.strictEqual(env.isCleared(), true, tc.name + ": countdown stopped");
+    assert.ok(env.byId["err-text"].textContent.includes("远端是否已写入未知"), tc.name + ": unknown outcome guidance");
+
+    // Second submit event MUST NOT send another fetch.
+    await env.form.dispatch("submit");
+    assert.strictEqual(fetchCalls, 1, tc.name + ": blocked second submit");
+  }
+
+  // 10. Explicit HTTP 422 validation_error remains retryable without wiping user input.
+  {
+    let fetchCalls = 0;
+    const env = runScenario(async () => {
+      fetchCalls++;
+      return { ok: false, status: 422, json: async () => ({ ok: false, code: "validation_error", message: "前缀不合法" }) };
+    });
+    env.userInput.value = "svc-user";
+    await env.userInput.dispatch("input");
+    env.passInput.value = "bad-val";
+    await env.passInput.dispatch("input");
+    await env.form.dispatch("submit");
+    assert.strictEqual(env.passInput.value, "bad-val", "422 validation_error keeps value for correction");
+    assert.strictEqual(env.byId["submit-btn"].disabled, false, "422 validation_error re-enables submit");
+    assert.strictEqual(env.isCleared(), false, "422 validation_error keeps timer running");
+    assert.strictEqual(fetchCalls, 1);
   }
 
   console.log("ALL_PAGE_JS_TESTS_PASSED");

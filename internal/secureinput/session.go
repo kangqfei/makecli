@@ -20,8 +20,10 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 )
@@ -239,6 +241,10 @@ func Run(ctx context.Context, spec SessionSpec, onReady SessionReady, onSubmit S
 			time.Sleep(gracefulCloseDelay)
 			return out.result, nil
 		}
+		var valErr *ValidationError
+		if errors.As(out.err, &valErr) && runCtx.Err() != nil {
+			return SubmitResult{}, sessionTerminateErr(ctx, runCtx)
+		}
 		if isAmbiguousSubmitError(out.err) || errors.Is(out.err, ErrSubmitOutcomeUnknown) {
 			if runCtx.Err() != nil {
 				termErr := sessionTerminateErr(ctx, runCtx)
@@ -283,6 +289,10 @@ func Run(ctx context.Context, spec SessionSpec, onReady SessionReady, onSubmit S
 				time.Sleep(gracefulCloseDelay)
 				return out.result, nil
 			}
+			var valErr *ValidationError
+			if errors.As(out.err, &valErr) {
+				return SubmitResult{}, termErr
+			}
 			if errors.Is(out.err, ErrSubmitOutcomeUnknown) {
 				if errors.Is(out.err, termErr) {
 					return SubmitResult{}, out.err
@@ -304,11 +314,38 @@ func isAmbiguousSubmitError(err error) bool {
 		return false
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.EPIPE) {
 		return true
 	}
+	// 区分请求发送前明确的建连/DNS 失败与建连后的读写中断（连接重置、对端关闭等）。
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		if opErr.Op == "dial" {
+			return false
+		}
+		if opErr.Op == "read" || opErr.Op == "write" {
+			return true
+		}
+	}
 	var netErr net.Error
-	return errors.As(err, &netErr) && netErr.Timeout()
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		var dnsErr *net.DNSError
+		if errors.As(urlErr.Err, &dnsErr) {
+			return false
+		}
+		lower := strings.ToLower(urlErr.Err.Error())
+		for _, needle := range []string{"http2:", "stream error:", "connection reset", "broken pipe", "server closed", "unexpected eof"} {
+			if strings.Contains(lower, needle) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func sessionTerminateErr(parentCtx, runCtx context.Context) error {
@@ -500,7 +537,7 @@ func (s *session) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	clearStringMap(values)
 	if err != nil {
 		var valErr *ValidationError
-		if errors.As(err, &valErr) && s.runCtx.Err() == nil {
+		if errors.As(err, &valErr) {
 			s.failOrReopen(w, attempts, valErr, true)
 			return
 		}
@@ -538,15 +575,21 @@ func (s *session) handleSubmit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *session) failOrReopen(w http.ResponseWriter, attempts int, err error, retryable bool) {
+	s.mu.Lock()
+	if s.runCtx.Err() != nil {
+		s.state = stateFailed
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusGone, "session_expired", "本次安全录入会话已超时或被中断，未向服务端写入凭据。")
+		s.finish(outcome{err: err})
+		return
+	}
 	if !retryable || attempts >= maxSubmitAttempts {
-		s.mu.Lock()
 		s.state = stateFailed
 		s.mu.Unlock()
 		writeJSONError(w, http.StatusGone, "max_attempts_exceeded", "超过最大重试次数，会话已关闭。请回到终端重新发起。")
 		s.finish(outcome{err: err})
 		return
 	}
-	s.mu.Lock()
 	if s.state == stateSubmitting {
 		s.state = stateOpen
 		s.submitStarted = false
@@ -619,7 +662,7 @@ func (s *session) validateSubmittedValues(raw map[string]string) (map[string]str
 func writeSecurityHeaders(w http.ResponseWriter, nonce string) {
 	h := w.Header()
 	h.Set("Content-Security-Policy", fmt.Sprintf(
-		"default-src 'none'; style-src 'nonce-%s'; script-src 'nonce-%s'; connect-src 'self'; img-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+		"default-src 'none'; style-src 'nonce-%s'; script-src 'nonce-%s'; connect-src 'self'; img-src 'none'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'",
 		nonce, nonce,
 	))
 	h.Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")

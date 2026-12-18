@@ -20,6 +20,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/mattn/go-isatty"
 	"github.com/olekukonko/tablewriter"
 	"github.com/qfeius/makecli/internal/api"
 	"github.com/qfeius/makecli/internal/secureinput"
@@ -37,6 +38,10 @@ const (
 var vaultConnectionIDPattern = regexp.MustCompile(`^vc2_[a-f0-9]{32}$`)
 
 var confirmVaultDeleteFunc = confirmDeletionByTypingKey
+
+var isInteractiveTerminalFunc = func(f *os.File) bool {
+	return isatty.IsTerminal(f.Fd()) || isatty.IsCygwinTerminal(f.Fd())
+}
 
 func newAgentVaultCmd() *cobra.Command {
 	group := &cobra.Command{
@@ -161,11 +166,16 @@ func validateVaultMetadataText(flagName, value string, maxRunes int) error {
 	return nil
 }
 
+func rejectInteractiveStdin(r io.Reader) error {
+	if f, ok := r.(*os.File); ok && isInteractiveTerminalFunc(f) {
+		return fmt.Errorf("refusing to read secret from an interactive terminal with echo enabled; pipe or redirect stdin (e.g. `cat secret.txt | makecli agent vault ... --input stdin`) or omit `--input stdin` to use the local 127.0.0.1 secure input page")
+	}
+	return nil
+}
+
 func readBoundedSecretStdin(r io.Reader, maxBytes int) (string, error) {
-	if f, ok := r.(*os.File); ok {
-		if fi, statErr := f.Stat(); statErr == nil && fi.Mode()&os.ModeCharDevice != 0 {
-			fmt.Fprintln(os.Stderr, "Reading secret value from stdin (type or paste value, then press Ctrl+D / EOF)...")
-		}
+	if err := rejectInteractiveStdin(r); err != nil {
+		return "", err
 	}
 	raw, err := io.ReadAll(io.LimitReader(r, int64(maxBytes)+3))
 	if err != nil {
@@ -375,6 +385,11 @@ func newAgentVaultCreateCmd() *cobra.Command {
 		if timeout <= 0 {
 			return fmt.Errorf("--timeout must be positive")
 		}
+		if inputMode == "stdin" {
+			if err := rejectInteractiveStdin(cmd.InOrStdin()); err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 
@@ -514,6 +529,11 @@ func newAgentVaultReplaceCmd() *cobra.Command {
 		}
 		if timeout <= 0 {
 			return fmt.Errorf("--timeout must be positive")
+		}
+		if inputMode == "stdin" {
+			if err := rejectInteractiveStdin(cmd.InOrStdin()); err != nil {
+				return err
+			}
 		}
 		return nil
 	})

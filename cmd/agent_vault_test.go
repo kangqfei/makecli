@@ -502,6 +502,36 @@ func TestAgentVaultStdinMatrixAndBoundaries(t *testing.T) {
 			t.Fatalf("expected stdin read error, got: %v", err)
 		}
 	})
+
+	// R4 Major #4: interactive TTY on --input stdin must be rejected before reading or echoing secrets.
+	t.Run("interactive TTY rejected offline on create and replace --input stdin", func(t *testing.T) {
+		origTTY := isInteractiveTerminalFunc
+		defer func() { isInteractiveTerminalFunc = origTTY }()
+		isInteractiveTerminalFunc = func(*os.File) bool { return true }
+
+		f, err := os.CreateTemp(t.TempDir(), "fake-tty-*")
+		if err != nil {
+			t.Fatalf("create temp file: %v", err)
+		}
+		defer func() { _ = f.Close() }()
+
+		for _, args := range [][]string{
+			{"vault", "create", "--app", "shop_beta_", "--name", "NoEcho", "--target", "https://git.qtech.cn", "--kind", "secret", "--input", "stdin"},
+			{"vault", "replace", connID, "--app", "shop_beta_", "--input", "stdin"},
+		} {
+			hits := 0
+			_, err := runWaveWithStdin(t, f, func(w waveRequest) any {
+				hits++
+				return map[string]any{}
+			}, args...)
+			if err == nil || !strings.Contains(err.Error(), "interactive terminal") || !strings.Contains(err.Error(), "127.0.0.1") {
+				t.Fatalf("args %v: expected interactive TTY rejection with secure input guidance, got: %v", args, err)
+			}
+			if hits != 0 {
+				t.Fatalf("args %v: made %d network requests before rejecting interactive TTY", args, hits)
+			}
+		}
+	})
 }
 
 func TestAgentVaultPaginationTargetingAndMalformedRole(t *testing.T) {
