@@ -106,14 +106,44 @@ func TestAgentManagementGuide(t *testing.T) {
 	}
 
 	// Dedup guard: once upstream make-platform-skills adds ## Make Agent management, Read("makecli") MUST NOT append a duplicate section.
-	alreadySynced := fstest.MapFS{
-		"makecli/SKILL.md": {Data: []byte("# makecli\n\n## Make Agent management\n\nSee [Make Agent guide](references/agent-management.md).\n")},
+	dedupCases := []struct {
+		name       string
+		skillMD    string
+		wantAppend bool
+	}{
+		{name: "absent heading appends", skillMD: "# makecli\n\nBody.\n", wantAppend: true},
+		{name: "exact H2 skips", skillMD: "# makecli\n\n## Make Agent management\n\nSee guide.\n", wantAppend: false},
+		{name: "CRLF H2 skips", skillMD: "# makecli\r\n\r\n## Make Agent management\r\n\r\nSee guide.\r\n", wantAppend: false},
+		{name: "closing hashes H2 skips", skillMD: "# makecli\n\n## Make Agent management ##\n", wantAppend: false},
+		{name: "extra whitespace H2 skips", skillMD: "# makecli\n\n##  Make   Agent management\n", wantAppend: false},
+		{name: "case-insensitive H2 skips", skillMD: "# makecli\n\n## Make Agent Management\n", wantAppend: false},
+		{name: "3-space indented H2 skips", skillMD: "# makecli\n\n   ## Make Agent management\n", wantAppend: false},
+		{name: "H3 heading still appends", skillMD: "# makecli\n\n### Make Agent management notes\n", wantAppend: true},
+		{name: "prose mention still appends", skillMD: "# makecli\n\nSee `## Make Agent management` for details.\n", wantAppend: true},
+		{name: "suffixed H2 still appends", skillMD: "# makecli\n\n## Make Agent management FAQ\n", wantAppend: true},
+		{name: "unspaced closing hash still appends", skillMD: "# makecli\n\n## Make Agent management#\n", wantAppend: true},
+		{name: "backtick fenced code block still appends", skillMD: "# makecli\n\n```md\n## Make Agent management\n```\n", wantAppend: true},
+		{name: "tilde fenced code block still appends", skillMD: "# makecli\n\n~~~\n## Make Agent management\n~~~\n", wantAppend: true},
+		{name: "4-space indented code block still appends", skillMD: "# makecli\n\n    ## Make Agent management\n", wantAppend: true},
+		{name: "tab indented code block still appends", skillMD: "# makecli\n\n\t## Make Agent management\n", wantAppend: true},
 	}
-	resSynced, err := Read(alreadySynced, "makecli")
-	if err != nil {
-		t.Fatalf("Read already-synced makecli SKILL.md: %v", err)
-	}
-	if got := strings.Count(string(resSynced.Content), "## Make Agent management"); got != 1 {
-		t.Fatalf("expected exactly 1 Make Agent management section, got %d:\n%s", got, string(resSynced.Content))
+	for _, tc := range dedupCases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotH2 := hasMarkdownH2([]byte(tc.skillMD), "Make Agent management")
+			if gotH2 == tc.wantAppend {
+				t.Fatalf("hasMarkdownH2(%q) = %v, want %v", tc.skillMD, gotH2, !tc.wantAppend)
+			}
+			res, err := Read(fstest.MapFS{"makecli/SKILL.md": {Data: []byte(tc.skillMD)}}, "makecli")
+			if err != nil {
+				t.Fatalf("Read makecli: %v", err)
+			}
+			appended := len(res.Content) > len(tc.skillMD)
+			if appended != tc.wantAppend {
+				t.Fatalf("appended=%v, want %v; content:\n%s", appended, tc.wantAppend, string(res.Content))
+			}
+			if !hasMarkdownH2(res.Content, "Make Agent management") {
+				t.Fatalf("result missing effective Make Agent management H2:\n%s", string(res.Content))
+			}
+		})
 	}
 }

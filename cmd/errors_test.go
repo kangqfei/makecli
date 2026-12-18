@@ -297,6 +297,21 @@ func TestReportExecuteErrorJSONPreservesCommandContext(t *testing.T) {
 		if scopedDecoded["recoveryHint"] != wantHint {
 			t.Fatalf("scoped poll recoveryHint = %v, want %q", scopedDecoded["recoveryHint"], wantHint)
 		}
+
+		// Env MAKE_CLI_CONTEXT=production overriding a non-default profile MUST be preserved, and space-containing sessionId must be shell-quoted.
+		t.Setenv(EnvContext, "production")
+		Context, Profile = "", "dev-team"
+		wrappedEnvProd := wrapFeishuPollError("demo", "shop beta", "freg A B", "production", remote)
+		var envBuf bytes.Buffer
+		reportExecuteError(&envBuf, wrappedEnvProd)
+		var envDecoded map[string]any
+		if uerr := json.Unmarshal(envBuf.Bytes(), &envDecoded); uerr != nil {
+			t.Fatalf("invalid envProd JSON: %v\n%s", uerr, envBuf.String())
+		}
+		wantEnvHint := "makecli agent channel feishu register demo --app 'shop beta' --session-id 'freg A B' --context production --profile dev-team"
+		if envDecoded["recoveryHint"] != wantEnvHint {
+			t.Fatalf("envProd recoveryHint = %v, want %q", envDecoded["recoveryHint"], wantEnvHint)
+		}
 	})
 
 	// R9/R10 M-01 + m-05: Full command-layer gateway 502/504 + stdin/web outcome-unknown, real httpStatus, stage, recoveryHint & definite-4xx output matrix.
@@ -649,4 +664,46 @@ func TestReportExecuteErrorJSONPreservesCommandContext(t *testing.T) {
 			t.Fatalf("read-only vault list 504 JSON must NOT include write outcome/recoveryHint: %+v", listDecoded)
 		}
 	})
+}
+
+func TestSanitizeTerminalInlineTextAndShellQuoteArg(t *testing.T) {
+	sanitizeCases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"plain chinese", "  智书企飞团队  ", "智书企飞团队"},
+		{"ansi csi color", "Make\x1b[31m团队\x1b[0m\n", "Make团队"},
+		{"c1 8-bit csi", "Make\u009b31m团队", "Make团队"},
+		{"osc8 hyperlink", "\x1b]8;;https://evil.example\x07click\x1b]8;;\x07", "click"},
+		{"crlf collapsed", "A\n\rB", "A B"},
+		{"unicode line and para sep", "A\u2028B\u2029C", "A B C"},
+		{"bidi override stripped", "A\u202eB\u200fC", "ABC"},
+	}
+	for _, tc := range sanitizeCases {
+		t.Run("sanitize_"+tc.name, func(t *testing.T) {
+			if got := sanitizeTerminalInlineText(tc.in); got != tc.want {
+				t.Fatalf("sanitizeTerminalInlineText(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+
+	quoteCases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"safe identifier", "shop_beta_1:prod", "shop_beta_1:prod"},
+		{"space quoted", "freg A B", "'freg A B'"},
+		{"single quote escaped", "a'b", `'a'\''b'`},
+		{"ansi and space sanitized then quoted", "bad\x1b[31m id\n2", "'bad id 2'"},
+		{"empty", "   ", "''"},
+	}
+	for _, tc := range quoteCases {
+		t.Run("quote_"+tc.name, func(t *testing.T) {
+			if got := shellQuoteArg(tc.in); got != tc.want {
+				t.Fatalf("shellQuoteArg(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
 }
