@@ -51,7 +51,7 @@ func (b *ClaudeCode) Detect(ctx context.Context) (string, error) {
 
 // Execute 启动 `claude -p <prompt> --output-format stream-json`。
 // prompt 走 argv（无交互 stdin 协议）；权限走 bypassPermissions——设备是
-// 租户自有信任域（agent-design/Design.md §6），平台只做 schema 与租约校验。
+// 租户自有信任域，平台只做 schema 与租约校验。
 func (b *ClaudeCode) Execute(ctx context.Context, prompt string, opts ExecOptions) (*Session, error) {
 	path, err := exec.LookPath(b.executable())
 	if err != nil {
