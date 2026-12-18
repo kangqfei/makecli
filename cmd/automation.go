@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/qfeius/makecli/internal/api"
@@ -18,6 +20,8 @@ import (
 func init() { rootCmd.AddCommand(newAutomationCmd()) }
 
 type automationOptions struct {
+	requestID                                                                 string
+	uncertain                                                                 bool
 	app, role, output, file, action, key, status, keyword, schedule, from, to string
 	triggers                                                                  []string
 	page, size                                                                int
@@ -31,7 +35,7 @@ func newAutomationCmd() *cobra.Command {
 	const exampleApp = " --app purchasing"
 	root := &cobra.Command{
 		Use: "automation", Short: "Configure automations and inspect their runs", SilenceUsage: true,
-		Args:    cobra.NoArgs,
+		Args:    groupArgs(true),
 		RunE:    func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 		Long:    "Manage event-driven and scheduled rules in an application. Validate a definition, create it disabled, then enable it when you want future triggers to execute its actions. Commands target the beta environment unless you specify --appRole prod.",
 		Example: examplePrefix + "list" + exampleApp + "\n" + examplePrefix + "validate -f purchase-alert.yaml" + exampleApp,
@@ -41,9 +45,9 @@ func newAutomationCmd() *cobra.Command {
 	p.StringVar(&target.role, "appRole", api.RoleBeta, "target app environment: beta or prod (production)")
 	p.StringVar(&target.output, "output", "json", "output format: json only")
 	run := &cobra.Command{Use: "run", Short: "Inspect past automation runs", SilenceUsage: true,
-		Args:    cobra.NoArgs,
+		Args:    groupArgs(true),
 		RunE:    func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
-		Long:    "Look up existing execution records. These commands do not start or retry an automation.",
+		Long:    "Look up existing execution records. Use retry to resume a failed run or replay to start a new scheduled run. Both require --confirm and a stable --request-id.",
 		Example: examplePrefix + "run list --key purchase_alert" + exampleApp}
 	root.AddCommand(run)
 	for _, spec := range []struct {
@@ -53,10 +57,12 @@ func newAutomationCmd() *cobra.Command {
 		{"list", "list", "List automations", "List rule summaries for the selected application. Use get to read the complete definition before editing.", "list --keyword purchase --status enabled", 0},
 		{"get", "get <key>", "Read an automation definition", "Read the full JSON definition, including the trigger, steps and current status. Use this output as the starting point for an update.", "get purchase_alert", 1},
 		{"validate", "validate", "Check a definition without saving it", "Check a definition for creation, update or activation. Invalid definitions return diagnostics and a nonzero exit code. Validation does not save the rule or execute its actions.", "validate -f purchase-alert.yaml --action create", 0},
-		{"create", "create", "Create a disabled automation", "Create a rule from a complete definition. The rule stays disabled until you enable it. If the result is uncertain, read the original key with get before retrying.", "create -f purchase-alert.yaml", 0},
-		{"update", "update <key>", "Update an existing automation", "Replace the full definition, not just the fields you want to change. Start from get and preserve all other steps. The rule keeps its current status. For enabled rules, review the changed paths before using --confirm.", "update purchase_alert -f purchase-alert.json", 1},
-		{"enable", "enable <key>", "Enable future triggers", "Allow future matching events or scheduled times to run the rule's actions. This is not a manual run.", "enable purchase_alert", 1},
+		{"create", "create", "Create an automation (disabled by default)", "Create a rule from a complete definition. Use status enabled with --confirm to activate on creation. If the result is uncertain, read the original key with get before retrying.", "create -f purchase-alert.yaml", 0},
+		{"update", "update <key>", "Update an existing automation", "Replace the full definition, not just the fields you want to change. Start from get and preserve all other steps. Omit status to preserve the current state. For enabled rules, review the changed paths before using --confirm.", "update purchase_alert -f purchase-alert.json", 1},
+		{"enable", "enable <key>", "Enable future triggers", "Allow future matching events or scheduled times to run the rule's actions. This is not a manual run.", "enable purchase_alert --confirm", 1},
 		{"disable", "disable <key>", "Stop future triggers", "Stop new triggers without deleting the definition or its execution history.", "disable purchase_alert", 1},
+		{"retry", "retry <run-id>", "Resume from the failed step", "Uses the original inputs and destinations with current secrets. Verify the old target before confirming. Reuse the same request ID after a timeout.", "run retry 10001 --request-id retry-10001 --confirm", 1},
+		{"replay", "replay <run-id>", "Start a new run using the current schedule configuration", "Repeats even successful actions. Only failed executions of scheduled tasks are supported. Reuse the same request ID after a timeout.", "run replay 10001 --request-id replay-10001 --confirm", 1},
 		{"runs", "list", "List execution records", "List runs for one automation key. Each runId identifies an execution for use with run get.", "run list --key purchase_alert --status FAILED", 0},
 		{"run", "get <run-id>", "Inspect a run and its action results", "Use the runId from run list. If recordReady is false, query the same ID again later; otherwise inspect run.status and run.actionResults for outcomes and failure reasons.", "run get 10001", 1},
 	} {
@@ -78,8 +84,14 @@ func newAutomationCmd() *cobra.Command {
 		if op == "validate" {
 			f.StringVar(&o.action, "action", "create", "create, update or enable")
 		}
-		if op == "update" {
-			f.BoolVar(&o.confirm, "confirm", false, "apply changes to an enabled automation")
+		if op == "retry" || op == "replay" {
+			f.StringVar(&o.requestID, "request-id", "", "unique ID for this operation; reuse for network retries")
+			if op == "retry" {
+				f.BoolVar(&o.uncertain, "confirm-uncertain-outcome", false, "confirm the receiver can safely handle duplicates")
+			}
+		}
+		if op == "update" || op == "create" || op == "enable" || op == "retry" || op == "replay" {
+			f.BoolVar(&o.confirm, "confirm", false, "confirm activation or execution and its external effects")
 		}
 		if op == "list" || op == "runs" {
 			f.IntVar(&o.page, "page", 1, "page number")
@@ -98,7 +110,7 @@ func newAutomationCmd() *cobra.Command {
 			f.StringVar(&o.from, "from", "", "start time, inclusive (ISO 8601 with offset, e.g. 2026-01-01T00:00:00Z)")
 			f.StringVar(&o.to, "to", "", "end of start-time range, exclusive (ISO 8601 with offset)")
 		}
-		if op == "run" || op == "runs" {
+		if op == "run" || op == "runs" || op == "retry" || op == "replay" {
 			run.AddCommand(c)
 		} else {
 			root.AddCommand(c)
@@ -142,7 +154,19 @@ func decodeAutomation(raw []byte, jsonOnly bool) (map[string]any, error) {
 	return def, nil
 }
 
-func (o automationOptions) execute(cmd *cobra.Command, op string, args []string) error {
+func (o *automationOptions) execute(cmd *cobra.Command, op string, args []string) error {
+	if (op == "enable" || op == "retry" || op == "replay") && !o.confirm {
+		return fmt.Errorf("review automation %s effects and pass --confirm", op)
+	}
+	if op == "retry" || op == "replay" {
+		id, err := strconv.ParseInt(args[0], 10, 64)
+		if err != nil || id <= 0 || strconv.FormatInt(id, 10) != args[0] {
+			return fmt.Errorf("provide a positive 64-bit run ID without leading zeros")
+		}
+		if !regexp.MustCompile("^[A-Za-z0-9_-]{8,80}$").MatchString(o.requestID) {
+			return fmt.Errorf("provide --request-id (8-80 letters, digits, _ or -)")
+		}
+	}
 	if o.output != "json" {
 		return fmt.Errorf("use --output json")
 	}
@@ -205,6 +229,33 @@ func (o automationOptions) execute(cmd *cobra.Command, op string, args []string)
 	}
 	printData := func(data any) error { return writeJSONTo(cmd.OutOrStdout(), data) }
 	switch op {
+	case "retry", "replay":
+		raw, e := call("run", map[string]any{"runId": key})
+		if e != nil {
+			return e
+		}
+		var detail struct {
+			RecordReady bool
+			Run         struct{ RunID, AppKey, Key, Status, TriggerSource string }
+		}
+		if json.Unmarshal(raw, &detail) != nil || !detail.RecordReady || detail.Run.RunID != key || detail.Run.AppKey != appKey || detail.Run.Key == "" {
+			return fmt.Errorf("run not ready or outside requested app; inspect automation run get %s", key)
+		}
+		// The server checks FAILED after deduplication; a lost response may already have changed this run's status.
+		b := map[string]any{"runId": key, "retryRequestId": o.requestID, "confirmUncertainOutcome": o.uncertain}
+		if op == "replay" {
+			switch detail.Run.TriggerSource {
+			case "SCHEDULE", "BACKFILL", "MANUAL", "REPLAY":
+			default:
+				return fmt.Errorf("only scheduled tasks support replay")
+			}
+			b = map[string]any{"key": detail.Run.Key, "type": "Make.Automation", "triggerSource": "REPLAY", "replayOfRunId": key, "idempotencyKey": o.requestID}
+		}
+		result, e := call(op, b)
+		if e != nil {
+			return e
+		}
+		return printData(result)
 	case "get":
 		d, e := get()
 		if e != nil {
@@ -281,8 +332,16 @@ func (o automationOptions) execute(cmd *cobra.Command, op string, args []string)
 		if action == "enable" {
 			want = "enabled"
 		}
-		if st, ok := d["status"]; ok && st != want && action != "enable" {
-			return fmt.Errorf("use enable or disable to change status")
+		_, explicit := d["status"]
+		if explicit && action != "enable" {
+			status, ok := d["status"].(string)
+			if !ok || (status != "enabled" && status != "disabled") {
+				return fmt.Errorf("status must be enabled or disabled")
+			}
+			want = status
+		}
+		if op == "create" && want == "enabled" && !o.confirm {
+			return fmt.Errorf("pass --confirm to create an enabled automation")
 		}
 		d["status"] = want
 		mode := "SAVE_DRAFT"
@@ -317,6 +376,10 @@ func (o automationOptions) execute(cmd *cobra.Command, op string, args []string)
 				return fmt.Errorf("review the definition, then pass --confirm to update the enabled rule")
 			}
 		}
+		if op == "update" && !explicit {
+			// The preliminary read is advisory; never write a stale status back.
+			delete(d, "status")
+		}
 		if _, e = call(op, d); e != nil {
 			return fmt.Errorf("%w; check automation get %s before retrying", e, key)
 		}
@@ -326,7 +389,13 @@ func (o automationOptions) execute(cmd *cobra.Command, op string, args []string)
 	if e != nil {
 		return fmt.Errorf("write accepted; read back %s before retrying: %w", key, e)
 	}
-	if d["status"] != want {
+	if op == "update" && submitted["status"] == nil {
+		// An independent status change may have committed since the preliminary read.
+		want, _ = d["status"].(string)
+		if want != "enabled" && want != "disabled" {
+			return fmt.Errorf("write accepted but status unknown; check automation get %s before retrying", key)
+		}
+	} else if d["status"] != want {
 		return fmt.Errorf("write accepted but expected status %s not confirmed", want)
 	}
 	if submitted != nil && !automationDefinitionConfirmed(previous, submitted, d) {
@@ -437,6 +506,9 @@ func automationDiff(path string, before, after any, changes *[]string) {
 				}
 				x, old := a[k]
 				y, newKey := b[k]
+				if next == "meta.appID" && !newKey {
+					continue
+				}
 				if old != newKey {
 					*changes = append(*changes, next)
 				} else {

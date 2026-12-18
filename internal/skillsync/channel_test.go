@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 skillsync 的 npx / HTTP / lockfile 测试接缝与 internal/config 通道常量
- * [OUTPUT]: 验证通道切换始终执行、角色范围不变、安装来源与远端清单使用同一分支
+ * [OUTPUT]: 验证通道切换始终执行、角色范围不变、安装来源与远端树 SHA 使用同一分支
  * [POS]: internal/skillsync 的通道集成测试，覆盖 main → beta → main 的真实编排边界
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -78,9 +78,9 @@ func TestListComparesSelectedBranch(t *testing.T) {
 	stubLockFile(t, sampleLock)
 	stubSkillsDir(t)
 	stubRemoteAPI(t, func(w http.ResponseWriter, r *http.Request) {
-		hash := "hash-stable"
+		hash := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 		if r.URL.Query().Get("ref") == "beta" {
-			hash = "hash-dsl"
+			hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 		}
 		_, _ = fmt.Fprintf(w, `[{"name":"makedsl","sha":%q,"type":"dir"}]`, hash)
 	})

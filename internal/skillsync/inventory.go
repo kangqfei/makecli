@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 依赖 context、encoding/json、fmt、net/http、os、path/filepath、slices、strings、time、gopkg.in/yaml.v3
+ * [INPUT]: 依赖 context、encoding/json、fmt、net/http、os、path/filepath、regexp、slices、strings、time、gopkg.in/yaml.v3
  * [OUTPUT]: 对外提供 List / Inventory / SkillInfo / Status* 常量；SkillInfo.Channel/Ref 表示已安装来源，包内 readLock / lockEntry / readSkillMeta / extractFrontmatter 供 Remove 复用
  * [POS]: internal/skillsync 的清单层，按 channel.go 的分支比对本地哈希；被 cmd/skills_list.go 调用，lockPathFunc / skillsDirFunc / inventoryAPIBaseURL 为测试接缝
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -205,6 +206,9 @@ func fetchRemoteSkills(ctx context.Context, channel string) (map[string]string, 
 	return remote, nil
 }
 
+// skills 在元数据不可用时可能写入 64 位目录摘要，不能与 GitHub 的树 SHA-1 比较。
+var gitTreeSHA1 = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
+
 // List 合并本地 lockfile 与 GitHub 远端状态，产出按名字排序的 Make platform skills 清单。
 // 远端失败不是错误：全部已装条目降级 StatusUnknown，错误进 Inventory.RemoteErr。
 func List(ctx context.Context, channel string) Inventory {
@@ -226,7 +230,8 @@ func List(ctx context.Context, channel string) Inventory {
 	skills := make([]SkillInfo, 0, len(names))
 	for name := range names {
 		entry, installed := local[name]
-		info := SkillInfo{Name: name, RemoteHash: remote[name]}
+		remoteHash, published := remote[name]
+		info := SkillInfo{Name: name, RemoteHash: remoteHash}
 		if installed {
 			info.Channel = installedChannel(entry.Ref)
 			info.Ref = entry.Ref
@@ -240,9 +245,11 @@ func List(ctx context.Context, channel string) Inventory {
 			info.Status = StatusUnknown
 		case !installed:
 			info.Status = StatusNotInstalled
-		case remote[name] == "":
+		case !published:
 			info.Status = StatusRemovedUpstream
-		case remote[name] == entry.SkillFolderHash:
+		case !gitTreeSHA1.MatchString(remoteHash) || !gitTreeSHA1.MatchString(entry.SkillFolderHash):
+			info.Status = StatusUnknown
+		case strings.EqualFold(remoteHash, entry.SkillFolderHash):
 			info.Status = StatusUpToDate
 		default:
 			info.Status = StatusOutdated

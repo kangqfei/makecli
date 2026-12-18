@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 event.go、cmd 的测试辅助、net/http/httptest
- * [OUTPUT]: 覆盖事件命令的请求、输出、权限错误和重试计数约束
+ * [OUTPUT]: 覆盖事件命令的请求、输出、通知时间范围、权限错误和重试计数约束
  * [POS]: cmd/event 的 CLI 到 HTTP 契约测试
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -275,6 +275,47 @@ func TestEventErrorsDoNotProduceSuccessOutput(t *testing.T) {
 				t.Errorf("calls = %d, err = %v, stdout = %q; expected %s", calls.Load(), err, out, tt.want)
 			}
 		})
+	}
+}
+
+func TestEventNotificationTimeRange(t *testing.T) {
+	const from = "2026-12-15T06:00:00Z"
+	const to = "2026-12-15T06:30:00Z"
+	cmd := newEventNotificationListCmd()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"--help"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"requires --event-time-to", "requires --event-time-from", "inclusive", "exclusive", "--event-time-from " + from + " --event-time-to " + to} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("missing help: %s", want)
+		}
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("invalid range should not issue requests")
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer srv.Close()
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--event-time-from", from}, "缺少 --event-time-to"},
+		{[]string{"--event-time-to", to}, "缺少 --event-time-from"},
+		{[]string{"--event-time-from=", "--event-time-to", to}, "--event-time-from 必须"},
+		{[]string{"--event-time-from", from, "--event-time-to", "bad"}, "--event-time-to 必须"},
+		{[]string{"--event-time-from", from, "--event-time-to", "2026-12-15T14:00:00+08:00"}, "必须早于"},
+		{[]string{"--event-time-from", to, "--event-time-to", from}, "必须早于"},
+	} {
+		cmd := agentCreateTestRoot(t, srv.URL)
+		cmd.AddCommand(newEventCmd())
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs(append([]string{"event", "notification", "list", "--app", "demo"}, tc.args...))
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "--event-time-from "+from+" --event-time-to "+to) {
+			t.Errorf("%v: expected %q and example, got %v", tc.args, tc.want, err)
+		}
 	}
 }
 

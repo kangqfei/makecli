@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 context、net/http、net/http/httptest、os、path/filepath、strings、testing
- * [OUTPUT]: 覆盖 lockfile、frontmatter、远端清单及合并状态；已安装 channel/ref 独立于目标通道与内容哈希
+ * [OUTPUT]: 覆盖 lockfile、frontmatter、远端清单、不可比摘要及合并状态；已安装 channel/ref 独立于目标通道与内容哈希
  * [POS]: internal/skillsync 清单层测试，本地数据源用 t.TempDir 隔离文件系统，远端数据源用 httptest 隔离网络
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -44,8 +44,8 @@ func stubSkillsDir(t *testing.T) string {
 const sampleLock = `{
   "version": 3,
   "skills": {
-    "makedsl": {"source": "qfeius/make-platform-skills", "sourceType": "github", "skillFolderHash": "hash-dsl", "installedAt": "2026-07-01T00:00:00.000Z", "updatedAt": "2026-07-02T00:00:00.000Z"},
-    "makeui": {"source": "qfeius/make-platform-skills", "sourceType": "github", "skillFolderHash": "hash-ui", "installedAt": "2026-07-01T00:00:00.000Z", "updatedAt": "2026-07-01T00:00:00.000Z"},
+    "makedsl": {"source": "qfeius/make-platform-skills", "sourceType": "github", "skillFolderHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "installedAt": "2026-07-01T00:00:00.000Z", "updatedAt": "2026-07-02T00:00:00.000Z"},
+    "makeui": {"source": "qfeius/make-platform-skills", "sourceType": "github", "skillFolderHash": "cccccccccccccccccccccccccccccccccccccccc", "installedAt": "2026-07-01T00:00:00.000Z", "updatedAt": "2026-07-01T00:00:00.000Z"},
     "swiftui-pro": {"source": "twostraws/swiftui-agent-skill", "sourceType": "github", "skillFolderHash": "hash-x", "installedAt": "2026-01-01T00:00:00.000Z", "updatedAt": "2026-01-01T00:00:00.000Z"}
   }
 }`
@@ -64,7 +64,7 @@ func TestReadLockFiltersMakeSkills(t *testing.T) {
 	if _, ok := entries["swiftui-pro"]; ok {
 		t.Fatal("third-party skill must be filtered out")
 	}
-	if entries["makedsl"].SkillFolderHash != "hash-dsl" {
+	if entries["makedsl"].SkillFolderHash != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
 		t.Fatalf("unexpected hash: %s", entries["makedsl"].SkillFolderHash)
 	}
 	if entries["makedsl"].UpdatedAt != "2026-07-02T00:00:00.000Z" {
@@ -210,8 +210,8 @@ func stubRemoteAPI(t *testing.T, handler http.HandlerFunc) {
 }
 
 const sampleRemote = `[
-  {"name": "makedsl", "sha": "hash-dsl-new", "type": "dir"},
-  {"name": "makeui", "sha": "hash-ui", "type": "dir"},
+  {"name": "makedsl", "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "type": "dir"},
+  {"name": "makeui", "sha": "cccccccccccccccccccccccccccccccccccccccc", "type": "dir"},
   {"name": "make-app-auth", "sha": "hash-auth", "type": "dir"},
   {"name": "setup-make-poc.md", "sha": "hash-file", "type": "file"}
 ]`
@@ -233,7 +233,7 @@ func TestFetchRemoteSkills(t *testing.T) {
 	if len(remote) != 3 {
 		t.Fatalf("expected 3 dirs (file filtered), got %d", len(remote))
 	}
-	if remote["makedsl"] != "hash-dsl-new" {
+	if remote["makedsl"] != "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" {
 		t.Fatalf("unexpected sha: %s", remote["makedsl"])
 	}
 	if _, ok := remote["setup-make-poc.md"]; ok {
@@ -251,11 +251,37 @@ func TestFetchRemoteSkillsHTTPError(t *testing.T) {
 	}
 }
 
+func TestListIncomparableHashes(t *testing.T) {
+	sha := strings.Repeat("a", 40)
+	for _, tc := range []struct{ name, local, remote, want string }{
+		{"fallback", strings.Repeat("b", 64), sha, StatusUnknown},
+		{"missing-local", "", sha, StatusUnknown},
+		{"missing-remote", sha, "", StatusUnknown},
+		{"invalid", strings.Repeat("x", 40), sha, StatusUnknown},
+		{"same", sha, sha, StatusUpToDate},
+		{"different", strings.Repeat("b", 40), sha, StatusOutdated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stubLockFile(t, `{"version":3,"skills":{"makecli":{"source":"qfeius/make-platform-skills","skillFolderHash":"`+tc.local+`"}}}`)
+			stubSkillsDir(t)
+			stubRemoteAPI(t, func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(`[{"name":"makecli","type":"dir","sha":"`+tc.remote+`"}]`))
+			})
+			for _, channel := range []string{"stable", "beta"} {
+				inv := List(context.Background(), channel)
+				if inv.RemoteErr != nil || len(inv.Skills) != 1 || inv.Skills[0].Status != tc.want {
+					t.Errorf("%s: got %+v, want %s", channel, inv, tc.want)
+				}
+			}
+		})
+	}
+}
+
 func TestListMergesStatuses(t *testing.T) {
-	stubLockFile(t, sampleLock) // makedsl hash-dsl(旧) + makeui hash-ui + swiftui-pro(第三方,被过滤)
+	stubLockFile(t, sampleLock)
 	stubSkillsDir(t)
 	stubRemoteAPI(t, func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(sampleRemote)) // makedsl hash-dsl-new + makeui hash-ui + make-app-auth
+		_, _ = w.Write([]byte(sampleRemote))
 	})
 
 	inv := List(context.Background(), "")
@@ -326,7 +352,7 @@ func TestListLocalOnlySkillIsRemovedUpstream(t *testing.T) {
 	stubLockFile(t, sampleLock)
 	stubSkillsDir(t)
 	stubRemoteAPI(t, func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`[{"name": "makeui", "sha": "hash-ui", "type": "dir"}]`))
+		_, _ = w.Write([]byte(`[{"name": "makeui", "sha": "cccccccccccccccccccccccccccccccccccccccc", "type": "dir"}]`))
 	})
 
 	inv := List(context.Background(), "")

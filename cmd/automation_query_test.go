@@ -22,7 +22,7 @@ func TestAutomationQueriesAndStatus(t *testing.T) {
 		{[]string{"run", "list", "--key", "orders", "--from", "2026-01-01T00:00:00Z"}, "/workflow/v1/automation/runtime-log/run/list", "", map[string]any{"key": "orders", "startedAtFrom": "2026-01-01T00:00:00Z", "pagination": map[string]any{"page": 1, "size": 20}}},
 		{[]string{"run", "get", "9007199254740993"}, "/workflow/v1/automation/runtime-log/run/get", "", map[string]any{"runId": "9007199254740993"}},
 		{[]string{"disable", "orders"}, "/meta/v1/automation", "MakeService.StatusResource", map[string]any{"key": "orders", "type": "Make.Automation", "status": "disabled"}},
-		{[]string{"enable", "orders"}, "/meta/v1/automation", "MakeService.StatusResource", map[string]any{"key": "orders", "type": "Make.Automation", "status": "enabled"}},
+		{[]string{"enable", "orders", "--confirm"}, "/meta/v1/automation", "MakeService.StatusResource", map[string]any{"key": "orders", "type": "Make.Automation", "status": "enabled"}},
 	} {
 		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
 			calls := 0
@@ -100,7 +100,7 @@ func TestAutomationMissingBetaDoesNotUseProduction(t *testing.T) {
 	defer srv.Close()
 	root := agentCreateTestRoot(t, srv.URL)
 	root.AddCommand(newAutomationCmd())
-	root.SetArgs([]string{"automation", "enable", "orders", "--app", "sales"})
+	root.SetArgs([]string{"automation", "enable", "orders", "--confirm", "--app", "sales"})
 	if err := root.Execute(); err == nil || !strings.Contains(err.Error(), "has no beta environment") || !strings.Contains(err.Error(), "--appRole prod") {
 		t.Fatalf("expected an actionable missing environment error, got %v", err)
 	}

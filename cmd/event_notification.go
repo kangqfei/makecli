@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 event.go 的公共选项、输出帮助和 internal/api 的通知客户端
- * [OUTPUT]: 提供通知列表及其事件类型和业务记录 ID、详情和单条人工重试
+ * [OUTPUT]: 提供通知时间范围校验、列表及其事件类型和业务记录 ID、详情和单条人工重试
  * [POS]: cmd/event notification，正文预览由 --include-payload 显式请求
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -15,18 +15,49 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/qfeius/makecli/internal/api"
 	"github.com/spf13/cobra"
 )
+
+const eventRangeExample = "--event-time-from 2026-12-15T06:00:00Z --event-time-to 2026-12-15T06:30:00Z"
+
+func validateEventRange(cmd *cobra.Command, filter api.EventNotificationFilter) error {
+	hasFrom, hasTo := cmd.Flags().Changed("event-time-from"), cmd.Flags().Changed("event-time-to")
+	if !hasFrom && !hasTo {
+		return nil
+	}
+	if !hasFrom {
+		return fmt.Errorf("缺少 --event-time-from，请同时指定起止时间。示例：%s", eventRangeExample)
+	}
+	if !hasTo {
+		return fmt.Errorf("缺少 --event-time-to，请同时指定起止时间。示例：%s", eventRangeExample)
+	}
+	from, err := time.Parse(time.RFC3339, filter.EventTimeFrom)
+	if err != nil {
+		return fmt.Errorf("--event-time-from 必须是 RFC3339 时间。示例：%s", eventRangeExample)
+	}
+	to, err := time.Parse(time.RFC3339, filter.EventTimeTo)
+	if err != nil {
+		return fmt.Errorf("--event-time-to 必须是 RFC3339 时间。示例：%s", eventRangeExample)
+	}
+	if !from.Before(to) {
+		return fmt.Errorf("--event-time-from 必须早于 --event-time-to。示例：%s", eventRangeExample)
+	}
+	return nil
+}
 
 func newEventNotificationListCmd() *cobra.Command {
 	var opts eventListOptions
 	var filter api.EventNotificationFilter
 	cmd := &cobra.Command{
 		Use: "list", Short: "List event notifications in an app", Args: cobra.NoArgs, SilenceUsage: true,
-		Example: "  makecli event notification list --app visit_app",
+		Example: "  makecli event notification list --app visit_app\n  makecli event notification list --app visit_app " + eventRangeExample,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := validateEventRange(cmd, filter); err != nil {
+				return err
+			}
 			appKey, client, output, err := opts.client(cmd.Context())
 			if err != nil {
 				return err
@@ -58,8 +89,8 @@ func newEventNotificationListCmd() *cobra.Command {
 	cmd.Flags().StringVar(&filter.NotificationID, "notification-id", "", "filter by notification ID")
 	cmd.Flags().StringVar(&filter.EventID, "event-id", "", "filter by event ID")
 	cmd.Flags().StringSliceVar(&filter.Statuses, "status", nil, "filter by status (e.g. BLOCKED,PROCESS_BLOCKED)")
-	cmd.Flags().StringVar(&filter.EventTimeFrom, "event-time-from", "", "start of event time range (RFC3339)")
-	cmd.Flags().StringVar(&filter.EventTimeTo, "event-time-to", "", "end of event time range (RFC3339)")
+	cmd.Flags().StringVar(&filter.EventTimeFrom, "event-time-from", "", "inclusive start (RFC3339); requires --event-time-to and must be earlier")
+	cmd.Flags().StringVar(&filter.EventTimeTo, "event-time-to", "", "exclusive end (RFC3339); requires --event-time-from")
 	return cmd
 }
 
