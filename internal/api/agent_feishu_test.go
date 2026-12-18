@@ -152,15 +152,16 @@ func TestFeishuRegistrationFlowAndRedaction(t *testing.T) {
 		t.Fatalf("UpdateFeishuCredentials failed: res=%+v err=%v", upd, err)
 	}
 
-	// m-04: Reject missing required syncedToFeishu field while accepting explicit syncedToFeishu=false.
+	// m-04: Reject missing required syncedToFeishu field as AmbiguousResponseError while accepting explicit syncedToFeishu=false.
 	cEmpty := New("https://example.invalid/api/make", "tok", WithAppRole(RoleBeta))
 	cEmpty.httpClient.Transport = agentTransport(func(_ *http.Request) (*http.Response, error) {
 		return testResponse(200, `{"code":200,"msg":"ok","data":{}}`), nil
 	})
+	var ambigErr *AmbiguousResponseError
 	if _, err := cEmpty.UpdateFeishuCredentials(ctx, FeishuCredentialsUpdateRequest{
 		AppKey: "demo_beta_", AgentKey: "bot1", AppSecret: "sec",
-	}); err == nil || !strings.Contains(err.Error(), "syncedToFeishu") {
-		t.Fatalf("expected missing syncedToFeishu error, got: %v", err)
+	}); err == nil || !strings.Contains(err.Error(), "syncedToFeishu") || !errors.As(err, &ambigErr) || !ambigErr.AmbiguousSubmitOutcome() {
+		t.Fatalf("expected AmbiguousResponseError for missing syncedToFeishu, got: %v", err)
 	}
 	cFalse := New("https://example.invalid/api/make", "tok", WithAppRole(RoleBeta))
 	cFalse.httpClient.Transport = agentTransport(func(_ *http.Request) (*http.Response, error) {
@@ -171,6 +172,65 @@ func TestFeishuRegistrationFlowAndRedaction(t *testing.T) {
 	})
 	if err != nil || updFalse.SyncedToFeishu || updFalse.SyncWarning != "skipped" {
 		t.Fatalf("expected explicit syncedToFeishu=false accepted, got res=%+v err=%v", updFalse, err)
+	}
+
+	// R5 Major #1: Real HTTP/2 server sending 200 headers then RST_STREAM during body read
+	// returns AmbiguousResponseError (preserved through redaction) with zero secret leak.
+	h2Srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"code":200,"msg":"ok","data":`))
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		panic(http.ErrAbortHandler)
+	}))
+	h2Srv.EnableHTTP2 = true
+	h2Srv.StartTLS()
+	defer h2Srv.Close()
+
+	cH2 := New(h2Srv.URL, "tok", WithAppRole(RoleBeta))
+	cH2.httpClient = h2Srv.Client()
+	canary := "h2-rst-secret-canary-999"
+	_, h2Err := cH2.UpdateFeishuCredentials(ctx, FeishuCredentialsUpdateRequest{
+		AppKey: "demo_beta_", AgentKey: "bot1", AppSecret: canary,
+	})
+	var h2Ambig *AmbiguousResponseError
+	if h2Err == nil || !errors.As(h2Err, &h2Ambig) || !h2Ambig.AmbiguousSubmitOutcome() {
+		t.Fatalf("expected AmbiguousResponseError on HTTP/2 body RST_STREAM, got: %v", h2Err)
+	}
+	if strings.Contains(h2Err.Error(), canary) {
+		t.Fatalf("HTTP/2 body RST_STREAM error leaked secret canary: %v", h2Err)
+	}
+
+	// Vault create / replace incomplete 200 receipts also wrap AmbiguousResponseError, while 409 does not.
+	cVaultIncomplete := New("https://example.invalid/api/make", "tok")
+	cVaultIncomplete.httpClient.Transport = agentTransport(func(_ *http.Request) (*http.Response, error) {
+		return testResponse(200, `{"code":200,"msg":"ok","data":{}}`), nil
+	})
+	secVal := "vault-sec"
+	_, vCreateErr := cVaultIncomplete.CreateVaultCredential(ctx, VaultCreateRequest{
+		VaultScope: VaultScope{AppID: "1", AppKey: "shop_beta_", AppRole: RoleBeta},
+		Category:   VaultCategoryShared, ReferenceName: "G", Target: "https://git.qtech.cn", Kind: VaultKindSecret,
+		Credential: &VaultCredentialInput{Value: &secVal},
+	})
+	var vAmbig *AmbiguousResponseError
+	if vCreateErr == nil || !errors.As(vCreateErr, &vAmbig) {
+		t.Fatalf("expected AmbiguousResponseError on incomplete vault create 200 receipt, got: %v", vCreateErr)
+	}
+	cVault409 := New("https://example.invalid/api/make", "tok")
+	cVault409.httpClient.Transport = agentTransport(func(_ *http.Request) (*http.Response, error) {
+		return testResponse(200, `{"code":409,"msg":"version conflict"}`), nil
+	})
+	_, v409Err := cVault409.ReplaceVaultCredential(ctx, VaultReplaceRequest{
+		VaultScope: VaultScope{AppID: "1", AppKey: "shop_beta_", AppRole: RoleBeta},
+		Category:   VaultCategoryShared, ConnectionID: "vc2_0123456789abcdef0123456789abcdef", Version: 1,
+		Credential: &VaultCredentialInput{Value: &secVal},
+	})
+	var v409Ambig *AmbiguousResponseError
+	if v409Err == nil || errors.As(v409Err, &v409Ambig) {
+		t.Fatalf("409 VaultError must NOT wrap AmbiguousResponseError, got: %v", v409Err)
 	}
 }
 

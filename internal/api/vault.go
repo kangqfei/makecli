@@ -167,14 +167,14 @@ func vaultDo[T any](ctx context.Context, c *Client, appKey, target string, body 
 	trimmed := bytes.TrimSpace(envelope.Data)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		if requireData {
-			return nil, fmt.Errorf("保险箱响应缺少 data")
+			return nil, &AmbiguousResponseError{Err: fmt.Errorf("保险箱响应缺少 data")}
 		}
 		var out T
 		return &out, nil
 	}
 	var out T
 	if err := json.Unmarshal(trimmed, &out); err != nil {
-		return nil, fmt.Errorf("无效的保险箱响应: %w", err)
+		return nil, &AmbiguousResponseError{Err: fmt.Errorf("无效的保险箱响应: %w", err)}
 	}
 	return &out, nil
 }
@@ -262,7 +262,7 @@ func (c *Client) CreateVaultCredential(ctx context.Context, req VaultCreateReque
 		return nil, redactVaultCredError(err, req.Credential)
 	}
 	if res.ConnectionID == "" || res.Version < 1 {
-		return nil, fmt.Errorf("保险箱创建响应缺少 connectionId 或 version")
+		return nil, &AmbiguousResponseError{Err: fmt.Errorf("保险箱创建响应缺少 connectionId 或 version")}
 	}
 	return res, nil
 }
@@ -274,10 +274,10 @@ func (c *Client) ReplaceVaultCredential(ctx context.Context, req VaultReplaceReq
 		return nil, redactVaultCredError(err, req.Credential)
 	}
 	if res.ConnectionID == "" || res.ConnectionID != req.ConnectionID {
-		return nil, fmt.Errorf("保险箱轮换响应 connectionId 不一致")
+		return nil, &AmbiguousResponseError{Err: fmt.Errorf("保险箱轮换响应 connectionId 不一致")}
 	}
 	if res.Version <= req.Version {
-		return nil, fmt.Errorf("保险箱轮换响应版本号未递增（expected > %d, got %d）", req.Version, res.Version)
+		return nil, &AmbiguousResponseError{Err: fmt.Errorf("保险箱轮换响应版本号未递增（expected > %d, got %d）", req.Version, res.Version)}
 	}
 	return res, nil
 }

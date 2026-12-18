@@ -163,7 +163,7 @@ func (c *Client) StartFeishuRegistration(ctx context.Context, req FeishuRegistra
 		return nil, redactSecretsFromErr(err, req.AgentToken)
 	}
 	if res.SessionID == "" || res.VerificationURL == "" {
-		return nil, fmt.Errorf("飞书注册响应缺少 sessionId 或 verificationUrl")
+		return nil, &AmbiguousResponseError{Err: fmt.Errorf("飞书注册响应缺少 sessionId 或 verificationUrl")}
 	}
 	return res, nil
 }
@@ -200,7 +200,7 @@ func (c *Client) UpdateFeishuCredentials(ctx context.Context, req FeishuCredenti
 		return nil, redactSecretsFromErr(err, req.AppSecret, req.EncryptKey, req.VerificationToken, req.AgentToken)
 	}
 	if wire.SyncedToFeishu == nil {
-		return nil, fmt.Errorf("飞书凭据更新响应缺少 syncedToFeishu")
+		return nil, &AmbiguousResponseError{Err: fmt.Errorf("飞书凭据更新响应缺少 syncedToFeishu")}
 	}
 	return &FeishuCredentialsUpdateResponse{
 		SyncedToFeishu:     *wire.SyncedToFeishu,

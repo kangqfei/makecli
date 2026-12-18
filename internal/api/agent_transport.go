@@ -420,7 +420,7 @@ func agentCallContext[T any](ctx context.Context, c *Client, app, path, verb str
 		return nil, fmt.Errorf("Agent 响应: %w", err)
 	}
 	if r.Data == nil {
-		return nil, fmt.Errorf("Agent 响应缺少 key 或 data")
+		return nil, &AmbiguousResponseError{Err: fmt.Errorf("Agent 响应缺少 key 或 data")}
 	}
 	if ack, ok := any(r.Data).(interface{ setCapabilities([]string) }); ok {
 		ack.setCapabilities(r.accepted)

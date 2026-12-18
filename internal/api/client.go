@@ -69,6 +69,29 @@ type BusinessConflictError struct{ Message string }
 
 func (e *BusinessConflictError) Error() string { return e.Message }
 
+// AmbiguousResponseError 表示请求已送达服务端并进入响应阶段，但在读取响应正文或校验成功回执时失败，
+// 客户端无法确认远端事务是否已提交；供安全输入层据此归类为 ErrSubmitOutcomeUnknown。
+type AmbiguousResponseError struct {
+	Err error
+}
+
+func (e *AmbiguousResponseError) Error() string {
+	if e == nil || e.Err == nil {
+		return "ambiguous response outcome"
+	}
+	return e.Err.Error()
+}
+
+func (e *AmbiguousResponseError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// AmbiguousSubmitOutcome 实现 secureinput.AmbiguousOutcomeError 行为接口。
+func (e *AmbiguousResponseError) AmbiguousSubmitOutcome() bool { return true }
+
 // conflictData 承载 409 唯一性冲突响应的 data 形态（constraint + fields）。
 type conflictData struct {
 	Constraint string   `json:"constraint"`
@@ -779,7 +802,7 @@ func (c *Client) requestContext(ctx context.Context, method, target, path string
 		raw, err = io.ReadAll(resp.Body)
 	}
 	if err != nil {
-		return fmt.Errorf("读取响应失败: %w", err)
+		return &AmbiguousResponseError{Err: fmt.Errorf("读取响应失败: %w", err)}
 	}
 	if debug != nil {
 		debug.response(resp, raw)
@@ -805,11 +828,14 @@ func (c *Client) requestContext(ctx context.Context, method, target, path string
 		dec := json.NewDecoder(bytes.NewReader(raw))
 		dec.UseNumber()
 		if err := dec.Decode(result); err != nil {
-			return fmt.Errorf("无效的响应格式: %w", err)
+			return &AmbiguousResponseError{Err: fmt.Errorf("无效的响应格式: %w", err)}
 		}
 		return nil
 	}
 	if err := json.Unmarshal(raw, result); err != nil {
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return &AmbiguousResponseError{Err: fmt.Errorf("无效的响应格式: %w", err)}
+		}
 		return fmt.Errorf("无效的响应格式: %w", err)
 	}
 	return nil

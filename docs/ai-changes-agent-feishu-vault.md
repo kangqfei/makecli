@@ -44,6 +44,9 @@
   - `internal/secureinput/page.go` 移除 `resp.json().catch(() => ({}))` 吞错，仅允许显式 `422 validation_error` 保留输入重试；响应正文中断、截断 JSON 或其他异常响应一律立即清屏、恢复密码遮罩、停表并锁死表单。
   - `internal/secureinput/session.go` + `page.go` 强化无脚本安全降级：CSP `form-action` 收紧为 `'none'`、表单显式 `method="post"`、`<input>` 移除 HTML `name` 改为 `data-field` 且控件默认 `disabled` 配合 `<noscript>` 提示，仅在 JS 注册拦截器后开放交互；`isAmbiguousSubmitError` 细化区分建连前 `dial` 失败与发包后 `ECONNRESET`/`EPIPE`/读写入中断，并统一 `failOrReopen` 在状态锁内判别 `runCtx.Err()` 消除校验失败与取消交错竞态。
   - `cmd/agent_vault.go` 拒绝 `--input stdin` 在开启回显的真实交互 TTY 中直接录入密值，明确引导使用管道/重定向或默认 `127.0.0.1` 安全输入页；`cmd/agent_channel_feishu.go`、`cmd/agent_channel.go` 与 `internal/api/agent_feishu.go` 同步收口配置范围提示顺序、重复飞书绑定错误区分及 `UpdateFeishuCredentials` `syncedToFeishu` 必填字段校验。
+- **五轮终审最终收口**：
+  - `internal/api` 新增 `AmbiguousResponseError`（实现 `secureinput.AmbiguousOutcomeError` 行为接口），对响应正文读取中断（含 HTTP/2 响应头后 `RST_STREAM`）及 HTTP 200 成功码但回执畸形/缺关键字段的场景显式归类为结果未知；`internal/secureinput/session.go` 将 `AmbiguousOutcomeError` 判定与建连前 `dial`/`DNSError` 排除提前至底层错误判断之前，避免建连阶段 reset/timeout 误报结果未知。
+  - `internal/secureinput/page.go` 将取消按钮在网络断连、响应正文中断、截断 JSON 及未确认回执下统一收敛为清屏、恢复遮罩、停表并锁死表单（保留 `409 submit_in_progress` 独立语义），并将共享 `<noscript>` 文案修正为通用浏览器启用脚本提示；补齐真实 HTTP/2 `RST_STREAM`、取消断连矩阵与基于服务端同步点的 T-03 回归测试。
 
 ## 验证范围
 

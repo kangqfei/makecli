@@ -14,11 +14,17 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
 
 var csrfLineRe = regexp.MustCompile(`const csrf = "([0-9a-f]{64})";`)
+
+type stubAmbiguousErr struct{ msg string }
+
+func (e stubAmbiguousErr) Error() string              { return e.msg }
+func (stubAmbiguousErr) AmbiguousSubmitOutcome() bool { return true }
 
 func baseTestSpec() SessionSpec {
 	return SessionSpec{
@@ -710,9 +716,16 @@ func TestRunInFlightCancelAndTimeoutPropagateBaseContext(t *testing.T) {
 		}
 	})
 
-	t.Run("T-03: parent cancel during POST body read before onSubmit returns ErrCancelled without invoking handler", func(t *testing.T) {
+	t.Run("T-03: parent cancel while server is inside handleSubmit body read rejects complete valid JSON without calling onSubmit", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		var called atomic.Bool
+		enteredBodyRead := make(chan struct{})
+		origHook := onSubmitBodyReadTestHook
+		onSubmitBodyReadTestHook = func() {
+			close(enteredBodyRead)
+		}
+		defer func() { onSubmitBodyReadTestHook = origHook }()
+
 		info, doneCh := startTestSession(t, ctx, baseTestSpec(), func(_ context.Context, _ map[string]string) (SubmitResult, error) {
 			called.Store(true)
 			return SubmitResult{}, nil
@@ -722,11 +735,6 @@ func TestRunInFlightCancelAndTimeoutPropagateBaseContext(t *testing.T) {
 		origin := "http://" + u.Host
 
 		pr, pw := io.Pipe()
-		bodyReading := make(chan struct{})
-		go func() {
-			_, _ = pw.Write([]byte(`{"values":{"val`))
-			close(bodyReading)
-		}()
 		reqDone := make(chan struct{})
 		go func() {
 			defer close(reqDone)
@@ -740,15 +748,98 @@ func TestRunInFlightCancelAndTimeoutPropagateBaseContext(t *testing.T) {
 				_ = resp.Body.Close()
 			}
 		}()
-		waitSignal(t, bodyReading, "server started reading POST body")
-		time.Sleep(25 * time.Millisecond)
+
+		// Wait for deterministic server-side proof that handleSubmit entered stateSubmitting & reached io.ReadAll.
+		waitSignal(t, enteredBodyRead, "handleSubmit entered body read")
 		cancel()
+		// Now deliver a 100% COMPLETE, VALID JSON payload so only the pre-onSubmit cancel guard prevents calling onSubmit.
+		_, _ = pw.Write([]byte(`{"values":{"value":"valid-secret"}}`))
 		_ = pw.Close()
 
 		out := <-doneCh
 		<-reqDone
 		if !errors.Is(out.err, ErrCancelled) || errors.Is(out.err, ErrSubmitOutcomeUnknown) || called.Load() {
 			t.Fatalf("expected clean ErrCancelled before onSubmit, got err=%v called=%v", out.err, called.Load())
+		}
+	})
+
+	t.Run("R5 Major #1: real HTTP/2 RST_STREAM during response body read maps to 504 submit_outcome_unknown", func(t *testing.T) {
+		h2Srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"code":200,"data":`))
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			// Triggers real HTTP/2 RST_STREAM frame after headers & partial body were sent.
+			panic(http.ErrAbortHandler)
+		}))
+		h2Srv.EnableHTTP2 = true
+		h2Srv.StartTLS()
+		defer h2Srv.Close()
+
+		var sawHTTP2 atomic.Bool
+		h2Client := h2Srv.Client()
+		info, doneCh := startTestSession(t, context.Background(), baseTestSpec(), func(submitCtx context.Context, _ map[string]string) (SubmitResult, error) {
+			req, _ := http.NewRequestWithContext(submitCtx, http.MethodPost, h2Srv.URL, strings.NewReader(`{"secret":"x"}`))
+			resp, err := h2Client.Do(req)
+			if err != nil {
+				return SubmitResult{}, err
+			}
+			defer func() { _ = resp.Body.Close() }()
+			if resp.ProtoMajor == 2 {
+				sawHTTP2.Store(true)
+			}
+			_, readErr := io.ReadAll(resp.Body)
+			return SubmitResult{}, readErr
+		})
+		_, _, csrf := fetchFormAndCSRF(t, info.URL)
+		u, _ := url.Parse(info.URL)
+		origin := "http://" + u.Host
+
+		status, data, err := postJSON(t, info.URL+"/submit", origin, csrf, `{"values":{"value":"h2-rst"}}`)
+		if err != nil || status != http.StatusGatewayTimeout || data["code"] != "submit_outcome_unknown" {
+			t.Fatalf("expected 504 submit_outcome_unknown on HTTP/2 body RST_STREAM, got status=%d data=%+v err=%v", status, data, err)
+		}
+		if !sawHTTP2.Load() {
+			t.Fatalf("expected HTTP/2 protocol in test server")
+		}
+		out := <-doneCh
+		if !errors.Is(out.err, ErrSubmitOutcomeUnknown) {
+			t.Fatalf("expected ErrSubmitOutcomeUnknown on HTTP/2 body RST_STREAM, got: %v", out.err)
+		}
+	})
+
+	t.Run("R5 Major #1 & Minor #3: AmbiguousOutcomeError maps to 504 while dial-phase reset/timeout/DNS remain definite failures", func(t *testing.T) {
+		info, doneCh := startTestSession(t, context.Background(), baseTestSpec(), func(_ context.Context, _ map[string]string) (SubmitResult, error) {
+			return SubmitResult{}, stubAmbiguousErr{msg: "incomplete 200 receipt"}
+		})
+		_, _, csrf := fetchFormAndCSRF(t, info.URL)
+		u, _ := url.Parse(info.URL)
+		origin := "http://" + u.Host
+
+		status, data, err := postJSON(t, info.URL+"/submit", origin, csrf, `{"values":{"value":"incomplete-200"}}`)
+		if err != nil || status != http.StatusGatewayTimeout || data["code"] != "submit_outcome_unknown" {
+			t.Fatalf("expected 504 submit_outcome_unknown for AmbiguousOutcomeError, got status=%d data=%+v err=%v", status, data, err)
+		}
+		out := <-doneCh
+		if !errors.Is(out.err, ErrSubmitOutcomeUnknown) {
+			t.Fatalf("expected ErrSubmitOutcomeUnknown, got: %v", out.err)
+		}
+
+		// Dial-phase errors wrapping ECONNRESET, DeadlineExceeded, or DNSError MUST NOT be misclassified as unknown.
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{"dial ECONNRESET", &url.Error{Op: "Post", URL: "https://example.invalid", Err: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNRESET}}},
+			{"dial DeadlineExceeded", &url.Error{Op: "Post", URL: "https://example.invalid", Err: &net.OpError{Op: "dial", Net: "tcp", Err: context.DeadlineExceeded}}},
+			{"DNS timeout", &url.Error{Op: "Post", URL: "https://example.invalid", Err: &net.DNSError{Name: "example.invalid", IsTimeout: true}}},
+		} {
+			if isAmbiguousSubmitError(tc.err) {
+				t.Errorf("%s: expected definite pre-send failure (false), got ambiguous (true)", tc.name)
+			}
 		}
 	})
 

@@ -62,6 +62,9 @@ func TestPageScriptDOMBehavior(t *testing.T) {
 	if regexp.MustCompile(`<input[^>]*\bname=`).MatchString(htmlOut) {
 		t.Fatalf("rendered <input> must not declare HTML name attribute to prevent native GET/form serialization")
 	}
+	if strings.Contains(htmlOut, "--input stdin") {
+		t.Fatalf("shared <noscript> notice must not recommend Vault-only --input stdin flag")
+	}
 	m := inlineScriptRe.FindStringSubmatch(htmlOut)
 	if len(m) != 2 {
 		t.Fatalf("failed to extract inline script from rendered page")
@@ -296,12 +299,39 @@ function runScenario(fetchImpl) {
     assert.strictEqual(env.byId["submit-btn"].disabled, true);
   }
 
-  // 4. M-04: Cancel network failure must NOT claim cancelled.
-  {
-    const env = runScenario(async () => { throw new Error("ECONNREFUSED"); });
+  // 4. R5 Major #2: Cancel network failure, body stream interrupt, truncated JSON, and unrecognized response
+  // MUST all wipe revealed plaintext, restore password mask, stop countdown, lock UI, and block re-submit.
+  for (const tc of [
+    { name: "cancel fetch network failure", impl: async () => { throw new Error("ECONNREFUSED"); } },
+    { name: "cancel HTTP 200 body stream interrupt", impl: async () => ({ ok: true, status: 200, json: async () => { throw new Error("body reset"); } }) },
+    { name: "cancel HTTP 200 truncated JSON", impl: async () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError("Unexpected end of JSON"); } }) },
+    { name: "cancel unrecognized HTTP 500", impl: async () => ({ ok: false, status: 500, json: async () => ({ ok: false, code: "internal" }) }) },
+  ]) {
+    let calls = 0;
+    const env = runScenario(async (...args) => {
+      calls++;
+      return tc.impl(...args);
+    });
+    env.userInput.value = "svc-user";
+    await env.userInput.dispatch("input");
+    env.passInput.value = "revealed-before-cancel";
+    await env.passInput.dispatch("input");
+    await env.eyeBtn.dispatch("click");
+    assert.strictEqual(env.passInput.type, "text", tc.name + ": revealed before cancel");
+
     await env.byId["cancel-btn"].dispatch("click");
-    assert.strictEqual(env.byId["result-view"].classList.contains("hidden"), true);
-    assert.ok(env.byId["err-text"].textContent.includes("取消结果未知"));
+    assert.strictEqual(env.byId["result-view"].classList.contains("hidden"), true, tc.name + ": must not claim cancelled");
+    assert.strictEqual(env.userInput.value, "", tc.name + ": username cleared");
+    assert.strictEqual(env.passInput.value, "", tc.name + ": revealed password wiped");
+    assert.strictEqual(env.passInput.type, "password", tc.name + ": password mask restored");
+    assert.strictEqual(env.byId["submit-btn"].disabled, true, tc.name + ": submit locked");
+    assert.strictEqual(env.byId["cancel-btn"].disabled, true, tc.name + ": cancel locked");
+    assert.strictEqual(env.eyeBtn.disabled, true, tc.name + ": eye locked");
+    assert.strictEqual(env.isCleared(), true, tc.name + ": countdown stopped");
+    assert.ok(env.byId["err-text"].textContent.includes("取消结果未知"), tc.name + ": unknown cancel guidance");
+
+    await env.form.dispatch("submit");
+    assert.strictEqual(calls, 1, tc.name + ": blocked subsequent submit");
   }
 
   // 5. M-04: Cancel returning 200 ok+cancelled=true shows cancelled result view.

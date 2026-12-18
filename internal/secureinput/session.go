@@ -54,6 +54,15 @@ var ErrTimedOut = errors.New("secure input session timed out")
 // ErrSubmitOutcomeUnknown 表示提交已发往远端期间会话被中断或超时，CLI 无法确认远端是否已落库。
 var ErrSubmitOutcomeUnknown = errors.New("secure input interrupted while submission was in flight; verify current state in target environment")
 
+// AmbiguousOutcomeError 可由 API 传输层或调用方错误实现，显式标记请求已进入响应读取或回执校验阶段但结果未知。
+type AmbiguousOutcomeError interface {
+	error
+	AmbiguousSubmitOutcome() bool
+}
+
+// onSubmitBodyReadTestHook 仅用于单元测试同步确认服务端已进入 stateSubmitting 并开始读体；生产环境恒为 nil。
+var onSubmitBodyReadTestHook func()
+
 // ValidationError 表示提交回调返回了可由用户在当前页面修正的输入错误（不得回显密值）。
 type ValidationError struct {
 	Message string
@@ -313,12 +322,16 @@ func isAmbiguousSubmitError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) ||
-		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.EPIPE) {
+	// 1. 传输层显式标记（响应正文读取中断、HTTP/2 流重置、成功状态码但回执不完整等）直接判定为结果未知。
+	var ambig AmbiguousOutcomeError
+	if errors.As(err, &ambig) && ambig.AmbiguousSubmitOutcome() {
 		return true
 	}
-	// 区分请求发送前明确的建连/DNS 失败与建连后的读写中断（连接重置、对端关闭等）。
+	// 2. 优先排除请求尚未发出前的建连/DNS 失败（含 dial 阶段 ECONNREFUSED / ECONNRESET / timeout）。
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return false
+	}
 	var opErr *net.OpError
 	if errors.As(err, &opErr) {
 		if opErr.Op == "dial" {
@@ -328,21 +341,31 @@ func isAmbiguousSubmitError(err error) bool {
 			return true
 		}
 	}
+	// 3. 其余在途上下文中止、EOF、连接关闭、连接重置或读写超时均视为结果未知。
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.EPIPE) {
+		return true
+	}
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		return true
 	}
+	// 4. 兜底识别未被 API 层包装的 HTTP/2 流重置或传输断连错误。
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) && urlErr.Err != nil {
-		var dnsErr *net.DNSError
-		if errors.As(urlErr.Err, &dnsErr) {
-			return false
+		if isAmbiguousHTTP2Text(urlErr.Err.Error()) {
+			return true
 		}
-		lower := strings.ToLower(urlErr.Err.Error())
-		for _, needle := range []string{"http2:", "stream error:", "connection reset", "broken pipe", "server closed", "unexpected eof"} {
-			if strings.Contains(lower, needle) {
-				return true
-			}
+	}
+	return isAmbiguousHTTP2Text(err.Error())
+}
+
+func isAmbiguousHTTP2Text(msg string) bool {
+	lower := strings.ToLower(msg)
+	for _, needle := range []string{"http2:", "stream error:", "connection reset by peer", "broken pipe", "server closed idle connection"} {
+		if strings.Contains(lower, needle) {
+			return true
 		}
 	}
 	return false
@@ -493,6 +516,10 @@ func (s *session) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 	attempts := s.attempts
 	s.mu.Unlock()
+
+	if onSubmitBodyReadTestHook != nil {
+		onSubmitBodyReadTestHook()
+	}
 
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxSubmitBodyBytes))
 	if err != nil {

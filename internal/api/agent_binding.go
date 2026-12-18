@@ -72,5 +72,9 @@ func (c *Client) mutateBindingContext(ctx context.Context, t BindingTarget, verb
 	if err != nil {
 		return nil, err
 	}
-	return checkedAgent(a, t.AgentKey, t.AppKey)
+	checked, err := checkedAgent(a, t.AgentKey, t.AppKey)
+	if err != nil {
+		return nil, &AmbiguousResponseError{Err: err}
+	}
+	return checked, nil
 }

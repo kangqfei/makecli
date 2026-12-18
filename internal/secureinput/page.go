@@ -852,7 +852,7 @@ const formPageHTML = `<!DOCTYPE html>
 
         <noscript>
           <div class="notice error show" role="alert">
-            <span>本页面需要启用 JavaScript 以通过同源安全通道提交密值；脚本未加载时表单保持禁用，请启用脚本或返回终端改用管道 --input stdin。</span>
+            <span>本页面需要启用 JavaScript 以通过本机同源安全通道提交密值；脚本未加载时表单保持禁用，请在当前浏览器启用 JavaScript 后重试，或返回终端查看命令说明。</span>
           </div>
         </noscript>
 
@@ -1307,8 +1307,24 @@ const formPageHTML = `<!DOCTYPE html>
         headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
         body: "{}"
       });
-      const data = await resp.json().catch(() => ({}));
-      if (resp.ok && data.ok && data.cancelled === true) {
+      let data;
+      try {
+        data = await resp.json();
+      } catch (_) {
+        clearInterval(timer);
+        clearInputs();
+        setClosedState();
+        showError("读取取消响应时连接中断或响应不完整，取消结果未知；页面已清除输入并关闭，请返回终端核对最终状态。");
+        return;
+      }
+      if (!data || typeof data !== "object") {
+        clearInterval(timer);
+        clearInputs();
+        setClosedState();
+        showError("取消响应格式无效，取消结果未知；页面已清除输入并关闭，请返回终端核对最终状态。");
+        return;
+      }
+      if (resp.ok && data.ok === true && data.cancelled === true) {
         clearInterval(timer);
         showResult("已取消本次安全录入", "本机一次性端口已自动关闭，未向服务端发送任何凭据。可以关闭此标签页。", [], true);
         return;
@@ -1318,18 +1334,15 @@ const formPageHTML = `<!DOCTYPE html>
         setInteractiveDisabled(submitting || closed);
         return;
       }
-      if (resp.status === 410 || data.code === "session_closed" || data.code === "session_expired") {
-        clearInterval(timer);
-        clearInputs();
-        setClosedState();
-        showError(data.message || "会话已结束，无法确认取消状态，请返回终端查看最终结果。");
-        return;
-      }
-      showError(data.message || "取消请求未被会话确认，请返回终端核对最终结果。");
-      setInteractiveDisabled(submitting || closed);
+      clearInterval(timer);
+      clearInputs();
+      setClosedState();
+      showError(data.message || "取消请求未被会话确认，取消结果未知；页面已清除输入并关闭，请返回终端核对最终状态。");
     } catch (_) {
-      showError("无法连接本机 CLI 会话，取消结果未知（会话可能已提交、取消或超时），请返回终端确认最终状态。");
-      setInteractiveDisabled(submitting || closed);
+      clearInterval(timer);
+      clearInputs();
+      setClosedState();
+      showError("无法连接本机 CLI 会话，取消结果未知；页面已清除输入并关闭，请返回终端核对最终状态。");
     }
   });
 
