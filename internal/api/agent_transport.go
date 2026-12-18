@@ -3,9 +3,11 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
@@ -59,6 +61,17 @@ func (e *AgentError) Unwrap() error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// DefiniteSubmitOutcome 标记结构化业务错误或明确 4xx 拒绝（排除网关 502/504），确保安全输入层不会因错误文案子串误判为结果未知。
+func (e *AgentError) DefiniteSubmitOutcome() bool {
+	if e == nil {
+		return false
+	}
+	if isAmbiguousGatewayCode(e.HTTPStatus) || isAmbiguousGatewayCode(e.Code) {
+		return false
+	}
+	return e.parsedEnvelope || (e.HTTPStatus >= 400 && e.HTTPStatus < 500)
 }
 
 func (e *AgentError) Error() string {
@@ -124,9 +137,9 @@ func checkAgentResponse(status int, raw []byte, headers [][2]string) error {
 	headErr := json.Unmarshal(raw, &head)
 	if (headErr != nil || head.Code == nil) && status < 400 {
 		if headErr != nil {
-			return fmt.Errorf("无效的 Agent 响应: %w", headErr)
+			return &AmbiguousResponseError{HTTPStatus: status, Err: fmt.Errorf("无效的 Agent 响应: %w", headErr)}
 		}
-		return fmt.Errorf("无效的 Agent 响应: 缺少 code")
+		return &AmbiguousResponseError{HTTPStatus: status, Err: fmt.Errorf("无效的 Agent 响应: 缺少 code")}
 	}
 	if status == 200 && head.Code != nil && *head.Code == 200 {
 		return nil
@@ -152,6 +165,9 @@ func checkAgentResponse(status int, raw []byte, headers [][2]string) error {
 		parsed.Data.RequestID = clean(parsed.Data.RequestID)
 		parsed.Data.CurrentRevision = clean(parsed.Data.CurrentRevision)
 		parsed.Data.Details = safeDetail(parsed.Data.Details, clean)
+		if isAmbiguousGatewayCode(status) || isAmbiguousGatewayCode(parsed.Code) {
+			return &AmbiguousResponseError{HTTPStatus: status, Err: &parsed}
+		}
 		return &parsed
 	}
 	var e AgentError
@@ -166,6 +182,9 @@ func checkAgentResponse(status int, raw []byte, headers [][2]string) error {
 	e.Data.RequestID = clean(e.Data.RequestID)
 	e.Data.CurrentRevision = clean(e.Data.CurrentRevision)
 	e.Data.Details = safeDetail(e.Data.Details, clean)
+	if isAmbiguousGatewayCode(status) || isAmbiguousGatewayCode(e.Code) {
+		return &AmbiguousResponseError{HTTPStatus: status, Err: &e}
+	}
 	return &e
 }
 
@@ -410,12 +429,16 @@ type agentEnvelope[T any] struct {
 }
 
 func agentCall[T any](c *Client, app, path, verb string, body any) (*T, error) {
+	return agentCallContext[T](context.Background(), c, app, path, verb, body)
+}
+
+func agentCallContext[T any](ctx context.Context, c *Client, app, path, verb string, body any) (*T, error) {
 	var r agentEnvelope[*T]
-	if err := c.ForApp(app).do("MakeService."+verb, "/agent/v1/"+path, body, &r); err != nil {
+	if err := c.ForApp(app).requestContext(ctx, "POST", "MakeService."+verb, "/agent/v1/"+path, body, &r); err != nil {
 		return nil, fmt.Errorf("Agent 响应: %w", err)
 	}
 	if r.Data == nil {
-		return nil, fmt.Errorf("Agent 响应缺少 key 或 data")
+		return nil, &AmbiguousResponseError{HTTPStatus: http.StatusOK, Err: fmt.Errorf("Agent 响应缺少 key 或 data")}
 	}
 	if ack, ok := any(r.Data).(interface{ setCapabilities([]string) }); ok {
 		ack.setCapabilities(r.accepted)

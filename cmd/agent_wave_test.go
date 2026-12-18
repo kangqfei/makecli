@@ -33,6 +33,11 @@ type waveTransport func(*http.Request) (*http.Response, error)
 func (f waveTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 func runWave(t *testing.T, reply func(waveRequest) any, args ...string) (string, error) {
 	t.Helper()
+	return runWaveWithStdin(t, nil, reply, args...)
+}
+
+func runWaveWithStdin(t *testing.T, stdin io.Reader, reply func(waveRequest) any, args ...string) (string, error) {
+	t.Helper()
 	agentCreateTestRoot(t, "https://example.invalid")
 	prev := http.DefaultTransport
 	defer func() { http.DefaultTransport = prev }()
@@ -40,23 +45,29 @@ func runWave(t *testing.T, reply func(waveRequest) any, args ...string) (string,
 		w := waveRequest{path: strings.TrimPrefix(r.URL.Path, "/api/make/"), action: strings.TrimPrefix(r.Header.Get("X-Make-Target"), "MakeService.")}
 		rawBytes, err := io.ReadAll(r.Body)
 		if err != nil {
-			t.Fatal(err)
+			return nil, fmt.Errorf("read wave request body: %w", err)
 		}
 		w.raw = string(rawBytes)
 		if err := json.Unmarshal(rawBytes, &w.body); err != nil {
-			t.Fatal(err)
+			return nil, fmt.Errorf("decode wave request body: %w", err)
 		}
 		if r.Header.Get("X-Dry-Run") != "" || r.Method != "POST" {
-			t.Fatal("wrong protocol")
+			return nil, fmt.Errorf("wrong protocol: method=%s dryRun=%q", r.Method, r.Header.Get("X-Dry-Run"))
 		}
 		data := reply(w)
 		if resp, ok := data.(*http.Response); ok {
 			return resp, nil
 		}
+		if errVal, ok := data.(error); ok {
+			return nil, errVal
+		}
 		return waveResponse(200, data, true), nil
 	})
 	cmd := newAgentCmd()
 	cmd.SilenceErrors = true
+	if stdin != nil {
+		cmd.SetIn(stdin)
+	}
 	cmd.SetArgs(args)
 	var err error
 	out := captureStdout(t, func() { err = cmd.Execute() })
@@ -171,7 +182,7 @@ func TestWaveNoAccidentalWrites(t *testing.T) {
 	for _, args := range []string{
 		"update demo", "update demo --model a --name new", "update demo --description foo --clear-description",
 		"binding add demo --plugin make_model", "binding update demo --plugin missing --enabled=false", "binding enable demo --plugin a --binding id",
-		"channel enable demo --channel feishu", "skill push demo --key existing", "binding add demo --plugin test --config-json {\"apiKey\":\"hidden\"}",
+		"channel enable demo --channel slack", "skill push demo --key existing", "binding add demo --plugin test --config-json {\"apiKey\":\"hidden\"}",
 		"create demo --model small --plugins-json [{\"pluginKey\":\"make_model\",\"config\":{\"modelKey\":\"large\"}}]",
 	} {
 		_, err := runWave(t, func(w waveRequest) any {
@@ -2029,7 +2040,7 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 			{"plugin", "info", longKey, "--app", "shop", "--appRole", "prod"},
 			{"plugin", "file", longKey, "SKILL.md", "--app", "shop", "--appRole", "prod"},
 			{"export", "demo", "--app", "shop", "--appRole", "prod", "--output", "bad"},
-			{"channel", "enable", "demo", "--app", "shop", "--appRole", "prod", "--channel", "feishu"},
+			{"channel", "enable", "demo", "--app", "shop", "--appRole", "prod", "--channel", "slack"},
 			{"delete", "a", "--app", "shop", "--appRole", "prod"},
 			{"skill", "pull", "demo_skill", "--app", "shop", "--appRole", "prod", "--out", "."},
 			{"skill", "delete", longKey, "--app", "shop", "--appRole", "prod", "--expected-version", "1"},

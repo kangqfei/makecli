@@ -1,0 +1,1518 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Make Agent Feishu Registration Console Contract Snapshot",
+    "version": "1.0.0-design",
+    "description": "Offline schema snapshot of /feishu-registration* from console.agent.openapi.json (x-make-audience: console; pending formal CLI audience alignment)."
+  },
+  "paths": {
+    "/feishu-registration": {
+      "post": {
+        "operationId": "feishuRegistrationResource",
+        "summary": "发起或轮询飞书应用扫码一键接入会话",
+        "x-make-audience": "console",
+        "parameters": [
+          {
+            "name": "X-Make-Target",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "MakeService.CreateResource",
+                "MakeService.StatusResource"
+              ],
+              "minLength": 26,
+              "maxLength": 26
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/FeishuRegistrationStartRequest"
+                  },
+                  {
+                    "$ref": "#/components/schemas/FeishuRegistrationPollRequest"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "发起或轮询飞书应用扫码一键接入会话",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/FeishuRegistrationStartResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/FeishuRegistrationPollResponse"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/DomainError"
+          }
+        },
+        "x-make-targets": {
+          "MakeService.CreateResource": {
+            "request": {
+              "$ref": "#/components/schemas/FeishuRegistrationStartRequest"
+            },
+            "response": {
+              "$ref": "#/components/schemas/FeishuRegistrationStartResponse"
+            },
+            "successStatus": 200,
+            "mode": "json",
+            "requestContentType": "application/json",
+            "x-make-audience": "console",
+            "x-make-maxRequestBytes": 131072,
+            "x-make-maxResponseBytes": 8388608
+          },
+          "MakeService.StatusResource": {
+            "request": {
+              "$ref": "#/components/schemas/FeishuRegistrationPollRequest"
+            },
+            "response": {
+              "$ref": "#/components/schemas/FeishuRegistrationPollResponse"
+            },
+            "successStatus": 200,
+            "mode": "json",
+            "requestContentType": "application/json",
+            "x-make-audience": "console",
+            "x-make-maxRequestBytes": 131072,
+            "x-make-maxResponseBytes": 8388608
+          }
+        },
+        "description": "StatusResource 在扫码授权完成时会推进注册、校验企业归属、保存绑定并执行飞书自动配置，不视为纯只读查询。"
+      }
+    },
+    "/feishu-registration/credential": {
+      "post": {
+        "operationId": "feishuRegistrationCredentialResource",
+        "summary": "受控更新已绑定飞书应用密钥并按需同步飞书后台",
+        "x-make-audience": "console",
+        "parameters": [
+          {
+            "name": "X-Make-Target",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "MakeService.UpdateResource"
+              ],
+              "minLength": 26,
+              "maxLength": 26
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FeishuCredentialsUpdateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "受控更新已绑定飞书应用密钥并按需同步飞书后台",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FeishuCredentialsUpdateResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/DomainError"
+          }
+        },
+        "x-make-targets": {
+          "MakeService.UpdateResource": {
+            "request": {
+              "$ref": "#/components/schemas/FeishuCredentialsUpdateRequest"
+            },
+            "response": {
+              "$ref": "#/components/schemas/FeishuCredentialsUpdateResponse"
+            },
+            "successStatus": 200,
+            "mode": "json",
+            "requestContentType": "application/json",
+            "x-make-audience": "console",
+            "x-make-maxRequestBytes": 131072,
+            "x-make-maxResponseBytes": 8388608
+          }
+        }
+      }
+    },
+    "/feishu-registration/provision": {
+      "post": {
+        "operationId": "feishuRegistrationProvisionResource",
+        "summary": "幂等续跑飞书自动配置或刷新审批发布状态",
+        "x-make-audience": "console",
+        "parameters": [
+          {
+            "name": "X-Make-Target",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "MakeService.CreateResource"
+              ],
+              "minLength": 26,
+              "maxLength": 26
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FeishuProvisionSyncRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "幂等续跑飞书自动配置或刷新审批发布状态",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FeishuProvisionSyncResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/DomainError"
+          }
+        },
+        "x-make-targets": {
+          "MakeService.CreateResource": {
+            "request": {
+              "$ref": "#/components/schemas/FeishuProvisionSyncRequest"
+            },
+            "response": {
+              "$ref": "#/components/schemas/FeishuProvisionSyncResponse"
+            },
+            "successStatus": 200,
+            "mode": "json",
+            "requestContentType": "application/json",
+            "x-make-audience": "console",
+            "x-make-maxRequestBytes": 131072,
+            "x-make-maxResponseBytes": 8388608
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "AgentConfigVersion": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^agent_config_version_[0-9a-f]{12}7[0-9a-f]{3}[89ab][0-9a-f]{15}$"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "config": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S",
+                "description": "供用户阅读的展示名称。",
+                "maxLength": 255
+              },
+              "description": {
+                "type": "string",
+                "description": "用途说明或描述文本。",
+                "minLength": 0,
+                "maxLength": 4096
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "enabled",
+                  "disabled"
+                ],
+                "description": "Agent 启用状态；disabled 与内部软删除分别表达。",
+                "minLength": 7,
+                "maxLength": 8
+              },
+              "runtimeKey": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "description": "AgentDefinition 同名持久字段，直接引用 Runtime.key；创建默认选择后也返回确定值，不另存 Runtime 技术 id 关系。"
+              },
+              "prompt": {
+                "type": "string",
+                "maxLength": 32768
+              },
+              "plugins": {
+                "type": "array",
+                "maxItems": 32,
+                "items": {
+                  "$ref": "#/components/schemas/AgentPluginBinding"
+                }
+              }
+            },
+            "required": [
+              "name",
+              "status",
+              "runtimeKey",
+              "prompt",
+              "plugins"
+            ],
+            "additionalProperties": false,
+            "maxProperties": 6
+          },
+          "meta": {
+            "type": "object",
+            "properties": {
+              "createdAt": {
+                "type": "string",
+                "format": "date-time"
+              }
+            },
+            "required": [
+              "createdAt"
+            ],
+            "additionalProperties": false,
+            "maxProperties": 1
+          }
+        },
+        "required": [
+          "id",
+          "version",
+          "config",
+          "meta"
+        ],
+        "additionalProperties": false,
+        "maxProperties": 4
+      },
+      "AgentDetail": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 20,
+            "readOnly": true,
+            "description": "调用方指定的业务 key；在同一租户和应用实例的活动 Agent 内唯一，创建后不改，软删除释放名称；重建产生独立内部身份。",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_]{1,19}$",
+            "not": {
+              "pattern": "[^A-Za-z0-9_]"
+            }
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S",
+            "description": "供用户阅读的展示名称。",
+            "maxLength": 255
+          },
+          "description": {
+            "type": "string",
+            "description": "用途说明或描述文本。",
+            "minLength": 0,
+            "maxLength": 4096
+          },
+          "appKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "唯一应用 key。Make 内各 App、Contract、Everyline 为平级应用；直接使用该应用的目录 key，不叠加应用子归属。"
+          },
+          "runtimeKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "AgentDefinition 同名持久字段，直接引用 Runtime.key；创建默认选择后也返回确定值，不另存 Runtime 技术 id 关系。"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "enabled",
+              "disabled"
+            ],
+            "description": "Agent 启用状态；disabled 与内部软删除分别表达。",
+            "minLength": 7,
+            "maxLength": 8
+          },
+          "meta": {
+            "$ref": "#/components/schemas/ConfigMeta",
+            "description": "当前对象的只读元数据分组，字段含义见对应子结构。"
+          },
+          "prompt": {
+            "type": "string",
+            "description": "Agent 的通用指令正文。",
+            "minLength": 0,
+            "maxLength": 32768
+          },
+          "plugins": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentPluginBinding"
+            },
+            "description": "渠道、工具、Skills、执行环境绑定的关系展开；Create/Update 聚合保存，不是主表列，也不选择 Harness。 同一数组内已存在的 id 不得重复；pluginKey 可以重复。",
+            "minItems": 0,
+            "maxItems": 32
+          },
+          "related": {
+            "type": "object",
+            "properties": {
+              "configVersion": {
+                "$ref": "#/components/schemas/AgentConfigVersion"
+              }
+            },
+            "required": [
+              "configVersion"
+            ],
+            "additionalProperties": false,
+            "maxProperties": 1
+          },
+          "configVersion": {
+            "$ref": "#/components/schemas/ConfigVersionSummary"
+          },
+          "inputCapabilities": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InputCapabilities"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "readOnly": true,
+            "description": "当前模型输入能力的只读投影，未知或目录不可用时为 null。"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "key",
+          "name",
+          "appKey",
+          "runtimeKey",
+          "status",
+          "meta",
+          "prompt",
+          "plugins",
+          "configVersion"
+        ],
+        "description": "当前 Agent 与完整配置版本摘要；expand 只读展开同一版本。",
+        "maxProperties": 12
+      },
+      "AgentPluginBinding": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "readOnly": true,
+            "description": "绑定关系标识；不能由展示名称推导。"
+          },
+          "pluginKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "所选插件 key；普通配置不携带发布修订，已有项不能原地更换 pluginKey。"
+          },
+          "enabled": {
+            "type": "boolean",
+            "default": true,
+            "description": "是否启用本次插件绑定；新建默认 true，编辑已有绑定省略时保持。"
+          },
+          "config": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "按当前 configSchema 投影的普通配置；writeOnly 密钥及未知存储字段不回传。",
+            "x-make-json-limits": {
+              "maxBytes": 65536,
+              "maxDepth": 16,
+              "maxNodes": 8192,
+              "maxPropertiesPerObject": 128,
+              "maxArrayItems": 256,
+              "maxStringCharacters": 32768,
+              "maxKeyCharacters": 128
+            },
+            "minProperties": 0,
+            "maxProperties": 128,
+            "propertyNames": {
+              "type": "string",
+              "minLength": 0,
+              "maxLength": 128
+            }
+          },
+          "bindingStatus": {
+            "$ref": "#/components/schemas/PluginBindingStatus",
+            "readOnly": true,
+            "description": "当前绑定的实时就绪状态、核验能力与回调地址只读投影；历史 AgentConfigVersion 快照内省略。"
+          },
+          "secretFields": {
+            "type": "object",
+            "readOnly": true,
+            "additionalProperties": {
+              "$ref": "#/components/schemas/PluginSecretField"
+            },
+            "propertyNames": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "maxProperties": 8192,
+            "description": "可选新增只读投影；JSON Pointer 到 writeOnly 字段状态，包括未配置字段。旧客户端忽略此响应字段，不得原样回写。"
+          },
+          "pluginVersion": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "versionPolicy": {
+            "$ref": "#/components/schemas/PluginVersionPolicy"
+          },
+          "resolvedPluginVersion": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991,
+            "readOnly": true
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "pluginKey",
+          "enabled",
+          "config",
+          "pluginVersion"
+        ],
+        "description": "当前保存的插件绑定视图；凭据材料剔除，保留只读秘密摘要与实时绑定状态。",
+        "maxProperties": 9
+      },
+      "ChannelAvailabilityScope": {
+        "type": "object",
+        "properties": {
+          "mode": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "memberIds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 128
+            },
+            "maxItems": 500
+          },
+          "departmentIds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 128
+            },
+            "maxItems": 500
+          },
+          "includeSubdepartments": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ChannelCapabilities": {
+        "type": "object",
+        "properties": {
+          "receiveMentions": {
+            "type": "boolean"
+          },
+          "receiveAllMessages": {
+            "type": "boolean"
+          },
+          "receiveDirectMessages": {
+            "type": "boolean"
+          },
+          "reply": {
+            "type": "boolean"
+          },
+          "readHistory": {
+            "type": "boolean"
+          },
+          "media": {
+            "type": "boolean"
+          },
+          "streamingCard": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "receiveMentions",
+          "receiveAllMessages",
+          "reply",
+          "readHistory",
+          "media",
+          "streamingCard"
+        ],
+        "additionalProperties": false,
+        "maxProperties": 7,
+        "description": "已核实的外部渠道机器人实际收发与卡片能力。"
+      },
+      "ConfigMeta": {
+        "type": "object",
+        "properties": {
+          "createdAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "创建时间。",
+            "minLength": 20,
+            "maxLength": 35
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "最近一次有效更新的时间。",
+            "minLength": 20,
+            "maxLength": 35
+          },
+          "id": {
+            "type": "string",
+            "pattern": "^agent_[0-9a-f]{12}7[0-9a-f]{3}[89ab][0-9a-f]{15}$"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "createdAt",
+          "updatedAt",
+          "id"
+        ],
+        "maxProperties": 3
+      },
+      "ConfigVersionSummary": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^agent_config_version_[0-9a-f]{12}7[0-9a-f]{3}[89ab][0-9a-f]{15}$"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "id",
+          "version"
+        ],
+        "additionalProperties": false,
+        "maxProperties": 2
+      },
+      "Error": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "integer",
+            "minimum": 400,
+            "maximum": 599,
+            "description": "与 HTTP 状态一致的业务状态码。"
+          },
+          "msg": {
+            "type": "string",
+            "description": "供人阅读的结果说明；客户端按 code 和 reason 判断分支。",
+            "minLength": 0,
+            "maxLength": 4096
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "reason": {
+                "type": "string",
+                "description": "当前分支的安全机器原因标识；具体值及可扩展性见所属结构。",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "requestId": {
+                "type": "string",
+                "description": "调用方生成的 UUID 幂等键；同一写意图的网络重试保留原值，不同意图使用新值。",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "currentRevision": {
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "pattern": "^[!-~]+$",
+                    "description": "绑定应用实例、Agent 实例及配置修订的不透明令牌；原样保存和回传，不解析或加一，同名重建不复用。"
+                  },
+                  {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  }
+                ],
+                "description": "Agent 配置冲突返回不透明令牌；本人反馈或偏好返回各自整数版本。不得自动覆盖。"
+              },
+              "details": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "获准返回的结构化错误详情；不是稳定枚举字典。",
+                "x-make-json-limits": {
+                  "maxBytes": 65536,
+                  "maxDepth": 16,
+                  "maxNodes": 8192,
+                  "maxPropertiesPerObject": 128,
+                  "maxArrayItems": 256,
+                  "maxStringCharacters": 32768,
+                  "maxKeyCharacters": 128
+                },
+                "minProperties": 0,
+                "maxProperties": 128,
+                "propertyNames": {
+                  "type": "string",
+                  "minLength": 0,
+                  "maxLength": 128
+                }
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "reason"
+            ],
+            "description": "当前操作的获权结果；ListResources 直接为数组，分页位于顶层 pagination。",
+            "maxProperties": 4
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "code",
+          "msg",
+          "data"
+        ],
+        "maxProperties": 3
+      },
+      "FeishuCredentialsUpdateRequest": {
+        "type": "object",
+        "properties": {
+          "appKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "agentKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "bindingId": {
+            "type": "string",
+            "maxLength": 255
+          },
+          "appSecret": {
+            "type": "string",
+            "maxLength": 512,
+            "writeOnly": true
+          },
+          "encryptKey": {
+            "type": "string",
+            "maxLength": 512,
+            "writeOnly": true
+          },
+          "verificationToken": {
+            "type": "string",
+            "maxLength": 512,
+            "writeOnly": true
+          },
+          "agentToken": {
+            "type": "string",
+            "maxLength": 2048,
+            "writeOnly": true
+          },
+          "syncToFeishu": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "appKey",
+          "agentKey"
+        ],
+        "additionalProperties": false
+      },
+      "FeishuCredentialsUpdateResponse": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "integer",
+            "const": 200
+          },
+          "msg": {
+            "type": "string",
+            "description": "供人阅读的结果说明；客户端按 code 和 reason 判断分支。",
+            "minLength": 0,
+            "maxLength": 4096
+          },
+          "data": {
+            "$ref": "#/components/schemas/FeishuCredentialsUpdateResult",
+            "description": "飞书应用凭据更新及同步状态。"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "code",
+          "msg",
+          "data"
+        ],
+        "maxProperties": 3
+      },
+      "FeishuCredentialsUpdateResult": {
+        "type": "object",
+        "properties": {
+          "syncedToFeishu": {
+            "type": "boolean"
+          },
+          "syncWarning": {
+            "type": "string",
+            "maxLength": 2048
+          },
+          "feishuPublishState": {
+            "type": "string",
+            "enum": [
+              "published",
+              "pending_approval",
+              "pending_config"
+            ]
+          },
+          "unauditVersionId": {
+            "type": "string",
+            "maxLength": 255
+          },
+          "agent": {
+            "$ref": "#/components/schemas/AgentDetail"
+          }
+        },
+        "required": [
+          "syncedToFeishu"
+        ],
+        "additionalProperties": false
+      },
+      "FeishuProvisionStep": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "status": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "detail": {
+            "type": "string",
+            "maxLength": 2048
+          }
+        },
+        "required": [
+          "key",
+          "label",
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "FeishuProvisionSyncRequest": {
+        "type": "object",
+        "properties": {
+          "appKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "agentKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "bindingId": {
+            "type": "string",
+            "maxLength": 255
+          }
+        },
+        "required": [
+          "appKey",
+          "agentKey"
+        ],
+        "additionalProperties": false
+      },
+      "FeishuProvisionSyncResponse": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "integer",
+            "const": 200
+          },
+          "msg": {
+            "type": "string",
+            "description": "供人阅读的结果说明；客户端按 code 和 reason 判断分支。",
+            "minLength": 0,
+            "maxLength": 4096
+          },
+          "data": {
+            "$ref": "#/components/schemas/FeishuProvisionSyncResult",
+            "description": "飞书配置幂等续跑与审批状态刷新结果。"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "code",
+          "msg",
+          "data"
+        ],
+        "maxProperties": 3
+      },
+      "FeishuProvisionSyncResult": {
+        "type": "object",
+        "properties": {
+          "bindingStatus": {
+            "$ref": "#/components/schemas/PluginBindingStatus"
+          },
+          "feishuPublishState": {
+            "type": "string",
+            "enum": [
+              "published",
+              "pending_approval",
+              "pending_config"
+            ]
+          },
+          "unauditVersionId": {
+            "type": "string",
+            "maxLength": 255
+          },
+          "canAutoSyncConfig": {
+            "type": "boolean"
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FeishuProvisionStep"
+            },
+            "maxItems": 64
+          },
+          "message": {
+            "type": "string",
+            "maxLength": 2048
+          },
+          "agent": {
+            "$ref": "#/components/schemas/AgentDetail"
+          }
+        },
+        "additionalProperties": false
+      },
+      "FeishuRegistrationPollRequest": {
+        "type": "object",
+        "properties": {
+          "appKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "agentKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "sessionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          }
+        },
+        "required": [
+          "appKey",
+          "agentKey",
+          "sessionId"
+        ],
+        "additionalProperties": false
+      },
+      "FeishuRegistrationPollResponse": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "integer",
+            "const": 200
+          },
+          "msg": {
+            "type": "string",
+            "description": "供人阅读的结果说明；客户端按 code 和 reason 判断分支。",
+            "minLength": 0,
+            "maxLength": 4096
+          },
+          "data": {
+            "$ref": "#/components/schemas/FeishuRegistrationPollResult",
+            "description": "飞书扫码注册轮询状态与自动配置进度。"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "code",
+          "msg",
+          "data"
+        ],
+        "maxProperties": 3
+      },
+      "FeishuRegistrationPollResult": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "waiting",
+              "expired",
+              "denied",
+              "tenant_mismatch",
+              "completed"
+            ]
+          },
+          "pollInterval": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "appId": {
+            "type": "string",
+            "maxLength": 255
+          },
+          "expectedOrgName": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "actualOrgName": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "precheckStatus": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "mismatch",
+              "verified"
+            ]
+          },
+          "precheckMismatchOrg": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "precheckMismatchCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "feishuPublishState": {
+            "type": "string",
+            "enum": [
+              "published",
+              "pending_approval",
+              "pending_config"
+            ]
+          },
+          "unauditVersionId": {
+            "type": "string",
+            "maxLength": 255
+          },
+          "canAutoSyncConfig": {
+            "type": "boolean"
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FeishuProvisionStep"
+            },
+            "maxItems": 64
+          },
+          "errorCode": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "message": {
+            "type": "string",
+            "maxLength": 2048
+          },
+          "agent": {
+            "$ref": "#/components/schemas/AgentDetail"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "FeishuRegistrationStartRequest": {
+        "type": "object",
+        "properties": {
+          "appKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "agentKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "create",
+              "upgrade_scopes"
+            ]
+          },
+          "botName": {
+            "type": "string",
+            "maxLength": 120
+          },
+          "botDesc": {
+            "type": "string",
+            "maxLength": 300
+          },
+          "invocationMode": {
+            "type": "string",
+            "enum": [
+              "message_requester",
+              "fixed_agent_member"
+            ]
+          },
+          "agentToken": {
+            "type": "string",
+            "maxLength": 2048,
+            "writeOnly": true
+          },
+          "availabilityScope": {
+            "$ref": "#/components/schemas/ChannelAvailabilityScope"
+          },
+          "receiveAllGroupMessages": {
+            "type": "boolean"
+          },
+          "replacingAppId": {
+            "type": "string",
+            "maxLength": 255
+          },
+          "targetAppId": {
+            "type": "string",
+            "maxLength": 255
+          }
+        },
+        "required": [
+          "appKey",
+          "agentKey",
+          "mode"
+        ],
+        "additionalProperties": false
+      },
+      "FeishuRegistrationStartResponse": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "integer",
+            "const": 200
+          },
+          "msg": {
+            "type": "string",
+            "description": "供人阅读的结果说明；客户端按 code 和 reason 判断分支。",
+            "minLength": 0,
+            "maxLength": 4096
+          },
+          "data": {
+            "$ref": "#/components/schemas/FeishuRegistrationStartResult",
+            "description": "飞书扫码注册会话坐标。"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "code",
+          "msg",
+          "data"
+        ],
+        "maxProperties": 3
+      },
+      "FeishuRegistrationStartResult": {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "verificationUrl": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "qrVerificationUrl": {
+            "type": "string",
+            "maxLength": 4096
+          },
+          "precheckEnabled": {
+            "type": "boolean"
+          },
+          "expectedOrgName": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "userCode": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "expiresIn": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "pollInterval": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "sessionId",
+          "verificationUrl",
+          "expiresIn",
+          "pollInterval"
+        ],
+        "additionalProperties": false
+      },
+      "InputCapabilities": {
+        "type": "object",
+        "properties": {
+          "isMultiModal": {
+            "type": "boolean",
+            "description": "所选模型当前是否声明多模态能力；false 时客户端隐藏上传入口。"
+          },
+          "maxFileBytes": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "maxTotalBytes": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "inputKinds": {
+            "type": "array",
+            "items": {
+              "enum": [
+                "text",
+                "image",
+                "file",
+                "audio",
+                "video"
+              ]
+            },
+            "minItems": 1,
+            "uniqueItems": true
+          },
+          "supportedContentTypes": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "uniqueItems": true
+          },
+          "documentContentTypes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "uniqueItems": true,
+            "description": "已启用的内置文档插件支持的 MIME，与模型原生多模态能力独立；缺省表示未启用。"
+          },
+          "workspaceContentTypes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "uniqueItems": true,
+            "description": "已启用的云端工作区支持直接暂存处理的 MIME，与模型原生多模态及文档插件独立；缺省表示未启用。"
+          },
+          "mentionablePlugins": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MentionablePlugin"
+            },
+            "maxItems": 64,
+            "description": "当前 Agent 已启用的对客可引用 Plugin 候选（用于对话输入 / 或 @ 引用）；严格排除 internal。"
+          }
+        },
+        "required": [
+          "isMultiModal",
+          "maxFileBytes",
+          "maxTotalBytes",
+          "inputKinds",
+          "supportedContentTypes"
+        ],
+        "additionalProperties": false
+      },
+      "MentionablePlugin": {
+        "type": "object",
+        "properties": {
+          "pluginKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "pluginType": {
+            "$ref": "#/components/schemas/PluginType"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "description": {
+            "type": "string",
+            "minLength": 0,
+            "maxLength": 4096
+          },
+          "ownerScope": {
+            "$ref": "#/components/schemas/PluginOwnerScope"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "bindingId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "packageName": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        },
+        "required": [
+          "pluginKey",
+          "pluginType",
+          "name",
+          "description",
+          "ownerScope",
+          "version"
+        ],
+        "additionalProperties": false,
+        "maxProperties": 8,
+        "description": "当前 Agent 已启用的对客可引用 Plugin 候选；严格排除 internal。"
+      },
+      "PluginBindingStatus": {
+        "type": "object",
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "unconfigured",
+              "pending",
+              "active",
+              "degraded",
+              "failed",
+              "disabled"
+            ],
+            "minLength": 6,
+            "maxLength": 12,
+            "description": "绑定当前运行就绪状态。"
+          },
+          "activationId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "capabilities": {
+            "$ref": "#/components/schemas/ChannelCapabilities"
+          },
+          "missing": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "maxItems": 32
+          },
+          "collectionMode": {
+            "type": "string",
+            "enum": [
+              "trigger_only",
+              "continuous"
+            ],
+            "minLength": 10,
+            "maxLength": 12
+          },
+          "deploymentReady": {
+            "type": "boolean"
+          },
+          "agentComponentState": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "endpoint": {
+            "$ref": "#/components/schemas/PluginChannelEndpoint"
+          },
+          "feishuPublishState": {
+            "type": "string",
+            "enum": [
+              "published",
+              "pending_approval",
+              "pending_config"
+            ],
+            "minLength": 9,
+            "maxLength": 16
+          },
+          "unauditVersionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "canAutoSyncConfig": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "additionalProperties": false,
+        "maxProperties": 11,
+        "description": "插件绑定的实时激活、应用部署就绪度与回调端点只读状态。"
+      },
+      "PluginChannelEndpoint": {
+        "type": "object",
+        "properties": {
+          "serverURL": {
+            "type": "string",
+            "format": "uri",
+            "pattern": "^https://",
+            "minLength": 1,
+            "maxLength": 2048,
+            "description": "获权配置管理者可见的 HTTP 渠道入口地址（含 tenant、appKey、agentKey、bindingId）；不含内部连接或凭据秘密。"
+          }
+        },
+        "required": [
+          "serverURL"
+        ],
+        "additionalProperties": false,
+        "maxProperties": 1,
+        "description": "所属绑定的获权 HTTP 回调展示信息。"
+      },
+      "PluginOwnerScope": {
+        "type": "string",
+        "enum": [
+          "platform",
+          "app"
+        ],
+        "minLength": 3,
+        "maxLength": 8,
+        "description": "Plugin 目录归属范围；platform 为平台发布，app 为当前原应用实例自定义。"
+      },
+      "PluginSecretField": {
+        "type": "object",
+        "properties": {
+          "configured": {
+            "type": "boolean",
+            "description": "是否已保存该字段；不证明凭据有效或渠道就绪。"
+          },
+          "maskedValue": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 8,
+            "maxLength": 16,
+            "description": "已配置时由服务端派生前四位、固定八星号、后四位；不超过八码点时仅八星号。未配置时为 null。"
+          }
+        },
+        "required": [
+          "configured",
+          "maskedValue"
+        ],
+        "additionalProperties": false,
+        "minProperties": 2,
+        "maxProperties": 2,
+        "description": "仅供配置管理界面展示的秘密状态；不是秘密原值或可提交占位符。"
+      },
+      "PluginType": {
+        "type": "string",
+        "enum": [
+          "model",
+          "toolset",
+          "skill",
+          "channel",
+          "execution_environment",
+          "context_source"
+        ]
+      },
+      "PluginVersionPolicy": {
+        "type": "string",
+        "enum": [
+          "pinned",
+          "latest"
+        ],
+        "minLength": 6,
+        "maxLength": 6,
+        "description": "Agent 绑定版本策略：pinned 固定准确版本，latest 在新 Task 受理时解析为当前最新发布版本。"
+      }
+    },
+    "responses": {
+      "DomainError": {
+        "description": "类型化错误，data.reason 决定处理；HTTP 状态与 code 一致。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        },
+        "headers": {
+          "Retry-After": {
+            "description": "限流或 AI_REQUEST_IN_PROGRESS 时返回的建议等待秒数。",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        }
+      }
+    }
+  }
+}

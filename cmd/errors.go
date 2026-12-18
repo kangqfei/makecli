@@ -12,8 +12,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/qfeius/makecli/internal/api"
+	"github.com/qfeius/makecli/internal/config"
+	"github.com/qfeius/makecli/internal/secureinput"
 )
 
 // commandOutputError assigns diagnostic output to the command's process worker.
@@ -28,6 +31,8 @@ type commandErrorContext struct {
 	Stage          string
 	ResourceKey    string
 	RequestID      string
+	SessionID      string
+	RecoveryHint   string
 	PluginKey      string
 	Version        int
 	ManifestDigest string
@@ -68,6 +73,12 @@ func mergeCommandErrorContext(err error) *commandErrorContext {
 		if merged.RequestID == "" {
 			merged.RequestID = ctx.RequestID
 		}
+		if merged.SessionID == "" {
+			merged.SessionID = ctx.SessionID
+		}
+		if merged.RecoveryHint == "" {
+			merged.RecoveryHint = ctx.RecoveryHint
+		}
 		if merged.PluginKey == "" {
 			merged.PluginKey = ctx.PluginKey
 		}
@@ -91,13 +102,39 @@ type jsonAgentError struct {
 	HTTPStatus     int    `json:"httpStatus,omitempty"`
 	Code           int    `json:"code,omitempty"`
 	Message        string `json:"msg"`
+	Outcome        string `json:"outcome,omitempty"`
 	Data           any    `json:"data,omitempty"`
 	Stage          string `json:"stage,omitempty"`
 	ResourceKey    string `json:"resourceKey,omitempty"`
 	RequestID      string `json:"requestId,omitempty"`
+	SessionID      string `json:"sessionId,omitempty"`
+	RecoveryHint   string `json:"recoveryHint,omitempty"`
 	PluginKey      string `json:"pluginKey,omitempty"`
 	Version        int    `json:"version,omitempty"`
 	ManifestDigest string `json:"manifestDigest,omitempty"`
+}
+
+const defaultUnknownOutcomeHint = "远端写入结果未知，请先核对目标环境当前状态后再决定是否重试。"
+
+// recoveryGlobalFlags 为恢复核对命令补齐非默认 --context / --profile 定位参数，严禁拼入 token 或凭据。
+func recoveryGlobalFlags(epContext string) string {
+	var flags []string
+	ctxName := strings.TrimSpace(Context)
+	if ctxName == "" {
+		if resolved := strings.TrimSpace(epContext); resolved != "" && resolved != config.DefaultContext {
+			ctxName = resolved
+		}
+	}
+	if ctxName != "" {
+		flags = append(flags, "--context "+ctxName)
+	}
+	if prof := strings.TrimSpace(Profile); prof != "" && prof != "default" {
+		flags = append(flags, "--profile "+prof)
+	}
+	if len(flags) == 0 {
+		return ""
+	}
+	return " " + strings.Join(flags, " ")
 }
 
 // reportExecuteError 是 CLI 错误呈现的单一出口（rootCmd 开 SilenceErrors 后由 Execute 调用）：
@@ -109,20 +146,43 @@ type jsonAgentError struct {
 func reportExecuteError(w io.Writer, err error) {
 	var owned *commandOutputError
 	var remote *api.AgentError
+	var vaultErr *api.VaultError
+	var ambigErr *api.AmbiguousResponseError
 	if errors.As(err, &owned) {
 		return
 	}
 	ctxErr := mergeCommandErrorContext(err)
+	outcomeUnknown := errors.Is(err, secureinput.ErrSubmitOutcomeUnknown)
+	ambigHTTPStatus := 0
+	if errors.As(err, &ambigErr) && ambigErr != nil {
+		ambigHTTPStatus = ambigErr.HTTPStatus
+	}
+	applyOutcome := func(out *jsonAgentError) {
+		if out.HTTPStatus == 0 && ambigHTTPStatus != 0 {
+			out.HTTPStatus = ambigHTTPStatus
+		}
+		if !outcomeUnknown {
+			return
+		}
+		out.Outcome = "unknown"
+		if out.RecoveryHint == "" {
+			out.RecoveryHint = defaultUnknownOutcomeHint
+		}
+	}
 	switch {
 	case err == nil:
 		return
 	case errors.Is(err, errDiffFound), errors.Is(err, errPreflightFailed), errors.Is(err, errDoctorFailed):
 		return
 	case resolvedOutput == outputJSON && errors.As(err, &remote):
+		msg := remote.Message
+		if msg == "" {
+			msg = err.Error()
+		}
 		out := jsonAgentError{
 			HTTPStatus: remote.HTTPStatus,
 			Code:       remote.Code,
-			Message:    remote.Message,
+			Message:    msg,
 			Data:       remote.Data,
 			RequestID:  remote.Data.RequestID,
 		}
@@ -132,26 +192,62 @@ func reportExecuteError(w io.Writer, err error) {
 			if ctxErr.RequestID != "" {
 				out.RequestID = ctxErr.RequestID
 			}
+			out.SessionID = ctxErr.SessionID
+			out.RecoveryHint = ctxErr.RecoveryHint
 			out.PluginKey = ctxErr.PluginKey
 			out.Version = ctxErr.Version
 			out.ManifestDigest = ctxErr.ManifestDigest
 		}
+		applyOutcome(&out)
 		_ = json.NewEncoder(w).Encode(out)
-	case resolvedOutput == outputJSON && ctxErr != nil:
-		out := jsonAgentError{
-			Message:        err.Error(),
-			Stage:          ctxErr.Stage,
-			ResourceKey:    ctxErr.ResourceKey,
-			RequestID:      ctxErr.RequestID,
-			PluginKey:      ctxErr.PluginKey,
-			Version:        ctxErr.Version,
-			ManifestDigest: ctxErr.ManifestDigest,
+	case resolvedOutput == outputJSON && errors.As(err, &vaultErr):
+		msg := vaultErr.Message
+		if msg == "" {
+			msg = err.Error()
 		}
+		out := jsonAgentError{
+			HTTPStatus: vaultErr.HTTPStatus,
+			Code:       vaultErr.Code,
+			Message:    msg,
+			Stage:      vaultErr.Target,
+		}
+		if ctxErr != nil {
+			if ctxErr.Stage != "" {
+				out.Stage = ctxErr.Stage
+			}
+			out.ResourceKey = ctxErr.ResourceKey
+			out.RequestID = ctxErr.RequestID
+			out.RecoveryHint = ctxErr.RecoveryHint
+		}
+		applyOutcome(&out)
+		_ = json.NewEncoder(w).Encode(out)
+	case resolvedOutput == outputJSON && (ctxErr != nil || outcomeUnknown):
+		out := jsonAgentError{
+			Message: err.Error(),
+		}
+		if ctxErr != nil {
+			out.Stage = ctxErr.Stage
+			out.ResourceKey = ctxErr.ResourceKey
+			out.RequestID = ctxErr.RequestID
+			out.SessionID = ctxErr.SessionID
+			out.RecoveryHint = ctxErr.RecoveryHint
+			out.PluginKey = ctxErr.PluginKey
+			out.Version = ctxErr.Version
+			out.ManifestDigest = ctxErr.ManifestDigest
+		}
+		applyOutcome(&out)
 		_ = json.NewEncoder(w).Encode(out)
 	case errors.Is(err, api.ErrAuthFailed):
 		_, _ = fmt.Fprintln(w, "error:", authFailedHint(err))
 	default:
 		_, _ = fmt.Fprintln(w, "error:", err)
+		if outcomeUnknown {
+			hint := defaultUnknownOutcomeHint
+			if ctxErr != nil && ctxErr.RecoveryHint != "" {
+				hint = ctxErr.RecoveryHint
+			}
+			_, _ = fmt.Fprintln(w, "hint:", hint)
+		}
 	}
 }
 
@@ -164,9 +260,9 @@ func ExitCode(err error) int {
 		return 0
 	case errors.Is(err, errBuildFailed), errors.Is(err, errPromoteFailed), errors.Is(err, errAppDeleteFailed):
 		return 2
-	case errors.Is(err, errWaitTimeout):
+	case errors.Is(err, errWaitTimeout), errors.Is(err, secureinput.ErrTimedOut):
 		return 124
-	case errors.Is(err, errLogsInterrupted):
+	case errors.Is(err, errLogsInterrupted), errors.Is(err, secureinput.ErrCancelled):
 		return 130
 	default:
 		return 1

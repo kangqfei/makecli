@@ -99,4 +99,9 @@ func TestAgentManagementGuide(t *testing.T) {
 	if err != nil || !strings.Contains(string(r.Content), "已满 32 条绑定") || !strings.Contains(string(r.Content), "local plan only") {
 		t.Fatalf("agent-management guide missing 32-binding dry-run local plan only note: err=%v", err)
 	}
+	for _, snippet := range []string{"agent channel feishu register", "agent channel feishu config", "agent channel feishu credential", "agent vault create", "127.0.0.1"} {
+		if !strings.Contains(string(r.Content), snippet) {
+			t.Errorf("agent-management guide missing %q", snippet)
+		}
+	}
 }

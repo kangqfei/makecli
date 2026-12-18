@@ -15,8 +15,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/qfeius/makecli/internal/trace"
@@ -68,6 +70,54 @@ func (e *UniqueConstraintError) Error() string {
 type BusinessConflictError struct{ Message string }
 
 func (e *BusinessConflictError) Error() string { return e.Message }
+
+// AmbiguousResponseError 表示请求已送达服务端并进入响应阶段，但在读取响应正文或校验成功回执时失败，
+// 客户端无法确认远端事务是否已提交；HTTPStatus 保留已收到的真实响应状态码（未收到响应头时为 0），
+// 供安全输入层与 CLI 错误出口据此归类为 ErrSubmitOutcomeUnknown 并完整透传真实 HTTP 状态。
+type AmbiguousResponseError struct {
+	HTTPStatus int
+	Err        error
+}
+
+func (e *AmbiguousResponseError) Error() string {
+	if e == nil || e.Err == nil {
+		return "ambiguous response outcome"
+	}
+	return e.Err.Error()
+}
+
+func (e *AmbiguousResponseError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// AmbiguousSubmitOutcome 实现 secureinput.AmbiguousOutcomeError 行为接口。
+func (e *AmbiguousResponseError) AmbiguousSubmitOutcome() bool { return true }
+
+// PreSendError 表示请求尚未发往远端即已确定失败（如 DNS/dial/TLS 握手超时/HTTP2 发包前校验失败/重定向拒绝）；
+// 在凭据字符串脱敏之前完成标记，确保脱敏替换不会破坏安全输入层对发包前失败的分类。
+type PreSendError struct {
+	Err error
+}
+
+func (e *PreSendError) Error() string {
+	if e == nil || e.Err == nil {
+		return "request failed before dispatch"
+	}
+	return e.Err.Error()
+}
+
+func (e *PreSendError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// DefiniteSubmitOutcome 实现 secureinput.DefiniteOutcomeError 行为接口。
+func (e *PreSendError) DefiniteSubmitOutcome() bool { return true }
 
 // conflictData 承载 409 唯一性冲突响应的 data 形态（constraint + fields）。
 type conflictData struct {
@@ -766,9 +816,28 @@ func (c *Client) requestContext(ctx context.Context, method, target, path string
 		debug.request(debugRequest{Method: method, URL: sanitizeURL(req.URL), Headers: headers, Body: data})
 	}
 
-	resp, err := c.doHTTP(req)
+	var requestDispatched atomic.Bool
+	traceCtx := httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+		WroteHeaders: func() { requestDispatched.Store(true) },
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				requestDispatched.Store(true)
+			}
+		},
+	})
+	resp, err := c.doHTTP(req.WithContext(traceCtx))
 	if err != nil {
-		return fmt.Errorf("请求失败: %w", err)
+		wrapped := fmt.Errorf("请求失败: %w", err)
+		if isRedirectRefusal(err) {
+			return &PreSendError{Err: wrapped}
+		}
+		if requestDispatched.Load() {
+			return &AmbiguousResponseError{Err: wrapped}
+		}
+		if isDefinitePreSendTransportErr(err) {
+			return &PreSendError{Err: wrapped}
+		}
+		return wrapped
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -779,7 +848,7 @@ func (c *Client) requestContext(ctx context.Context, method, target, path string
 		raw, err = io.ReadAll(resp.Body)
 	}
 	if err != nil {
-		return fmt.Errorf("读取响应失败: %w", err)
+		return &AmbiguousResponseError{HTTPStatus: resp.StatusCode, Err: fmt.Errorf("读取响应失败: %w", err)}
 	}
 	if debug != nil {
 		debug.response(resp, raw)
@@ -794,25 +863,63 @@ func (c *Client) requestContext(ctx context.Context, method, target, path string
 	}
 	// 鉴权失败是横切错误：轻量探针先读 code，命中鉴权码即抛 ErrAuthFailed 哨兵，
 	// 让 cmd 层统一翻译成 `makecli login` 引导，无需各方法各自识别。
+	// 网关 502/504 优先按结果未知处理，避免异常网关正文中的鉴权码掩盖结果未知语义。
 	var probe struct {
 		Code    int    `json:"code"`
 		Message string `json:"msg"`
 	}
-	if json.Unmarshal(raw, &probe) == nil && probe.Code == authFailedCode {
+	if !isAmbiguousGatewayCode(resp.StatusCode) && json.Unmarshal(raw, &probe) == nil && probe.Code == authFailedCode {
 		return authFailedErr(probe.Code, probe.Message)
 	}
 	if agent {
 		dec := json.NewDecoder(bytes.NewReader(raw))
 		dec.UseNumber()
 		if err := dec.Decode(result); err != nil {
-			return fmt.Errorf("无效的响应格式: %w", err)
+			return &AmbiguousResponseError{HTTPStatus: resp.StatusCode, Err: fmt.Errorf("无效的响应格式: %w", err)}
 		}
 		return nil
 	}
+	if receiver, ok := result.(interface{ setHTTPStatus(int) }); ok {
+		receiver.setHTTPStatus(resp.StatusCode)
+	}
 	if err := json.Unmarshal(raw, result); err != nil {
+		if (resp.StatusCode >= 200 && resp.StatusCode < 300) || isAmbiguousGatewayCode(resp.StatusCode) {
+			return &AmbiguousResponseError{HTTPStatus: resp.StatusCode, Err: fmt.Errorf("无效的响应格式: %w", err)}
+		}
 		return fmt.Errorf("无效的响应格式: %w", err)
 	}
 	return nil
+}
+
+func isAmbiguousGatewayCode(code int) bool {
+	return code == http.StatusBadGateway || code == http.StatusGatewayTimeout
+}
+
+func isDefinitePreSendTransportErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"tls handshake timeout",
+		"http2: client conn could not be established",
+		"http2: request header list larger than peer's advertised limit",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func isRedirectRefusal(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "refusing cross-origin redirect") ||
+		strings.Contains(msg, "refusing HTTP redirect") ||
+		strings.Contains(msg, "redirects disabled")
 }
 
 // post 是 do 的便捷包装，用于只需检查 code == 200 的写操作。

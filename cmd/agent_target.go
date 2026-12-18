@@ -60,14 +60,6 @@ func addAgentTargetPrecheck(cmd *cobra.Command, app *string, precheck func(*cobr
 		if f.Changed("request-id") && !requestIDPattern.MatchString(f.Lookup("request-id").Value.String()) {
 			return fmt.Errorf("invalid --request-id")
 		}
-		for _, name := range []string{"version", "expected-version"} {
-			if f.Changed(name) {
-				v, _ := f.GetInt(name)
-				if v < 1 || v > maxPluginVersionNumber {
-					return fmt.Errorf("invalid --%s", name)
-				}
-			}
-		}
 		if f.Changed("output") && cmd.Name() != "export" {
 			if _, err := resolveOutputFormat(f.Lookup("output").Value.String()); err != nil {
 				return err
@@ -179,6 +171,13 @@ func (s *agentScope) show(a *api.Agent, err error) error {
 		return writeJSON(a)
 	}
 	return renderAgentInfo(a)
+}
+
+func validatePluginVersionFlag(cmd *cobra.Command, name string, value int) error {
+	if cmd.Flags().Changed(name) && (value < 1 || value > maxPluginVersionNumber) {
+		return fmt.Errorf("invalid --%s", name)
+	}
+	return nil
 }
 
 func validatePluginInput(p api.CreateAgentPlugin) error {
