@@ -15,8 +15,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/qfeius/makecli/internal/trace"
@@ -789,9 +791,22 @@ func (c *Client) requestContext(ctx context.Context, method, target, path string
 		debug.request(debugRequest{Method: method, URL: sanitizeURL(req.URL), Headers: headers, Body: data})
 	}
 
-	resp, err := c.doHTTP(req)
+	var requestDispatched atomic.Bool
+	traceCtx := httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+		WroteHeaders: func() { requestDispatched.Store(true) },
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				requestDispatched.Store(true)
+			}
+		},
+	})
+	resp, err := c.doHTTP(req.WithContext(traceCtx))
 	if err != nil {
-		return fmt.Errorf("请求失败: %w", err)
+		wrapped := fmt.Errorf("请求失败: %w", err)
+		if requestDispatched.Load() && !isRedirectRefusal(err) {
+			return &AmbiguousResponseError{Err: wrapped}
+		}
+		return wrapped
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -839,6 +854,16 @@ func (c *Client) requestContext(ctx context.Context, method, target, path string
 		return fmt.Errorf("无效的响应格式: %w", err)
 	}
 	return nil
+}
+
+func isRedirectRefusal(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "refusing cross-origin redirect") ||
+		strings.Contains(msg, "refusing HTTP redirect") ||
+		strings.Contains(msg, "redirects disabled")
 }
 
 // post 是 do 的便捷包装，用于只需检查 code == 200 的写操作。

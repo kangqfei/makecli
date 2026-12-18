@@ -87,6 +87,15 @@ func bindingCommand(verb string) *cobra.Command {
 		if verb == "list" || read || verb == "remove" {
 			return nil
 		}
+		if err := validatePluginVersionFlag(cmd, "version", version); err != nil {
+			return err
+		}
+		if version != 0 {
+			p.PluginVersion = &version
+		}
+		if p.VersionPolicy != "" && p.VersionPolicy != "pinned" && p.VersionPolicy != "latest" || p.VersionPolicy == "latest" && version != 0 || verb == "add" && p.VersionPolicy == "pinned" && version == 0 {
+			return fmt.Errorf("use pinned with --version, or latest without --version")
+		}
 		if f.Changed("config-json") {
 			var cfg map[string]any
 			if err := decodeJSONFlag("config-json", config, &cfg); err != nil {
@@ -105,15 +114,6 @@ func bindingCommand(verb string) *cobra.Command {
 		}
 		if verb == "enable" || verb == "disable" {
 			p.Enabled = boolPtr(verb == "enable")
-		}
-		if err := validatePluginVersionFlag(cmd, "version", version); err != nil {
-			return err
-		}
-		if version != 0 {
-			p.PluginVersion = &version
-		}
-		if p.VersionPolicy != "" && p.VersionPolicy != "pinned" && p.VersionPolicy != "latest" || p.VersionPolicy == "latest" && version != 0 || verb == "add" && p.VersionPolicy == "pinned" && version == 0 {
-			return fmt.Errorf("use pinned with --version, or latest without --version")
 		}
 		if verb == "update" && p.VersionPolicy == "" && p.Enabled == nil && p.Config == nil && p.PluginVersion == nil {
 			return fmt.Errorf("no binding changes supplied")

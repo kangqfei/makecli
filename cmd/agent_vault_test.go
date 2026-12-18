@@ -809,3 +809,22 @@ func TestAgentVaultRealLoopbackSecurePage(t *testing.T) {
 		t.Fatalf("output leaked secret or missing connectionId: %s", out)
 	}
 }
+
+func TestAgentBindingInvalidVersionRejectsBeforeReadingStdin(t *testing.T) {
+	origFlagStdin := flagStdin
+	flagStdin = failingReader{}
+	defer func() { flagStdin = origFlagStdin }()
+
+	for _, bArgs := range [][]string{
+		{"binding", "add", "demo", "--app", "shop_beta_", "--plugin", "make_model", "--version-policy", "pinned", "--version", "0", "--config-json", "-"},
+		{"binding", "update", "demo", "--app", "shop_beta_", "--binding", "b1", "--version", "0", "--config-json", "-"},
+	} {
+		_, bErr := runWave(t, func(w waveRequest) any {
+			t.Fatalf("unexpected network call for invalid binding version: %+v", w)
+			return nil
+		}, bArgs...)
+		if bErr == nil || !strings.Contains(bErr.Error(), "invalid --version") {
+			t.Fatalf("args %v: expected invalid --version BEFORE stdin read, got: %v", bArgs, bErr)
+		}
+	}
+}

@@ -50,6 +50,9 @@
 - **六轮终审边界最终收口**：
   - `internal/api/agent_transport.go` 与 `internal/api/vault.go` 将 HTTP 2xx 畸形 JSON / `{}` / `null` / 缺少业务 `code` 统一包装为 `AmbiguousResponseError`，并为 `*AgentError` 与 `*VaultError` 实现 `DefiniteSubmitOutcome()`；`internal/api/agent_feishu.go` 补齐 `StartFeishuRegistration` 的 `expiresIn` / `pollInterval` 必填存在性校验。
   - `internal/secureinput/page.go` 严格以 `resp.status === 409 && data.code === "submit_in_progress"` 界定取消保留分支，拒绝数组响应并在全部未确认取消关闭提示中保留“取消结果未知”；`session.go` 新增 `DefiniteOutcomeError` 优先判定并收紧 HTTP/2 流错误正则，将 T-03 同步点移至完整读体与校验之后以直接验证提交前取消守卫返回 `410 session_expired`。
+- **七轮终审收口（httptrace 传输阶段归类）**：
+  - `internal/api/client.go` 通过 `net/http/httptrace` 追踪 `WroteHeaders`/`WroteRequest`，对请求发出后发生的任意传输/HTTP/2 响应帧错误（如 `http2: frame too large`）自动包装为 `AmbiguousResponseError`（排除明确重定向拒绝与建连前失败）；`internal/secureinput/session.go` 同步补齐 `http2:` 前缀兜底并保持 `DefiniteOutcomeError` 与 DNS/dial 优先。
+  - `cmd/agent_binding.go` 将 `validatePluginVersionFlag` 与版本策略校验前移至 `--config-json` 读取之前，避免非法 `--version` 阻塞等待 stdin；`internal/api/agent_feishu.go` 补充 `expiresIn` / `pollInterval` 非负约束（拒绝负数、接受显式 0）。
 
 ## 验证范围
 

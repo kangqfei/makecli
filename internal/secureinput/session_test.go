@@ -830,6 +830,25 @@ func TestRunInFlightCancelAndTimeoutPropagateBaseContext(t *testing.T) {
 			t.Fatalf("expected ErrSubmitOutcomeUnknown, got: %v", out.err)
 		}
 
+		// R7 M-01: HTTP/2 pre-header response frame errors (e.g. "http2: frame too large") MUST map to 504 + ErrSubmitOutcomeUnknown.
+		h2FrameErr := &url.Error{Op: "Post", URL: "https://example.invalid/api", Err: errors.New("http2: frame too large")}
+		info2, doneCh2 := startTestSession(t, context.Background(), baseTestSpec(), func(_ context.Context, _ map[string]string) (SubmitResult, error) {
+			return SubmitResult{}, h2FrameErr
+		})
+		_, _, csrf2 := fetchFormAndCSRF(t, info2.URL)
+		u2, _ := url.Parse(info2.URL)
+		status2, data2, err2 := postJSON(t, info2.URL+"/submit", "http://"+u2.Host, csrf2, `{"values":{"value":"h2-frame-too-large"}}`)
+		if err2 != nil || status2 != http.StatusGatewayTimeout || data2["code"] != "submit_outcome_unknown" {
+			t.Fatalf("expected 504 submit_outcome_unknown for http2: frame too large, got status=%d data=%+v err=%v", status2, data2, err2)
+		}
+		out2 := <-doneCh2
+		if !errors.Is(out2.err, ErrSubmitOutcomeUnknown) {
+			t.Fatalf("expected ErrSubmitOutcomeUnknown for http2: frame too large, got: %v", out2.err)
+		}
+		if !isAmbiguousSubmitError(errors.New("http2: frame too large")) {
+			t.Fatalf("raw http2: frame too large must classify as ambiguous")
+		}
+
 		// Dial-phase errors and definite business errors (including messages with "upstream error:"/"downstream error:")
 		// MUST NOT be misclassified as ambiguous outcome unknown.
 		for _, tc := range []struct {

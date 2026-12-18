@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"os"
 	"strings"
 	"testing"
@@ -297,6 +298,51 @@ func TestFeishuRegistrationFlowAndRedaction(t *testing.T) {
 	})
 	if regZeroErr != nil || regZero.ExpiresIn != 0 || regZero.PollInterval != 0 {
 		t.Fatalf("explicit zero expiresIn/pollInterval should succeed, got res=%+v err=%v", regZero, regZeroErr)
+	}
+	// R7 Minor #2: negative expiresIn / pollInterval rejected as AmbiguousResponseError.
+	for _, negBody := range []string{
+		`{"code":200,"msg":"ok","data":{"sessionId":"freg_n1","verificationUrl":"https://open.feishu.cn/qr/1","expiresIn":-1,"pollInterval":3}}`,
+		`{"code":200,"msg":"ok","data":{"sessionId":"freg_n2","verificationUrl":"https://open.feishu.cn/qr/1","expiresIn":300,"pollInterval":-1}}`,
+	} {
+		cRegNeg := New("https://example.invalid/api/make", "tok", WithAppRole(RoleBeta))
+		cRegNeg.httpClient.Transport = agentTransport(func(_ *http.Request) (*http.Response, error) {
+			return testResponse(200, negBody), nil
+		})
+		_, regNegErr := cRegNeg.StartFeishuRegistration(ctx, FeishuRegistrationStartRequest{
+			AppKey: "demo_beta_", AgentKey: "bot1", Mode: FeishuRegistrationModeCreate,
+		})
+		var regNegAmbig *AmbiguousResponseError
+		if regNegErr == nil || !errors.As(regNegErr, &regNegAmbig) {
+			t.Fatalf("negative timing body %s expected AmbiguousResponseError, got: %v", negBody, regNegErr)
+		}
+	}
+
+	// R7 Major #1: httptrace dispatch tracking wraps post-dispatch transport errors (e.g. http2: frame too large)
+	// in AmbiguousResponseError while pre-dispatch errors (before WroteHeaders) remain non-ambiguous.
+	cDispatched := New("https://example.invalid/api/make", "tok", WithAppRole(RoleBeta))
+	cDispatched.httpClient.Transport = agentTransport(func(r *http.Request) (*http.Response, error) {
+		if tr := httptrace.ContextClientTrace(r.Context()); tr != nil && tr.WroteHeaders != nil {
+			tr.WroteHeaders()
+		}
+		return nil, errors.New("http2: frame too large")
+	})
+	_, dispatchedErr := cDispatched.UpdateFeishuCredentials(ctx, FeishuCredentialsUpdateRequest{
+		AppKey: "demo_beta_", AgentKey: "bot1", AppSecret: "sec-dispatched",
+	})
+	var dispatchedAmbig *AmbiguousResponseError
+	if dispatchedErr == nil || !errors.As(dispatchedErr, &dispatchedAmbig) {
+		t.Fatalf("post-WroteHeaders transport error expected AmbiguousResponseError, got: %v", dispatchedErr)
+	}
+	cPreDispatch := New("https://example.invalid/api/make", "tok", WithAppRole(RoleBeta))
+	cPreDispatch.httpClient.Transport = agentTransport(func(_ *http.Request) (*http.Response, error) {
+		return nil, errors.New("dial tcp 127.0.0.1:443: connect: connection refused")
+	})
+	_, preDispatchErr := cPreDispatch.UpdateFeishuCredentials(ctx, FeishuCredentialsUpdateRequest{
+		AppKey: "demo_beta_", AgentKey: "bot1", AppSecret: "sec-predispatch",
+	})
+	var preDispatchAmbig *AmbiguousResponseError
+	if preDispatchErr == nil || errors.As(preDispatchErr, &preDispatchAmbig) {
+		t.Fatalf("pre-dispatch dial error must NOT wrap AmbiguousResponseError, got: %v", preDispatchErr)
 	}
 }
 

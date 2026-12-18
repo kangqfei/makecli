@@ -173,8 +173,8 @@ func (c *Client) StartFeishuRegistration(ctx context.Context, req FeishuRegistra
 	if err != nil {
 		return nil, redactSecretsFromErr(err, req.AgentToken)
 	}
-	if wire.SessionID == "" || wire.VerificationURL == "" || wire.ExpiresIn == nil || wire.PollInterval == nil {
-		return nil, &AmbiguousResponseError{Err: fmt.Errorf("飞书注册响应缺少 sessionId、verificationUrl、expiresIn 或 pollInterval")}
+	if wire.SessionID == "" || wire.VerificationURL == "" || wire.ExpiresIn == nil || wire.PollInterval == nil || *wire.ExpiresIn < 0 || *wire.PollInterval < 0 {
+		return nil, &AmbiguousResponseError{Err: fmt.Errorf("飞书注册响应缺少必填字段或时间字段为负数")}
 	}
 	return &FeishuRegistrationStartResponse{
 		SessionID:         wire.SessionID,

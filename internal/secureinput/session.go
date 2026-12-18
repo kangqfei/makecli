@@ -380,12 +380,10 @@ func isAmbiguousHTTP2Text(msg string) bool {
 		return true
 	}
 	lower := strings.ToLower(msg)
+	if strings.HasPrefix(lower, "http2:") || strings.Contains(lower, ": http2:") {
+		return true
+	}
 	for _, needle := range []string{
-		"http2: server sent goaway",
-		"http2: client connection lost",
-		"http2: server closed connection",
-		"http2: response body closed",
-		"http2: transport received goaway",
 		"connection reset by peer",
 		"broken pipe",
 		"server closed idle connection",
