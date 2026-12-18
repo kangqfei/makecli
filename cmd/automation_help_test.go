@@ -56,3 +56,28 @@ func TestAutomationHelpExamples(t *testing.T) {
 		})
 	}
 }
+
+func TestAutomationGroupArguments(t *testing.T) {
+	for _, path := range []string{"automation", "automation run"} {
+		for _, suffix := range []string{"", " --help", " unknown-op", " unknown-op 6819 --app demo --appRole beta --output json"} {
+			t.Run(path+suffix, func(t *testing.T) {
+				root := &cobra.Command{Use: "makecli", SilenceErrors: true}
+				root.AddCommand(newAutomationCmd())
+				var out bytes.Buffer
+				root.SetOut(&out)
+				root.SetErr(&out)
+				root.SetArgs(strings.Fields(path + suffix))
+				err := root.Execute()
+				if strings.Contains(suffix, "unknown-op") {
+					if err == nil || !strings.Contains(err.Error(), "unknown-op") || out.Len() != 0 {
+						t.Fatalf("expected unknown command error without help, got err=%v output=%q", err, out.String())
+					}
+					return
+				}
+				if err != nil || !strings.Contains(out.String(), "makecli "+path+" [command]") {
+					t.Fatalf("expected group help, got err=%v output=%q", err, out.String())
+				}
+			})
+		}
+	}
+}

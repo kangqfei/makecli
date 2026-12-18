@@ -31,6 +31,8 @@ func newAutomationCmd() *cobra.Command {
 	const exampleApp = " --app purchasing"
 	root := &cobra.Command{
 		Use: "automation", Short: "Configure automations and inspect their runs", SilenceUsage: true,
+		Args:    cobra.NoArgs,
+		RunE:    func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 		Long:    "Manage event-driven and scheduled rules in an application. Validate a definition, create it disabled, then enable it when you want future triggers to execute its actions. Commands target the beta environment unless you specify --appRole prod.",
 		Example: examplePrefix + "list" + exampleApp + "\n" + examplePrefix + "validate -f purchase-alert.yaml" + exampleApp,
 	}
@@ -38,7 +40,9 @@ func newAutomationCmd() *cobra.Command {
 	p.StringVar(&target.app, "app", "", "application key (defaults to apps/dsl/app.yaml in the project)")
 	p.StringVar(&target.role, "appRole", api.RoleBeta, "target app environment: beta or prod (production)")
 	p.StringVar(&target.output, "output", "json", "output format: json only")
-	run := &cobra.Command{Use: "run", Short: "Inspect past automation runs",
+	run := &cobra.Command{Use: "run", Short: "Inspect past automation runs", SilenceUsage: true,
+		Args:    cobra.NoArgs,
+		RunE:    func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 		Long:    "Look up existing execution records. These commands do not start or retry an automation.",
 		Example: examplePrefix + "run list --key purchase_alert" + exampleApp}
 	root.AddCommand(run)
