@@ -12,6 +12,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 )
 
 const (
@@ -176,7 +177,7 @@ func (c *Client) StartFeishuRegistration(ctx context.Context, req FeishuRegistra
 		return nil, redactSecretsFromErr(err, req.AgentToken)
 	}
 	if wire.SessionID == "" || wire.VerificationURL == "" || wire.ExpiresIn == nil || wire.PollInterval == nil || *wire.ExpiresIn < 0 || *wire.PollInterval < 0 {
-		return nil, &AmbiguousResponseError{Err: fmt.Errorf("飞书注册响应缺少必填字段或时间字段为负数")}
+		return nil, &AmbiguousResponseError{HTTPStatus: http.StatusOK, Err: fmt.Errorf("飞书注册响应缺少必填字段或时间字段为负数")}
 	}
 	return &FeishuRegistrationStartResponse{
 		SessionID:         wire.SessionID,
@@ -223,6 +224,7 @@ type feishuRegistrationPollWire struct {
 	PrecheckMismatchCount optionalNonNegInt     `json:"precheckMismatchCount,omitempty"`
 	FeishuPublishState    string                `json:"feishuPublishState,omitempty"`
 	UnauditVersionID      string                `json:"unauditVersionId,omitempty"`
+	CanAutoSyncConfig     *bool                 `json:"canAutoSyncConfig,omitempty"`
 	Steps                 []FeishuProvisionStep `json:"steps,omitempty"`
 	Agent                 *Agent                `json:"agent,omitempty"`
 }
@@ -249,6 +251,7 @@ func (c *Client) PollFeishuRegistration(ctx context.Context, req FeishuRegistrat
 		PrecheckMismatchCount: wire.PrecheckMismatchCount.value,
 		FeishuPublishState:    wire.FeishuPublishState,
 		UnauditVersionID:      wire.UnauditVersionID,
+		CanAutoSyncConfig:     wire.CanAutoSyncConfig,
 		Steps:                 wire.Steps,
 		Agent:                 wire.Agent,
 	}, nil
@@ -274,7 +277,7 @@ func (c *Client) UpdateFeishuCredentials(ctx context.Context, req FeishuCredenti
 		return nil, redactSecretsFromErr(err, req.AppSecret, req.EncryptKey, req.VerificationToken, req.AgentToken)
 	}
 	if wire.SyncedToFeishu == nil {
-		return nil, &AmbiguousResponseError{Err: fmt.Errorf("飞书凭据更新响应缺少 syncedToFeishu")}
+		return nil, &AmbiguousResponseError{HTTPStatus: http.StatusOK, Err: fmt.Errorf("飞书凭据更新响应缺少 syncedToFeishu")}
 	}
 	return &FeishuCredentialsUpdateResponse{
 		SyncedToFeishu:     *wire.SyncedToFeishu,

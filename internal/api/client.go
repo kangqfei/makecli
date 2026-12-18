@@ -72,9 +72,11 @@ type BusinessConflictError struct{ Message string }
 func (e *BusinessConflictError) Error() string { return e.Message }
 
 // AmbiguousResponseError 表示请求已送达服务端并进入响应阶段，但在读取响应正文或校验成功回执时失败，
-// 客户端无法确认远端事务是否已提交；供安全输入层据此归类为 ErrSubmitOutcomeUnknown。
+// 客户端无法确认远端事务是否已提交；HTTPStatus 保留已收到的真实响应状态码（未收到响应头时为 0），
+// 供安全输入层与 CLI 错误出口据此归类为 ErrSubmitOutcomeUnknown 并完整透传真实 HTTP 状态。
 type AmbiguousResponseError struct {
-	Err error
+	HTTPStatus int
+	Err        error
 }
 
 func (e *AmbiguousResponseError) Error() string {
@@ -846,7 +848,7 @@ func (c *Client) requestContext(ctx context.Context, method, target, path string
 		raw, err = io.ReadAll(resp.Body)
 	}
 	if err != nil {
-		return &AmbiguousResponseError{Err: fmt.Errorf("读取响应失败: %w", err)}
+		return &AmbiguousResponseError{HTTPStatus: resp.StatusCode, Err: fmt.Errorf("读取响应失败: %w", err)}
 	}
 	if debug != nil {
 		debug.response(resp, raw)
@@ -861,18 +863,19 @@ func (c *Client) requestContext(ctx context.Context, method, target, path string
 	}
 	// 鉴权失败是横切错误：轻量探针先读 code，命中鉴权码即抛 ErrAuthFailed 哨兵，
 	// 让 cmd 层统一翻译成 `makecli login` 引导，无需各方法各自识别。
+	// 网关 502/504 优先按结果未知处理，避免异常网关正文中的鉴权码掩盖结果未知语义。
 	var probe struct {
 		Code    int    `json:"code"`
 		Message string `json:"msg"`
 	}
-	if json.Unmarshal(raw, &probe) == nil && probe.Code == authFailedCode {
+	if !isAmbiguousGatewayCode(resp.StatusCode) && json.Unmarshal(raw, &probe) == nil && probe.Code == authFailedCode {
 		return authFailedErr(probe.Code, probe.Message)
 	}
 	if agent {
 		dec := json.NewDecoder(bytes.NewReader(raw))
 		dec.UseNumber()
 		if err := dec.Decode(result); err != nil {
-			return &AmbiguousResponseError{Err: fmt.Errorf("无效的响应格式: %w", err)}
+			return &AmbiguousResponseError{HTTPStatus: resp.StatusCode, Err: fmt.Errorf("无效的响应格式: %w", err)}
 		}
 		return nil
 	}
@@ -881,7 +884,7 @@ func (c *Client) requestContext(ctx context.Context, method, target, path string
 	}
 	if err := json.Unmarshal(raw, result); err != nil {
 		if (resp.StatusCode >= 200 && resp.StatusCode < 300) || isAmbiguousGatewayCode(resp.StatusCode) {
-			return &AmbiguousResponseError{Err: fmt.Errorf("无效的响应格式: %w", err)}
+			return &AmbiguousResponseError{HTTPStatus: resp.StatusCode, Err: fmt.Errorf("无效的响应格式: %w", err)}
 		}
 		return fmt.Errorf("无效的响应格式: %w", err)
 	}

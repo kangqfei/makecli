@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
@@ -136,9 +137,9 @@ func checkAgentResponse(status int, raw []byte, headers [][2]string) error {
 	headErr := json.Unmarshal(raw, &head)
 	if (headErr != nil || head.Code == nil) && status < 400 {
 		if headErr != nil {
-			return &AmbiguousResponseError{Err: fmt.Errorf("无效的 Agent 响应: %w", headErr)}
+			return &AmbiguousResponseError{HTTPStatus: status, Err: fmt.Errorf("无效的 Agent 响应: %w", headErr)}
 		}
-		return &AmbiguousResponseError{Err: fmt.Errorf("无效的 Agent 响应: 缺少 code")}
+		return &AmbiguousResponseError{HTTPStatus: status, Err: fmt.Errorf("无效的 Agent 响应: 缺少 code")}
 	}
 	if status == 200 && head.Code != nil && *head.Code == 200 {
 		return nil
@@ -165,7 +166,7 @@ func checkAgentResponse(status int, raw []byte, headers [][2]string) error {
 		parsed.Data.CurrentRevision = clean(parsed.Data.CurrentRevision)
 		parsed.Data.Details = safeDetail(parsed.Data.Details, clean)
 		if isAmbiguousGatewayCode(status) || isAmbiguousGatewayCode(parsed.Code) {
-			return &AmbiguousResponseError{Err: &parsed}
+			return &AmbiguousResponseError{HTTPStatus: status, Err: &parsed}
 		}
 		return &parsed
 	}
@@ -182,7 +183,7 @@ func checkAgentResponse(status int, raw []byte, headers [][2]string) error {
 	e.Data.CurrentRevision = clean(e.Data.CurrentRevision)
 	e.Data.Details = safeDetail(e.Data.Details, clean)
 	if isAmbiguousGatewayCode(status) || isAmbiguousGatewayCode(e.Code) {
-		return &AmbiguousResponseError{Err: &e}
+		return &AmbiguousResponseError{HTTPStatus: status, Err: &e}
 	}
 	return &e
 }
@@ -437,7 +438,7 @@ func agentCallContext[T any](ctx context.Context, c *Client, app, path, verb str
 		return nil, fmt.Errorf("Agent 响应: %w", err)
 	}
 	if r.Data == nil {
-		return nil, &AmbiguousResponseError{Err: fmt.Errorf("Agent 响应缺少 key 或 data")}
+		return nil, &AmbiguousResponseError{HTTPStatus: http.StatusOK, Err: fmt.Errorf("Agent 响应缺少 key 或 data")}
 	}
 	if ack, ok := any(r.Data).(interface{ setCapabilities([]string) }); ok {
 		ack.setCapabilities(r.accepted)

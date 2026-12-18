@@ -166,7 +166,19 @@ func validateVaultMetadataText(flagName, value string, maxRunes int) error {
 	return nil
 }
 
-func wrapVaultWriteOutcomeError(stage, appKey string, err error) error {
+func vaultRecoveryCommand(appKey, category, connID, epContext string) string {
+	cat := strings.TrimSpace(category)
+	if cat == "" {
+		cat = api.VaultCategoryShared
+	}
+	suffix := recoveryGlobalFlags(epContext)
+	if strings.TrimSpace(connID) != "" {
+		return fmt.Sprintf("makecli agent vault get %s --app %s --category %s%s", connID, appKey, cat, suffix)
+	}
+	return fmt.Sprintf("makecli agent vault list --app %s --category %s --all%s", appKey, cat, suffix)
+}
+
+func wrapVaultWriteOutcomeError(stage, appKey, category, connID, epContext string, err error) error {
 	if err == nil {
 		return nil
 	}
@@ -175,10 +187,11 @@ func wrapVaultWriteOutcomeError(stage, appKey string, err error) error {
 		if !errors.Is(wrapped, secureinput.ErrSubmitOutcomeUnknown) {
 			wrapped = fmt.Errorf("%w: %w", secureinput.ErrSubmitOutcomeUnknown, err)
 		}
+		cmdHint := vaultRecoveryCommand(appKey, category, connID, epContext)
 		return &commandErrorContext{
 			Stage:        stage,
 			ResourceKey:  appKey,
-			RecoveryHint: fmt.Sprintf("远端保险箱写入结果未知，请勿盲目重试；先运行 `makecli agent vault list --app %s` 核对当前凭据与版本后再决定是否重试。", appKey),
+			RecoveryHint: fmt.Sprintf("远端保险箱写入结果未知，请勿盲目重试；先运行 `%s` 核对当前凭据与版本后再决定是否重试。", cmdHint),
 			Err:          wrapped,
 		}
 	}
@@ -441,7 +454,7 @@ func newAgentVaultCreateCmd() *cobra.Command {
 			baseReq.Credential = cred
 			created, err := c.CreateVaultCredential(context.Background(), baseReq)
 			if err != nil {
-				return wrapVaultWriteOutcomeError("Vault.CreateCredential", s.app, err)
+				return wrapVaultWriteOutcomeError("Vault.CreateCredential", s.app, category, "", ep.context, err)
 			}
 			if s.json() {
 				return writeJSON(created)
@@ -496,7 +509,7 @@ func newAgentVaultCreateCmd() *cobra.Command {
 			}, nil
 		})
 		if err != nil {
-			return err
+			return wrapVaultWriteOutcomeError("Vault.CreateCredential", s.app, category, "", ep.context, err)
 		}
 		if s.json() {
 			return writeJSON(created)
@@ -603,7 +616,7 @@ func newAgentVaultReplaceCmd() *cobra.Command {
 				Credential:   cred,
 			})
 			if err != nil {
-				return wrapVaultWriteOutcomeError("Vault.ReplaceCredential", s.app, err)
+				return wrapVaultWriteOutcomeError("Vault.ReplaceCredential", s.app, category, connID, ep.context, err)
 			}
 			if s.json() {
 				return writeJSON(updated)
@@ -659,7 +672,7 @@ func newAgentVaultReplaceCmd() *cobra.Command {
 			}, nil
 		})
 		if err != nil {
-			return err
+			return wrapVaultWriteOutcomeError("Vault.ReplaceCredential", s.app, category, connID, ep.context, err)
 		}
 		if s.json() {
 			return writeJSON(replaced)

@@ -59,6 +59,9 @@
 - **九轮终审 CLI 输出层与脱敏收口**：
   - `cmd/errors.go`、`cmd/agent_vault.go` 与 `internal/api/vault.go` 贯通 Web 与 Vault `--input stdin` 写入错误出口：`VaultError` 保留真实 `HTTPStatus`，`reportExecuteError` 对 `ErrSubmitOutcomeUnknown` 在 JSON 出口显式输出 `outcome: "unknown"`、`httpStatus` 与 `recoveryHint`（文本出口附加核对提示），同时保持普通读查询与明确 409/401/403 拒绝不误标。
   - `internal/api/client.go` 新增 `PreSendError`（实现 `DefiniteSubmitOutcome()`）在凭据脱敏前标记发包前失败，`session.go` 同步检查解包后 `*url.Error`；`agent_feishu.go` 用 `optionalNonNegInt` 拒绝 `Poll` 可选整数字段的显式 `null`；`cmd/agent_channel_feishu.go` 在打印和输出前即对异常扫码链接做脱敏与同一规范化校验。
+- **十轮终审元数据与回归收口**：
+  - `internal/api/client.go`、`agent_transport.go`、`vault.go`、`secret.go` 与 `cmd/errors.go` 为 `AmbiguousResponseError` 保留真实 `HTTPStatus`，在响应读体失败、畸形非 JSON 网关响应（504 HTML / 502 空正文）及缺 `code` 响应下透传真实状态而不伪造 `code`；修正网关 502/504 优先于共享 `990300403` 鉴权探针、无 `code` 的 4xx JSON 保持确定失败，并在 Web Vault 与飞书写入命令边界统一补齐 `stage`。
+  - `internal/api/agent_feishu.go` 在 `feishuRegistrationPollWire` 及返回映射中补回 `CanAutoSyncConfig` 并补充 `completed` 契约样例；`cmd/agent_vault.go` 与 `cmd/errors.go` 按真实 `category`、操作类型（创建用 `vault list --category <cat> --all`、轮换用 `vault get <connId> --category <cat>`）及非默认 `--context` / `--profile` 生成精确恢复核对指令。
 
 ## 验证范围
 

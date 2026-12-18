@@ -120,7 +120,11 @@ func redactAgentSecretError(err error, values ...string) error {
 			sanitized.Data.Details = redactSecretsInAny(ae.Data.Details, nonEmpty)
 		}
 		if isAmbig {
-			return &AmbiguousResponseError{Err: &sanitized}
+			status := ambig.HTTPStatus
+			if status == 0 {
+				status = sanitized.HTTPStatus
+			}
+			return &AmbiguousResponseError{HTTPStatus: status, Err: &sanitized}
 		}
 		return &sanitized
 	}

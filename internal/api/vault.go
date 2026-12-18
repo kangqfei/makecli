@@ -48,7 +48,7 @@ const (
 // VaultError 保留保险箱服务端返回的结构化业务码与操作名，便于 --output json 与脚本精确分类处理。
 type VaultError struct {
 	HTTPStatus int    `json:"httpStatus,omitempty"`
-	Code       int    `json:"code"`
+	Code       int    `json:"code,omitempty"`
 	Target     string `json:"target,omitempty"`
 	Message    string `json:"msg"`
 	cause      error
@@ -58,14 +58,20 @@ func (e *VaultError) Error() string {
 	if e.cause != nil {
 		return e.cause.Error()
 	}
+	if e.Code == 0 && e.HTTPStatus != 0 {
+		return fmt.Sprintf("保险箱 API 错误 [HTTP %d]: %s", e.HTTPStatus, e.Message)
+	}
 	return fmt.Sprintf("保险箱 API 错误 [%d]: %s", e.Code, e.Message)
 }
 
 func (e *VaultError) Unwrap() error { return e.cause }
 
-// DefiniteSubmitOutcome 标记保险箱服务端已返回明确业务错误码（排除网关 502/504），避免被安全输入层误判为结果未知。
+// DefiniteSubmitOutcome 标记保险箱服务端已返回明确业务错误码或确定 4xx HTTP 拒绝（排除网关 502/504），避免被安全输入层误判为结果未知。
 func (e *VaultError) DefiniteSubmitOutcome() bool {
-	return e != nil && e.Code != 0 && !isAmbiguousGatewayCode(e.Code) && !isAmbiguousGatewayCode(e.HTTPStatus)
+	if e == nil || isAmbiguousGatewayCode(e.Code) || isAmbiguousGatewayCode(e.HTTPStatus) {
+		return false
+	}
+	return e.Code != 0 || (e.HTTPStatus >= 400 && e.HTTPStatus < 500)
 }
 
 // VaultScope 定位保险箱所属的物理应用环境（beta 的 appKey 以 _beta_ 结尾且 appId 为 Beta 实例 ID）。
@@ -165,11 +171,25 @@ func vaultDo[T any](ctx context.Context, c *Client, appKey, target string, body 
 		return nil, err
 	}
 	if envelope.Code == nil {
-		return nil, &AmbiguousResponseError{Err: fmt.Errorf("无效的保险箱响应: 缺少 code")}
+		if envelope.httpStatus >= 400 && envelope.httpStatus < 500 {
+			msg := strings.TrimSpace(envelope.Message)
+			if msg == "" {
+				msg = http.StatusText(envelope.httpStatus)
+			}
+			var cause error
+			switch envelope.httpStatus {
+			case http.StatusUnauthorized:
+				cause = authFailedErr(envelope.httpStatus, msg)
+			case http.StatusNotFound:
+				cause = fmt.Errorf("%w: %s", ErrNotFound, msg)
+			}
+			return nil, &VaultError{HTTPStatus: envelope.httpStatus, Target: target, Message: msg, cause: cause}
+		}
+		return nil, &AmbiguousResponseError{HTTPStatus: envelope.httpStatus, Err: fmt.Errorf("无效的保险箱响应: 缺少 code")}
 	}
 	code := *envelope.Code
 	if isAmbiguousGatewayCode(envelope.httpStatus) || isAmbiguousGatewayCode(code) {
-		return nil, &AmbiguousResponseError{Err: &VaultError{HTTPStatus: envelope.httpStatus, Code: code, Target: target, Message: envelope.Message}}
+		return nil, &AmbiguousResponseError{HTTPStatus: envelope.httpStatus, Err: &VaultError{HTTPStatus: envelope.httpStatus, Code: code, Target: target, Message: envelope.Message}}
 	}
 	switch code {
 	case 200:
@@ -185,14 +205,14 @@ func vaultDo[T any](ctx context.Context, c *Client, appKey, target string, body 
 	trimmed := bytes.TrimSpace(envelope.Data)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		if requireData {
-			return nil, &AmbiguousResponseError{Err: fmt.Errorf("保险箱响应缺少 data")}
+			return nil, &AmbiguousResponseError{HTTPStatus: envelope.httpStatus, Err: fmt.Errorf("保险箱响应缺少 data")}
 		}
 		var out T
 		return &out, nil
 	}
 	var out T
 	if err := json.Unmarshal(trimmed, &out); err != nil {
-		return nil, &AmbiguousResponseError{Err: fmt.Errorf("无效的保险箱响应: %w", err)}
+		return nil, &AmbiguousResponseError{HTTPStatus: envelope.httpStatus, Err: fmt.Errorf("无效的保险箱响应: %w", err)}
 	}
 	return &out, nil
 }
@@ -226,7 +246,11 @@ func redactVaultCredError(err error, cred *VaultCredentialInput) error {
 			sanitized.cause = redactSecretError(sanitized.cause, cred.Password)
 		}
 		if isAmbig {
-			return &AmbiguousResponseError{Err: &sanitized}
+			status := ambig.HTTPStatus
+			if status == 0 {
+				status = sanitized.HTTPStatus
+			}
+			return &AmbiguousResponseError{HTTPStatus: status, Err: &sanitized}
 		}
 		return &sanitized
 	}
@@ -285,7 +309,7 @@ func (c *Client) CreateVaultCredential(ctx context.Context, req VaultCreateReque
 		return nil, redactVaultCredError(err, req.Credential)
 	}
 	if res.ConnectionID == "" || res.Version < 1 {
-		return nil, &AmbiguousResponseError{Err: fmt.Errorf("保险箱创建响应缺少 connectionId 或 version")}
+		return nil, &AmbiguousResponseError{HTTPStatus: http.StatusOK, Err: fmt.Errorf("保险箱创建响应缺少 connectionId 或 version")}
 	}
 	return res, nil
 }
@@ -297,10 +321,10 @@ func (c *Client) ReplaceVaultCredential(ctx context.Context, req VaultReplaceReq
 		return nil, redactVaultCredError(err, req.Credential)
 	}
 	if res.ConnectionID == "" || res.ConnectionID != req.ConnectionID {
-		return nil, &AmbiguousResponseError{Err: fmt.Errorf("保险箱轮换响应 connectionId 不一致")}
+		return nil, &AmbiguousResponseError{HTTPStatus: http.StatusOK, Err: fmt.Errorf("保险箱轮换响应 connectionId 不一致")}
 	}
 	if res.Version <= req.Version {
-		return nil, &AmbiguousResponseError{Err: fmt.Errorf("保险箱轮换响应版本号未递增（expected > %d, got %d）", req.Version, res.Version)}
+		return nil, &AmbiguousResponseError{HTTPStatus: http.StatusOK, Err: fmt.Errorf("保险箱轮换响应版本号未递增（expected > %d, got %d）", req.Version, res.Version)}
 	}
 	return res, nil
 }

@@ -211,6 +211,23 @@ func TestAgentChannelFeishuRegisterPollStateMachineAndSync(t *testing.T) {
 		if strings.Contains(outNoWait, "secretpass99") {
 			t.Fatalf("table output leaked userinfo from unsafe launch URL: %s", outNoWait)
 		}
+		outNoWaitJSON, err := runWave(t, func(w waveRequest) any {
+			switch w.path + "|" + w.action {
+			case "agent/v1/agent|GetResource":
+				return json.RawMessage(unboundFeishuAgent)
+			case "agent/v1/feishu-registration|CreateResource":
+				return map[string]any{"sessionId": "sess_badurl", "verificationUrl": badLaunch, "expiresIn": 300, "pollInterval": 1}
+			default:
+				t.Fatalf("unexpected request: %+v", w)
+				return nil
+			}
+		}, "channel", "feishu", "register", "demo", "--app", "shop", "--no-wait", "--output", "json")
+		if err != nil {
+			t.Fatalf("register --no-wait json with bad launch URL %q failed unexpectedly: %v", badLaunch, err)
+		}
+		if strings.Contains(outNoWaitJSON, "secretpass99") {
+			t.Fatalf("json output leaked userinfo from unsafe launch URL: %s", outNoWaitJSON)
+		}
 
 		_, err = runWave(t, func(w waveRequest) any {
 			switch w.path + "|" + w.action {

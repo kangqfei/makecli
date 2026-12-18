@@ -12,8 +12,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/qfeius/makecli/internal/api"
+	"github.com/qfeius/makecli/internal/config"
 	"github.com/qfeius/makecli/internal/secureinput"
 )
 
@@ -114,6 +116,27 @@ type jsonAgentError struct {
 
 const defaultUnknownOutcomeHint = "远端写入结果未知，请先核对目标环境当前状态后再决定是否重试。"
 
+// recoveryGlobalFlags 为恢复核对命令补齐非默认 --context / --profile 定位参数，严禁拼入 token 或凭据。
+func recoveryGlobalFlags(epContext string) string {
+	var flags []string
+	ctxName := strings.TrimSpace(Context)
+	if ctxName == "" {
+		if resolved := strings.TrimSpace(epContext); resolved != "" && resolved != config.DefaultContext {
+			ctxName = resolved
+		}
+	}
+	if ctxName != "" {
+		flags = append(flags, "--context "+ctxName)
+	}
+	if prof := strings.TrimSpace(Profile); prof != "" && prof != "default" {
+		flags = append(flags, "--profile "+prof)
+	}
+	if len(flags) == 0 {
+		return ""
+	}
+	return " " + strings.Join(flags, " ")
+}
+
 // reportExecuteError 是 CLI 错误呈现的单一出口（rootCmd 开 SilenceErrors 后由 Execute 调用）：
 //   - nil：无事发生
 //   - commandOutputError：输出由命令 worker 负责，根出口不重复写入
@@ -124,12 +147,20 @@ func reportExecuteError(w io.Writer, err error) {
 	var owned *commandOutputError
 	var remote *api.AgentError
 	var vaultErr *api.VaultError
+	var ambigErr *api.AmbiguousResponseError
 	if errors.As(err, &owned) {
 		return
 	}
 	ctxErr := mergeCommandErrorContext(err)
 	outcomeUnknown := errors.Is(err, secureinput.ErrSubmitOutcomeUnknown)
+	ambigHTTPStatus := 0
+	if errors.As(err, &ambigErr) && ambigErr != nil {
+		ambigHTTPStatus = ambigErr.HTTPStatus
+	}
 	applyOutcome := func(out *jsonAgentError) {
+		if out.HTTPStatus == 0 && ambigHTTPStatus != 0 {
+			out.HTTPStatus = ambigHTTPStatus
+		}
 		if !outcomeUnknown {
 			return
 		}
@@ -144,10 +175,14 @@ func reportExecuteError(w io.Writer, err error) {
 	case errors.Is(err, errDiffFound), errors.Is(err, errPreflightFailed), errors.Is(err, errDoctorFailed):
 		return
 	case resolvedOutput == outputJSON && errors.As(err, &remote):
+		msg := remote.Message
+		if msg == "" {
+			msg = err.Error()
+		}
 		out := jsonAgentError{
 			HTTPStatus: remote.HTTPStatus,
 			Code:       remote.Code,
-			Message:    remote.Message,
+			Message:    msg,
 			Data:       remote.Data,
 			RequestID:  remote.Data.RequestID,
 		}
@@ -166,10 +201,14 @@ func reportExecuteError(w io.Writer, err error) {
 		applyOutcome(&out)
 		_ = json.NewEncoder(w).Encode(out)
 	case resolvedOutput == outputJSON && errors.As(err, &vaultErr):
+		msg := vaultErr.Message
+		if msg == "" {
+			msg = err.Error()
+		}
 		out := jsonAgentError{
 			HTTPStatus: vaultErr.HTTPStatus,
 			Code:       vaultErr.Code,
-			Message:    vaultErr.Message,
+			Message:    msg,
 			Stage:      vaultErr.Target,
 		}
 		if ctxErr != nil {

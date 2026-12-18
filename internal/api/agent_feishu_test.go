@@ -12,6 +12,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
@@ -368,8 +369,8 @@ func TestFeishuRegistrationFlowAndRedaction(t *testing.T) {
 				AppKey: "demo_beta_", AgentKey: "bot1", AppSecret: gwCanary,
 			})
 			var gwAmbig *AmbiguousResponseError
-			if gwErr == nil || !errors.As(gwErr, &gwAmbig) {
-				t.Fatalf("Agent %s expected AmbiguousResponseError, got: %v", tc.name, gwErr)
+			if gwErr == nil || !errors.As(gwErr, &gwAmbig) || gwAmbig.HTTPStatus != tc.status {
+				t.Fatalf("Agent %s expected AmbiguousResponseError(HTTPStatus=%d), got: %v", tc.name, tc.status, gwErr)
 			}
 			if strings.Contains(gwErr.Error(), gwCanary) {
 				t.Fatalf("Agent %s leaked secret canary: %v", tc.name, gwErr)
@@ -387,13 +388,83 @@ func TestFeishuRegistrationFlowAndRedaction(t *testing.T) {
 				Credential: &VaultCredentialInput{Value: &vSec},
 			})
 			var gwAmbig *AmbiguousResponseError
-			if gwErr == nil || !errors.As(gwErr, &gwAmbig) {
-				t.Fatalf("Vault %s expected AmbiguousResponseError, got: %v", tc.name, gwErr)
+			if gwErr == nil || !errors.As(gwErr, &gwAmbig) || gwAmbig.HTTPStatus != tc.status {
+				t.Fatalf("Vault %s expected AmbiguousResponseError(HTTPStatus=%d), got: %v", tc.name, tc.status, gwErr)
 			}
 			if strings.Contains(gwErr.Error(), gwCanary) {
 				t.Fatalf("Vault %s leaked secret canary: %v", tc.name, gwErr)
 			}
 		})
+	}
+
+	// R10 M-01: Gateway 502/504 with authFailedCode (990300403) MUST remain AmbiguousResponseError (not swallowed by auth probe),
+	// and Vault HTTP 401/403/404/409 JSON without "code" MUST remain definite *VaultError (not AmbiguousResponseError).
+	for _, gwStatus := range []int{502, 504} {
+		cGWAuth := New("https://example.invalid/api/make", "tok")
+		cGWAuth.httpClient.Transport = agentTransport(func(_ *http.Request) (*http.Response, error) {
+			return testResponse(gwStatus, `{"code":990300403,"msg":"gateway `+gwCanary+`"}`), nil
+		})
+		vSec := gwCanary
+		_, err := cGWAuth.CreateVaultCredential(ctx, VaultCreateRequest{
+			VaultScope: VaultScope{AppID: "1", AppKey: "shop_beta_", AppRole: RoleBeta},
+			Category:   VaultCategoryShared, ReferenceName: "GAuth", Target: "https://git.qtech.cn", Kind: VaultKindSecret,
+			Credential: &VaultCredentialInput{Value: &vSec},
+		})
+		var ambig *AmbiguousResponseError
+		if err == nil || !errors.As(err, &ambig) || ambig.HTTPStatus != gwStatus || errors.Is(err, ErrAuthFailed) {
+			t.Fatalf("Vault HTTP %d + 990300403 expected AmbiguousResponseError(HTTPStatus=%d) without ErrAuthFailed, got: %v", gwStatus, gwStatus, err)
+		}
+		if strings.Contains(err.Error(), gwCanary) {
+			t.Fatalf("Vault HTTP %d + 990300403 leaked secret canary: %v", gwStatus, err)
+		}
+	}
+	for _, tc := range []struct {
+		status int
+		body   string
+		wantIs error
+	}{
+		{401, `{}`, ErrAuthFailed},
+		{403, `{"msg":"forbidden without code"}`, nil},
+		{404, `{}`, ErrNotFound},
+		{409, `{"msg":"conflict without code"}`, nil},
+	} {
+		cNoCode := New("https://example.invalid/api/make", "tok")
+		cNoCode.httpClient.Transport = agentTransport(func(_ *http.Request) (*http.Response, error) {
+			return testResponse(tc.status, tc.body), nil
+		})
+		vSec := "vault-secret-nocode"
+		_, err := cNoCode.CreateVaultCredential(ctx, VaultCreateRequest{
+			VaultScope: VaultScope{AppID: "1", AppKey: "shop_beta_", AppRole: RoleBeta},
+			Category:   VaultCategoryShared, ReferenceName: "NoCode", Target: "https://git.qtech.cn", Kind: VaultKindSecret,
+			Credential: &VaultCredentialInput{Value: &vSec},
+		})
+		var ambig *AmbiguousResponseError
+		var ve *VaultError
+		if err == nil || errors.As(err, &ambig) || !errors.As(err, &ve) || ve.HTTPStatus != tc.status || ve.Code != 0 || !ve.DefiniteSubmitOutcome() {
+			t.Fatalf("Vault HTTP %d missing code expected definite VaultError(HTTPStatus=%d, Code=0), got: %v", tc.status, tc.status, err)
+		}
+		if tc.wantIs != nil && !errors.Is(err, tc.wantIs) {
+			t.Fatalf("Vault HTTP %d missing code expected errors.Is(%v), got: %v", tc.status, tc.wantIs, err)
+		}
+	}
+	// Body read failure after receiving HTTP 504 headers MUST preserve HTTPStatus=504 on AmbiguousResponseError.
+	cBodyErr := New("https://example.invalid/api/make", "tok")
+	cBodyErr.httpClient.Transport = agentTransport(func(_ *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: 504,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(iotest.ErrReader(io.ErrUnexpectedEOF)),
+		}, nil
+	})
+	vSecBody := "vault-body-err"
+	_, bodyErr := cBodyErr.CreateVaultCredential(ctx, VaultCreateRequest{
+		VaultScope: VaultScope{AppID: "1", AppKey: "shop_beta_", AppRole: RoleBeta},
+		Category:   VaultCategoryShared, ReferenceName: "BodyErr", Target: "https://git.qtech.cn", Kind: VaultKindSecret,
+		Credential: &VaultCredentialInput{Value: &vSecBody},
+	})
+	var bodyAmbig *AmbiguousResponseError
+	if bodyErr == nil || !errors.As(bodyErr, &bodyAmbig) || bodyAmbig.HTTPStatus != 504 {
+		t.Fatalf("Vault body read error after HTTP 504 expected AmbiguousResponseError(HTTPStatus=504), got: %v", bodyErr)
 	}
 	for _, tc := range []struct {
 		status int
@@ -445,6 +516,36 @@ func TestFeishuRegistrationFlowAndRedaction(t *testing.T) {
 			AppKey: "demo_beta_", AgentKey: "bot1", SessionID: "freg_1",
 		}); err != nil || res.Status != "waiting" {
 			t.Fatalf("valid poll payload %s should succeed, got res=%+v err=%v", okPoll, res, err)
+		}
+	}
+
+	// R10 m-04: PollFeishuRegistration MUST preserve CanAutoSyncConfig across true, false, and omitted.
+	trueVal, falseVal := true, false
+	for _, tc := range []struct {
+		name string
+		body string
+		want *bool
+	}{
+		{"true", `{"code":200,"msg":"ok","data":{"status":"completed","appId":"cli_1","canAutoSyncConfig":true}}`, &trueVal},
+		{"false", `{"code":200,"msg":"ok","data":{"status":"completed","appId":"cli_1","canAutoSyncConfig":false}}`, &falseVal},
+		{"omitted", `{"code":200,"msg":"ok","data":{"status":"completed","appId":"cli_1"}}`, nil},
+	} {
+		cAuto := New("https://example.invalid/api/make", "tok", WithAppRole(RoleBeta))
+		cAuto.httpClient.Transport = agentTransport(func(_ *http.Request) (*http.Response, error) {
+			return testResponse(200, tc.body), nil
+		})
+		res, err := cAuto.PollFeishuRegistration(ctx, FeishuRegistrationPollRequest{
+			AppKey: "demo_beta_", AgentKey: "bot1", SessionID: "freg_auto",
+		})
+		if err != nil {
+			t.Fatalf("canAutoSyncConfig=%s failed: %v", tc.name, err)
+		}
+		if tc.want == nil {
+			if res.CanAutoSyncConfig != nil {
+				t.Fatalf("canAutoSyncConfig omitted expected nil, got %v", *res.CanAutoSyncConfig)
+			}
+		} else if res.CanAutoSyncConfig == nil || *res.CanAutoSyncConfig != *tc.want {
+			t.Fatalf("canAutoSyncConfig=%s expected %v, got %v", tc.name, *tc.want, res.CanAutoSyncConfig)
 		}
 	}
 
@@ -500,6 +601,7 @@ func TestFeishuContractSchemas(t *testing.T) {
 
 	c := New("https://example.invalid/api/make", "tok", WithAppRole(RoleBeta), WithDryRun(true))
 	seen := map[string]bool{}
+	pollCount := 0
 	c.httpClient.Transport = agentTransport(func(r *http.Request) (*http.Response, error) {
 		path := strings.TrimPrefix(r.URL.Path, "/api/make/agent/v1")
 		action := r.Header.Get("X-Make-Target")
@@ -520,7 +622,12 @@ func TestFeishuContractSchemas(t *testing.T) {
 		case "/feishu-registration|MakeService.CreateResource":
 			data = `{"sessionId":"freg_1","verificationUrl":"https://open.feishu.cn/qr/1","qrVerificationUrl":"https://make.example.com/precheck/1","precheckEnabled":true,"expectedOrgName":"测试企业","userCode":"CODE-1","expiresIn":300,"pollInterval":3}`
 		case "/feishu-registration|MakeService.StatusResource":
-			data = `{"status":"waiting","pollInterval":3,"expectedOrgName":"测试企业","precheckStatus":"mismatch","precheckMismatchOrg":"其他企业","precheckMismatchCount":2}`
+			pollCount++
+			if pollCount == 1 {
+				data = `{"status":"waiting","pollInterval":3,"expectedOrgName":"测试企业","precheckStatus":"mismatch","precheckMismatchOrg":"其他企业","precheckMismatchCount":2}`
+			} else {
+				data = `{"status":"completed","appId":"cli_done_1","feishuPublishState":"pending_approval","unauditVersionId":"ver_2","canAutoSyncConfig":true,"steps":[{"key":"publish","label":"提交发布","status":"done"}],"message":"等待飞书管理员审批"}`
+			}
 		case "/feishu-registration/provision|MakeService.CreateResource":
 			data = `{"feishuPublishState":"pending_approval","unauditVersionId":"ver_1","canAutoSyncConfig":true,"steps":[{"key":"publish","label":"提交发布","status":"done"}],"message":"等待飞书管理员审批"}`
 		case "/feishu-registration/credential|MakeService.UpdateResource":
@@ -559,6 +666,15 @@ func TestFeishuContractSchemas(t *testing.T) {
 		AppKey: "shop_beta_", AgentKey: "assistant", SessionID: "freg_1",
 	}); err != nil {
 		t.Fatal(err)
+	}
+	donePoll, err := c.PollFeishuRegistration(ctx, FeishuRegistrationPollRequest{
+		AppKey: "shop_beta_", AgentKey: "assistant", SessionID: "freg_1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if donePoll.Status != FeishuRegistrationStatusCompleted || donePoll.AppID != "cli_done_1" || donePoll.CanAutoSyncConfig == nil || !*donePoll.CanAutoSyncConfig {
+		t.Fatalf("completed poll decoded fields mismatch: %+v", donePoll)
 	}
 	if _, err := c.SyncFeishuProvision(ctx, FeishuProvisionSyncRequest{
 		AppKey: "shop_beta_", AgentKey: "assistant", BindingID: "binding_1",

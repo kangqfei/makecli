@@ -252,6 +252,26 @@ func effectiveFeishuInvocationMode(b *api.AgentPlugin) string {
 	return "fixed_agent_member"
 }
 
+func wrapFeishuWriteOutcomeError(stage, agentKey, appKey, epContext string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, secureinput.ErrSubmitOutcomeUnknown) || secureinput.IsAmbiguousSubmitError(err) {
+		wrapped := err
+		if !errors.Is(wrapped, secureinput.ErrSubmitOutcomeUnknown) {
+			wrapped = fmt.Errorf("%w: %w", secureinput.ErrSubmitOutcomeUnknown, err)
+		}
+		cmdHint := fmt.Sprintf("makecli agent channel status %s --app %s --channel feishu%s", agentKey, appKey, recoveryGlobalFlags(epContext))
+		return &commandErrorContext{
+			Stage:        stage,
+			ResourceKey:  agentKey,
+			RecoveryHint: fmt.Sprintf("远端飞书渠道写入结果未知，请勿盲目重试；先运行 `%s` 核对当前绑定状态后再决定是否重试。", cmdHint),
+			Err:          wrapped,
+		}
+	}
+	return err
+}
+
 func wrapFeishuPollError(agentKey, appKey, sessionID string, err error) error {
 	resume := fmt.Sprintf("makecli agent channel feishu register %s --app %s --session-id %s", agentKey, appKey, sessionID)
 	var cause error
@@ -594,12 +614,12 @@ By default prints the authorization link, opens the browser, and polls until com
 				}
 				started, err = startFeishuRegistrationWithSecureToken(ctx, client, ep, startReq, remTimeout, noOpenBrowser)
 				if err != nil {
-					return err
+					return wrapFeishuWriteOutcomeError("feishu_registration_start", agentKey, s.app, ep.context, err)
 				}
 			} else {
 				started, err = client.StartFeishuRegistration(ctx, startReq)
 				if err != nil {
-					return err
+					return wrapFeishuWriteOutcomeError("feishu_registration_start", agentKey, s.app, ep.context, err)
 				}
 			}
 			sessionID = started.SessionID
@@ -1212,7 +1232,7 @@ When --app-id is supplied for an unbound agent, creates the initial channel_feis
 				}, nil
 			})
 			if err != nil {
-				return err
+				return wrapFeishuWriteOutcomeError("feishu_manual_bind", agentKey, s.app, ep.context, err)
 			}
 			rep := projectFeishuConfigReport(savedAgent, "", false)
 			if s.json() {
@@ -1316,7 +1336,7 @@ When --app-id is supplied for an unbound agent, creates the initial channel_feis
 			}, nil
 		})
 		if err != nil {
-			return err
+			return wrapFeishuWriteOutcomeError("feishu_credential_update", agentKey, s.app, ep.context, err)
 		}
 		if s.json() {
 			return writeJSON(updRes)
