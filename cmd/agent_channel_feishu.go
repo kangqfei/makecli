@@ -899,24 +899,24 @@ func renderFeishuConfigReport(r feishuConfigReport) error {
 	table.Header("FIELD", "VALUE")
 	availStr := "-"
 	if r.AvailabilityScope != nil {
-		availStr = r.AvailabilityScope.Mode
+		availStr = sanitizeTerminalInlineText(r.AvailabilityScope.Mode)
 		if r.AvailabilityScope.Mode == "partial" {
 			availStr = fmt.Sprintf("partial (members=%d, depts=%d, sub=%v)",
 				len(r.AvailabilityScope.MemberIDs), len(r.AvailabilityScope.DepartmentIDs), r.AvailabilityScope.IncludeSubdepartments)
 		}
 	}
 	rows := [][]string{
-		{"Channel", r.Channel},
-		{"Binding ID", firstNonEmpty(r.BindingID, "-")},
-		{"Feishu App ID", firstNonEmpty(r.AppID, "-")},
+		{"Channel", sanitizeTerminalInlineText(r.Channel)},
+		{"Binding ID", firstNonEmpty(sanitizeTerminalInlineText(r.BindingID), "-")},
+		{"Feishu App ID", firstNonEmpty(sanitizeTerminalInlineText(r.AppID), "-")},
 		{"Enabled", fmt.Sprint(r.Enabled)},
-		{"State", firstNonEmpty(r.State, "-")},
-		{"Invocation Mode", firstNonEmpty(r.InvocationMode, "-")},
-		{"Capture Mode", firstNonEmpty(r.CaptureMode, "-")},
-		{"Availability", availStr},
-		{"Publish State", firstNonEmpty(r.PublishState, "-")},
-		{"Missing", firstNonEmpty(strings.Join(r.Missing, ", "), "-")},
-		{"Config Version", firstNonEmpty(r.ConfigVersionID, "-")},
+		{"State", firstNonEmpty(sanitizeTerminalInlineText(r.State), "-")},
+		{"Invocation Mode", firstNonEmpty(sanitizeTerminalInlineText(r.InvocationMode), "-")},
+		{"Capture Mode", firstNonEmpty(sanitizeTerminalInlineText(r.CaptureMode), "-")},
+		{"Availability", firstNonEmpty(availStr, "-")},
+		{"Publish State", firstNonEmpty(sanitizeTerminalInlineText(r.PublishState), "-")},
+		{"Missing", firstNonEmpty(sanitizeTerminalInlineText(strings.Join(r.Missing, ", ")), "-")},
+		{"Config Version", firstNonEmpty(sanitizeTerminalInlineText(r.ConfigVersionID), "-")},
 	}
 	if r.DryRun {
 		rows = append(rows, []string{"Dry Run", "true (validated only, not saved)"})

@@ -706,4 +706,47 @@ func TestSanitizeTerminalInlineTextAndShellQuoteArg(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("reportExecuteError text output strips ANSI and BiDi from remote API errors while keeping JSON intact", func(t *testing.T) {
+		oldOut := resolvedOutput
+		defer func() { resolvedOutput = oldOut }()
+
+		dirtyErr := &api.AgentError{
+			HTTPStatus: 400,
+			Code:       400,
+			Message:    "bad\x1b[31m org\u202e\u2028\x1b]8;;https://evil.example\x07click\x1b]8;;\x07",
+		}
+		resolvedOutput = outputTable
+		var textBuf bytes.Buffer
+		reportExecuteError(&textBuf, dirtyErr)
+		gotText := textBuf.String()
+		for _, bad := range []string{"\x1b", "[31m", "\u202e", "\u2028", "\x07"} {
+			if strings.Contains(gotText, bad) {
+				t.Fatalf("text reportExecuteError leaked %q in %q", bad, gotText)
+			}
+		}
+		if !strings.Contains(gotText, "bad org click") {
+			t.Fatalf("text reportExecuteError lost readable message: %q", gotText)
+		}
+
+		// Auth failed hint keeps legitimate multi-line layout while stripping ANSI/BiDi from remote err.
+		authDirty := fmt.Errorf("%w: token\x1b[31m无效\u202e", api.ErrAuthFailed)
+		var authBuf bytes.Buffer
+		reportExecuteError(&authBuf, authDirty)
+		if strings.ContainsAny(authBuf.String(), "\x1b\u202e") || strings.Contains(authBuf.String(), "[31m") || !strings.Contains(authBuf.String(), "\n    makecli login\n") {
+			t.Fatalf("authFailed text output unexpected: %q", authBuf.String())
+		}
+
+		// JSON mode preserves original structured Message contract.
+		resolvedOutput = outputJSON
+		var jsonBuf bytes.Buffer
+		reportExecuteError(&jsonBuf, dirtyErr)
+		var decoded map[string]any
+		if err := json.Unmarshal(jsonBuf.Bytes(), &decoded); err != nil {
+			t.Fatalf("invalid JSON error: %v", err)
+		}
+		if decoded["msg"] != dirtyErr.Message {
+			t.Fatalf("JSON error msg mutated: got %q want %q", decoded["msg"], dirtyErr.Message)
+		}
+	})
 }

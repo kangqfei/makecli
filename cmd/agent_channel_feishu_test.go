@@ -1071,6 +1071,63 @@ func TestAgentChannelFeishuTerminalSanitization(t *testing.T) {
 		t.Fatalf("credential table failed: %v", err)
 	}
 	assertSanitized(t, "credential table", credOut)
+
+	// 5. feishu config --output table (renderFeishuConfigReport) sanitizes BindingID, AppID, State, Missing, ConfigVersionID, PublishState.
+	cfgTableOut, _, err := runAgentWithRootFlags(t, func(w waveRequest) any {
+		switch w.path + "|" + w.action {
+		case "agent/v1/agent|GetResource":
+			return json.RawMessage(boundFeishuAgent)
+		case "agent/v1/agent/plugin-binding|UpdateResource":
+			return map[string]any{
+				"key": "demo", "appKey": "shop", "name": "Demo", "runtimeKey": "run",
+				"configVersion": map[string]any{"id": "rev\x1b[31m2\u202e", "version": 2},
+				"plugins": []map[string]any{{
+					"id": "f1", "pluginKey": "channel_feishu", "enabled": true,
+					"config": map[string]any{
+						"appId":             "cli_\x1b[31mcfg",
+						"invocationMode":    "message_requester\u202e",
+						"availabilityScope": map[string]any{"mode": "all\x1b[31m", "memberIds": []string{}, "departmentIds": []string{}, "includeSubdepartments": false},
+						"collectionPolicy":  map[string]any{"captureMode": "continuous\x1b[31m"},
+					},
+					"bindingStatus": map[string]any{
+						"state":              "incomplete\x1b[31m",
+						"feishuPublishState": "pending\u2028_approval",
+						"missing":            []string{"encryptKey\x1b[31m", "token\u202e"},
+					},
+				}},
+			}
+		default:
+			return errors.New("unexpected: " + w.path)
+		}
+	}, "channel", "feishu", "config", "demo", "--app", "shop", "--capture-mode", "continuous", "--expected-version-id", "rev2", "--dry-run", "--context", "dev", "--output", "table")
+	if err != nil {
+		t.Fatalf("feishu config table failed: %v", err)
+	}
+	assertSanitized(t, "config report table", cfgTableOut)
+	if !strings.Contains(cfgTableOut, "cli_cfg") || !strings.Contains(cfgTableOut, "encryptKey, token") {
+		t.Fatalf("config report table missing sanitized fields:\n%s", cfgTableOut)
+	}
+
+	// 6. StartFeishuRegistration API error sanitized at reportExecuteError default text exit.
+	_, _, startErr := runAgentWithRootFlags(t, func(w waveRequest) any {
+		switch w.path + "|" + w.action {
+		case "agent/v1/agent|GetResource":
+			return json.RawMessage(unboundFeishuAgent)
+		case "agent/v1/feishu-registration|CreateResource":
+			return waveResponse(400, map[string]any{"reason": "invalid_request", "message": dirty}, false)
+		default:
+			return errors.New("unexpected: " + w.path)
+		}
+	}, "channel", "feishu", "register", "demo", "--app", "shop", "--no-wait", "--context", "dev")
+	if startErr == nil {
+		t.Fatal("expected start API error")
+	}
+	prevOut := resolvedOutput
+	resolvedOutput = outputTable
+	var startErrBuf strings.Builder
+	reportExecuteError(&startErrBuf, startErr)
+	resolvedOutput = prevOut
+	assertSanitized(t, "start API text error", startErrBuf.String())
 }
 
 // TestAgentManagementGuideExecutableExamples (T-10) extracts EVERY Feishu & Vault CLI example directly from
