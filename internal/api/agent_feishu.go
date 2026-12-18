@@ -8,7 +8,9 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 )
 
@@ -188,19 +190,68 @@ func (c *Client) StartFeishuRegistration(ctx context.Context, req FeishuRegistra
 	}, nil
 }
 
+type optionalNonNegInt struct {
+	value int
+}
+
+func (o *optionalNonNegInt) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return fmt.Errorf("field must not be null")
+	}
+	var v int
+	if err := json.Unmarshal(trimmed, &v); err != nil {
+		return err
+	}
+	if v < 0 {
+		return fmt.Errorf("field must be non-negative")
+	}
+	o.value = v
+	return nil
+}
+
+type feishuRegistrationPollWire struct {
+	Status                string                `json:"status"`
+	AppID                 string                `json:"appId,omitempty"`
+	Message               string                `json:"message,omitempty"`
+	ErrorCode             string                `json:"errorCode,omitempty"`
+	PollInterval          optionalNonNegInt     `json:"pollInterval,omitempty"`
+	ExpectedOrgName       string                `json:"expectedOrgName,omitempty"`
+	ActualOrgName         string                `json:"actualOrgName,omitempty"`
+	PrecheckStatus        string                `json:"precheckStatus,omitempty"`
+	PrecheckMismatchOrg   string                `json:"precheckMismatchOrg,omitempty"`
+	PrecheckMismatchCount optionalNonNegInt     `json:"precheckMismatchCount,omitempty"`
+	FeishuPublishState    string                `json:"feishuPublishState,omitempty"`
+	UnauditVersionID      string                `json:"unauditVersionId,omitempty"`
+	Steps                 []FeishuProvisionStep `json:"steps,omitempty"`
+	Agent                 *Agent                `json:"agent,omitempty"`
+}
+
 // PollFeishuRegistration 轮询扫码结果并推进自动配置。
 func (c *Client) PollFeishuRegistration(ctx context.Context, req FeishuRegistrationPollRequest) (*FeishuRegistrationPollResponse, error) {
-	res, err := agentCallContext[FeishuRegistrationPollResponse](ctx, c, req.AppKey, feishuRegistrationPath, "StatusResource", req)
+	wire, err := agentCallContext[feishuRegistrationPollWire](ctx, c, req.AppKey, feishuRegistrationPath, "StatusResource", req)
 	if err != nil {
 		return nil, err
 	}
-	if res.Status == "" {
+	if wire.Status == "" {
 		return nil, fmt.Errorf("飞书注册轮询响应缺少 status")
 	}
-	if res.PollInterval < 0 || res.PrecheckMismatchCount < 0 {
-		return nil, fmt.Errorf("飞书注册轮询响应包含非法负数字段")
-	}
-	return res, nil
+	return &FeishuRegistrationPollResponse{
+		Status:                wire.Status,
+		AppID:                 wire.AppID,
+		Message:               wire.Message,
+		ErrorCode:             wire.ErrorCode,
+		PollInterval:          wire.PollInterval.value,
+		ExpectedOrgName:       wire.ExpectedOrgName,
+		ActualOrgName:         wire.ActualOrgName,
+		PrecheckStatus:        wire.PrecheckStatus,
+		PrecheckMismatchOrg:   wire.PrecheckMismatchOrg,
+		PrecheckMismatchCount: wire.PrecheckMismatchCount.value,
+		FeishuPublishState:    wire.FeishuPublishState,
+		UnauditVersionID:      wire.UnauditVersionID,
+		Steps:                 wire.Steps,
+		Agent:                 wire.Agent,
+	}, nil
 }
 
 // SyncFeishuProvision 续跑 pending_config 或刷新 pending_approval 发布状态。

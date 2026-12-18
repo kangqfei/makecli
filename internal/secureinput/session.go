@@ -327,6 +327,11 @@ func Run(ctx context.Context, spec SessionSpec, onReady SessionReady, onSubmit S
 	}
 }
 
+// IsAmbiguousSubmitError 判断一次写操作错误是否属于无法确认远端是否已落库的在途/网关/畸形回执异常。
+func IsAmbiguousSubmitError(err error) bool {
+	return isAmbiguousSubmitError(err)
+}
+
 func isAmbiguousSubmitError(err error) bool {
 	if err == nil {
 		return false
@@ -358,6 +363,10 @@ func isAmbiguousSubmitError(err error) bool {
 	if isDefinitePreSendText(err.Error()) {
 		return false
 	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil && isDefinitePreSendText(urlErr.Err.Error()) {
+		return false
+	}
 	// 4. 其余在途上下文中止、EOF、连接关闭、连接重置或读写超时均视为结果未知。
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
 		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) ||
@@ -369,8 +378,7 @@ func isAmbiguousSubmitError(err error) bool {
 		return true
 	}
 	// 5. 严格兜底识别未被 API 层包装的 Go net/http HTTP/2 流重置或传输断连错误，避免匹配任意业务文案子串。
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) && urlErr.Err != nil {
+	if urlErr != nil && urlErr.Err != nil {
 		if isAmbiguousHTTP2Text(urlErr.Err.Error()) {
 			return true
 		}

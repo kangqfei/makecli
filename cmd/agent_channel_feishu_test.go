@@ -190,11 +190,29 @@ func TestAgentChannelFeishuRegisterPollStateMachineAndSync(t *testing.T) {
 		t.Fatalf("unexpected register output: %s", out)
 	}
 
-	// 1b. R8 Minor #3: Non-HTTPS or userinfo launch URL MUST NOT be auto-opened in browser.
-	for _, badLaunch := range []string{"http://open.feishu.cn/qr/insecure", "file:///etc/passwd", "https://user:pass@open.feishu.cn/qr/1"} {
+	// 1b. R8/R9 Minor #3: Non-HTTPS or userinfo launch URL MUST NOT be auto-opened AND MUST NOT echo userinfo in stdout/stderr/table/JSON.
+	for _, badLaunch := range []string{"http://open.feishu.cn/qr/insecure", "file:///etc/passwd", "https://user:secretpass99@open.feishu.cn/qr/1"} {
 		openedBad := false
 		openBrowserFunc = func(string) error { openedBad = true; return nil }
-		_, err := runWave(t, func(w waveRequest) any {
+		outNoWait, err := runWave(t, func(w waveRequest) any {
+			switch w.path + "|" + w.action {
+			case "agent/v1/agent|GetResource":
+				return json.RawMessage(unboundFeishuAgent)
+			case "agent/v1/feishu-registration|CreateResource":
+				return map[string]any{"sessionId": "sess_badurl", "verificationUrl": badLaunch, "expiresIn": 300, "pollInterval": 1}
+			default:
+				t.Fatalf("unexpected request: %+v", w)
+				return nil
+			}
+		}, "channel", "feishu", "register", "demo", "--app", "shop", "--no-wait", "--output", "table")
+		if err != nil {
+			t.Fatalf("register --no-wait with bad launch URL %q failed unexpectedly: %v", badLaunch, err)
+		}
+		if strings.Contains(outNoWait, "secretpass99") {
+			t.Fatalf("table output leaked userinfo from unsafe launch URL: %s", outNoWait)
+		}
+
+		_, err = runWave(t, func(w waveRequest) any {
 			switch w.path + "|" + w.action {
 			case "agent/v1/agent|GetResource":
 				return json.RawMessage(unboundFeishuAgent)
@@ -213,6 +231,9 @@ func TestAgentChannelFeishuRegisterPollStateMachineAndSync(t *testing.T) {
 		if openedBad {
 			t.Fatalf("openBrowserFunc must NOT be invoked for unsafe launch URL %q", badLaunch)
 		}
+	}
+	if safe := safeDisplayFeishuURL("https://user:secretpass99@open.feishu.cn/qr/1"); strings.Contains(safe, "secretpass99") {
+		t.Fatalf("safeDisplayFeishuURL leaked userinfo: %s", safe)
 	}
 	openBrowserFunc = func(u string) error { openedURL = u; return nil }
 

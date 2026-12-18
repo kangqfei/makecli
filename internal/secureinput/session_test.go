@@ -37,6 +37,14 @@ func (stubTLSHandshakeTimeoutErr) Error() string   { return "net/http: TLS hands
 func (stubTLSHandshakeTimeoutErr) Timeout() bool   { return true }
 func (stubTLSHandshakeTimeoutErr) Temporary() bool { return true }
 
+type stubRedactedOuterErr struct {
+	msg   string
+	cause error
+}
+
+func (e stubRedactedOuterErr) Error() string { return e.msg }
+func (e stubRedactedOuterErr) Unwrap() error { return e.cause }
+
 func baseTestSpec() SessionSpec {
 	return SessionSpec{
 		Title:       "新增保险箱凭据",
@@ -870,6 +878,8 @@ func TestRunInFlightCancelAndTimeoutPropagateBaseContext(t *testing.T) {
 			{"TLS handshake timeout", &url.Error{Op: "Post", URL: "https://example.invalid", Err: stubTLSHandshakeTimeoutErr{}}},
 			{"HTTP/2 pre-send conn failure", &url.Error{Op: "Post", URL: "https://example.invalid", Err: errors.New("http2: client conn could not be established")}},
 			{"HTTP/2 pre-send header limit", &url.Error{Op: "Post", URL: "https://example.invalid", Err: errors.New("http2: request header list larger than peer's advertised limit")}},
+			{"redacted outer text wrapping pre-send client conn error", stubRedactedOuterErr{msg: "http2: [REDACTED] conn could not be established", cause: &url.Error{Op: "Post", URL: "https://example.invalid", Err: errors.New("http2: client conn could not be established")}}},
+			{"redacted outer text wrapping TLS handshake timeout", stubRedactedOuterErr{msg: "net/http: TLS [REDACTED] timeout", cause: &url.Error{Op: "Post", URL: "https://example.invalid", Err: stubTLSHandshakeTimeoutErr{}}}},
 		} {
 			if isAmbiguousSubmitError(tc.err) {
 				t.Errorf("%s: expected definite failure (false), got ambiguous (true)", tc.name)

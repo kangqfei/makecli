@@ -416,29 +416,65 @@ func TestFeishuRegistrationFlowAndRedaction(t *testing.T) {
 		}
 	}
 
-	// R8 Minor #2: PollFeishuRegistration rejects negative pollInterval / precheckMismatchCount while accepting 0 or omitted.
-	for _, negPoll := range []string{
+	// R8 Minor #2 & R9 Minor #2: PollFeishuRegistration rejects negative and explicit null pollInterval / precheckMismatchCount while accepting omitted or 0.
+	for _, badPoll := range []string{
 		`{"code":200,"msg":"ok","data":{"status":"waiting","pollInterval":-1}}`,
 		`{"code":200,"msg":"ok","data":{"status":"waiting","precheckMismatchCount":-1}}`,
+		`{"code":200,"msg":"ok","data":{"status":"waiting","pollInterval":null}}`,
+		`{"code":200,"msg":"ok","data":{"status":"waiting","precheckMismatchCount":null}}`,
 	} {
-		cPollNeg := New("https://example.invalid/api/make", "tok", WithAppRole(RoleBeta))
-		cPollNeg.httpClient.Transport = agentTransport(func(_ *http.Request) (*http.Response, error) {
-			return testResponse(200, negPoll), nil
+		cPollBad := New("https://example.invalid/api/make", "tok", WithAppRole(RoleBeta))
+		cPollBad.httpClient.Transport = agentTransport(func(_ *http.Request) (*http.Response, error) {
+			return testResponse(200, badPoll), nil
 		})
-		if _, err := cPollNeg.PollFeishuRegistration(ctx, FeishuRegistrationPollRequest{
+		if _, err := cPollBad.PollFeishuRegistration(ctx, FeishuRegistrationPollRequest{
 			AppKey: "demo_beta_", AgentKey: "bot1", SessionID: "freg_1",
 		}); err == nil {
-			t.Fatalf("expected negative poll field rejected for %s", negPoll)
+			t.Fatalf("expected invalid poll field rejected for %s", badPoll)
 		}
 	}
-	cPollZero := New("https://example.invalid/api/make", "tok", WithAppRole(RoleBeta))
-	cPollZero.httpClient.Transport = agentTransport(func(_ *http.Request) (*http.Response, error) {
-		return testResponse(200, `{"code":200,"msg":"ok","data":{"status":"waiting","pollInterval":0,"precheckMismatchCount":0}}`), nil
-	})
-	if res, err := cPollZero.PollFeishuRegistration(ctx, FeishuRegistrationPollRequest{
-		AppKey: "demo_beta_", AgentKey: "bot1", SessionID: "freg_1",
-	}); err != nil || res.Status != "waiting" {
-		t.Fatalf("explicit zero poll fields should succeed, got res=%+v err=%v", res, err)
+	for _, okPoll := range []string{
+		`{"code":200,"msg":"ok","data":{"status":"waiting"}}`,
+		`{"code":200,"msg":"ok","data":{"status":"waiting","pollInterval":0,"precheckMismatchCount":0}}`,
+	} {
+		cPollOK := New("https://example.invalid/api/make", "tok", WithAppRole(RoleBeta))
+		cPollOK.httpClient.Transport = agentTransport(func(_ *http.Request) (*http.Response, error) {
+			return testResponse(200, okPoll), nil
+		})
+		if res, err := cPollOK.PollFeishuRegistration(ctx, FeishuRegistrationPollRequest{
+			AppKey: "demo_beta_", AgentKey: "bot1", SessionID: "freg_1",
+		}); err != nil || res.Status != "waiting" {
+			t.Fatalf("valid poll payload %s should succeed, got res=%+v err=%v", okPoll, res, err)
+		}
+	}
+
+	// R9 Minor #1: Redacting secret words matching TLS/HTTP2 pre-send error text (e.g. username="client", password="handshake")
+	// MUST preserve PreSendError (DefiniteSubmitOutcome() == true) and NOT wrap AmbiguousResponseError.
+	for _, tc := range []struct {
+		name      string
+		user      string
+		pass      string
+		transport error
+	}{
+		{"redacted client in http2 pre-send", "client", "pw-1", errors.New("http2: client conn could not be established")},
+		{"redacted handshake in TLS timeout", "u-1", "handshake", errors.New("net/http: TLS handshake timeout")},
+		{"redacted peer in http2 header limit", "peer", "pw-2", errors.New("http2: request header list larger than peer's advertised limit")},
+	} {
+		cPre := New("https://example.invalid/api/make", "tok")
+		cPre.httpClient.Transport = agentTransport(func(_ *http.Request) (*http.Response, error) {
+			return nil, tc.transport
+		})
+		u, p := tc.user, tc.pass
+		_, preErr := cPre.CreateVaultCredential(ctx, VaultCreateRequest{
+			VaultScope: VaultScope{AppID: "1", AppKey: "shop_beta_", AppRole: RoleBeta},
+			Category:   VaultCategoryShared, ReferenceName: "Pre", Target: "https://git.qtech.cn", Kind: VaultKindAccountPassword,
+			Credential: &VaultCredentialInput{Username: &u, Password: &p},
+		})
+		var preTyped *PreSendError
+		var ambigTyped *AmbiguousResponseError
+		if preErr == nil || !errors.As(preErr, &preTyped) || !preTyped.DefiniteSubmitOutcome() || errors.As(preErr, &ambigTyped) {
+			t.Fatalf("%s: expected PreSendError (DefiniteSubmitOutcome) preserved through redaction, got: %v", tc.name, preErr)
+		}
 	}
 }
 

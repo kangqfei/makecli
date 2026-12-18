@@ -47,10 +47,11 @@ const (
 
 // VaultError 保留保险箱服务端返回的结构化业务码与操作名，便于 --output json 与脚本精确分类处理。
 type VaultError struct {
-	Code    int    `json:"code"`
-	Target  string `json:"target,omitempty"`
-	Message string `json:"msg"`
-	cause   error
+	HTTPStatus int    `json:"httpStatus,omitempty"`
+	Code       int    `json:"code"`
+	Target     string `json:"target,omitempty"`
+	Message    string `json:"msg"`
+	cause      error
 }
 
 func (e *VaultError) Error() string {
@@ -64,7 +65,7 @@ func (e *VaultError) Unwrap() error { return e.cause }
 
 // DefiniteSubmitOutcome 标记保险箱服务端已返回明确业务错误码（排除网关 502/504），避免被安全输入层误判为结果未知。
 func (e *VaultError) DefiniteSubmitOutcome() bool {
-	return e != nil && e.Code != 0 && !isAmbiguousGatewayCode(e.Code)
+	return e != nil && e.Code != 0 && !isAmbiguousGatewayCode(e.Code) && !isAmbiguousGatewayCode(e.HTTPStatus)
 }
 
 // VaultScope 定位保险箱所属的物理应用环境（beta 的 appKey 以 _beta_ 结尾且 appId 为 Beta 实例 ID）。
@@ -168,18 +169,18 @@ func vaultDo[T any](ctx context.Context, c *Client, appKey, target string, body 
 	}
 	code := *envelope.Code
 	if isAmbiguousGatewayCode(envelope.httpStatus) || isAmbiguousGatewayCode(code) {
-		return nil, &AmbiguousResponseError{Err: &VaultError{Code: code, Target: target, Message: envelope.Message}}
+		return nil, &AmbiguousResponseError{Err: &VaultError{HTTPStatus: envelope.httpStatus, Code: code, Target: target, Message: envelope.Message}}
 	}
 	switch code {
 	case 200:
 	case 401:
-		return nil, &VaultError{Code: code, Target: target, Message: envelope.Message, cause: authFailedErr(code, envelope.Message)}
+		return nil, &VaultError{HTTPStatus: envelope.httpStatus, Code: code, Target: target, Message: envelope.Message, cause: authFailedErr(code, envelope.Message)}
 	case 404:
-		return nil, &VaultError{Code: code, Target: target, Message: envelope.Message, cause: fmt.Errorf("%w: %s", ErrNotFound, envelope.Message)}
+		return nil, &VaultError{HTTPStatus: envelope.httpStatus, Code: code, Target: target, Message: envelope.Message, cause: fmt.Errorf("%w: %s", ErrNotFound, envelope.Message)}
 	case 409:
-		return nil, &VaultError{Code: code, Target: target, Message: envelope.Message, cause: writeStatusErr(code, envelope.Message, envelope.Data)}
+		return nil, &VaultError{HTTPStatus: envelope.httpStatus, Code: code, Target: target, Message: envelope.Message, cause: writeStatusErr(code, envelope.Message, envelope.Data)}
 	default:
-		return nil, &VaultError{Code: code, Target: target, Message: envelope.Message}
+		return nil, &VaultError{HTTPStatus: envelope.httpStatus, Code: code, Target: target, Message: envelope.Message}
 	}
 	trimmed := bytes.TrimSpace(envelope.Data)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {

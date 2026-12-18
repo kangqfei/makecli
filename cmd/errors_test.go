@@ -9,9 +9,11 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -273,6 +275,183 @@ func TestReportExecuteErrorJSONPreservesCommandContext(t *testing.T) {
 		}
 		if decoded["sessionId"] != "freg_abc123" || !strings.Contains(fmt.Sprint(decoded["recoveryHint"]), "--session-id freg_abc123") || decoded["code"] != float64(503) {
 			t.Fatalf("missing poll recovery metadata in JSON output: %+v", decoded)
+		}
+	})
+
+	// R9 Major #1: Full command-layer gateway 502/504 + stdin/web outcome-unknown & definite-409 output matrix.
+	t.Run("R9 Major #1: Web & stdin gateway 502/504 preserve outcome=unknown, httpStatus, recoveryHint, and zero secret leak", func(t *testing.T) {
+		rawHTTPResp := func(status int, ct, body string) *http.Response {
+			h := http.Header{}
+			h.Set("Content-Type", ct)
+			return &http.Response{StatusCode: status, Header: h, Body: io.NopCloser(strings.NewReader(body))}
+		}
+		canary := "r9-secret-canary-4242"
+		connID := "vc2_0123456789abcdef0123456789abcdef"
+
+		// 1. Web Vault create hitting HTTP 502 + {"code":500} through real local secureinput.
+		origRun := runSecureInputFunc
+		defer func() { runSecureInputFunc = origRun }()
+		runSecureInputFunc = func(ctx context.Context, spec secureinput.SessionSpec, _ secureinput.SessionReady, onSubmit secureinput.SubmitHandler) (secureinput.SubmitResult, error) {
+			res, err := onSubmit(ctx, map[string]string{"value": canary})
+			if err != nil && secureinput.IsAmbiguousSubmitError(err) {
+				return secureinput.SubmitResult{}, fmt.Errorf("%w: %w", secureinput.ErrSubmitOutcomeUnknown, err)
+			}
+			return res, err
+		}
+		_, webErr := runWave(t, func(w waveRequest) any {
+			switch w.path + "|" + w.action {
+			case "meta/v1/app|GetResource":
+				return vaultMetaHandler("shop_beta_")
+			case "secret/v1/vault|Vault.CreateCredential":
+				return rawHTTPResp(502, "application/json", `{"code":500,"msg":"bad gateway `+canary+`"}`)
+			default:
+				return errors.New("unexpected: " + w.path)
+			}
+		}, "vault", "create", "--app", "shop_beta_", "--name", "GW502", "--target", "https://git.qtech.cn", "--kind", "secret", "--no-open-browser", "--output", "json")
+		if !errors.Is(webErr, secureinput.ErrSubmitOutcomeUnknown) {
+			t.Fatalf("web vault create 502+500 expected ErrSubmitOutcomeUnknown, got: %v", webErr)
+		}
+		var webJSON bytes.Buffer
+		reportExecuteError(&webJSON, webErr)
+		if strings.Contains(webJSON.String(), canary) {
+			t.Fatalf("web vault create JSON leaked canary: %s", webJSON.String())
+		}
+		var webDecoded map[string]any
+		if uerr := json.Unmarshal(webJSON.Bytes(), &webDecoded); uerr != nil {
+			t.Fatalf("invalid JSON: %v\n%s", uerr, webJSON.String())
+		}
+		if webDecoded["outcome"] != "unknown" || webDecoded["httpStatus"] != float64(502) || webDecoded["code"] != float64(500) || webDecoded["stage"] != "Vault.CreateCredential" || webDecoded["recoveryHint"] == "" {
+			t.Fatalf("web vault create 502+500 JSON missing unknown outcome metadata: %+v", webDecoded)
+		}
+
+		// 2. stdin Vault create hitting HTTP 504 HTML -> both JSON & text surface unknown outcome + zero retry + zero leak.
+		createCalls := 0
+		_, stdinCreateErr := runWaveWithStdin(t, strings.NewReader(canary+"\n"), func(w waveRequest) any {
+			switch w.path + "|" + w.action {
+			case "meta/v1/app|GetResource":
+				return vaultMetaHandler("shop_beta_")
+			case "secret/v1/vault|Vault.CreateCredential":
+				createCalls++
+				return rawHTTPResp(504, "text/html", "<html>504 Gateway Timeout "+canary+"</html>")
+			default:
+				return errors.New("unexpected: " + w.path)
+			}
+		}, "vault", "create", "--app", "shop_beta_", "--name", "Stdin504", "--target", "https://git.qtech.cn", "--kind", "secret", "--input", "stdin", "--output", "json")
+		if createCalls != 1 || !errors.Is(stdinCreateErr, secureinput.ErrSubmitOutcomeUnknown) {
+			t.Fatalf("stdin vault create 504 HTML: calls=%d err=%v", createCalls, stdinCreateErr)
+		}
+		var stdinJSON bytes.Buffer
+		reportExecuteError(&stdinJSON, stdinCreateErr)
+		if strings.Contains(stdinJSON.String(), canary) {
+			t.Fatalf("stdin vault create JSON leaked canary: %s", stdinJSON.String())
+		}
+		var stdinDecoded map[string]any
+		if uerr := json.Unmarshal(stdinJSON.Bytes(), &stdinDecoded); uerr != nil {
+			t.Fatalf("invalid JSON: %v\n%s", uerr, stdinJSON.String())
+		}
+		if stdinDecoded["outcome"] != "unknown" || stdinDecoded["stage"] != "Vault.CreateCredential" || !strings.Contains(fmt.Sprint(stdinDecoded["recoveryHint"]), "vault list") {
+			t.Fatalf("stdin vault create 504 JSON missing recovery metadata: %+v", stdinDecoded)
+		}
+		resolvedOutput = outputTable
+		var stdinText bytes.Buffer
+		reportExecuteError(&stdinText, stdinCreateErr)
+		resolvedOutput = outputJSON
+		if strings.Contains(stdinText.String(), canary) || !strings.Contains(stdinText.String(), "hint:") || !strings.Contains(stdinText.String(), "核对") {
+			t.Fatalf("stdin vault create 504 text missing hint or leaked canary: %s", stdinText.String())
+		}
+
+		// 3. stdin Vault replace hitting HTTP 502 empty body -> outcome=unknown + zero retry + zero leak.
+		replaceCalls := 0
+		_, stdinRepErr := runWaveWithStdin(t, strings.NewReader(canary+"\n"), func(w waveRequest) any {
+			switch w.path + "|" + w.action {
+			case "meta/v1/app|GetResource":
+				return vaultMetaHandler("shop_beta_")
+			case "secret/v1/vault|Vault.GetCredential":
+				return map[string]any{"connectionId": connID, "category": "shared", "scopeType": "APP_SHARED", "lifecycle": "manual", "referenceName": "K", "target": "https://git.qtech.cn", "kind": "secret", "version": 1}
+			case "secret/v1/vault|Vault.ReplaceCredential":
+				replaceCalls++
+				return rawHTTPResp(502, "text/plain", "")
+			default:
+				return errors.New("unexpected: " + w.path)
+			}
+		}, "vault", "replace", connID, "--app", "shop_beta_", "--version", "1", "--input", "stdin", "--output", "json")
+		if replaceCalls != 1 || !errors.Is(stdinRepErr, secureinput.ErrSubmitOutcomeUnknown) {
+			t.Fatalf("stdin vault replace 502 empty: calls=%d err=%v", replaceCalls, stdinRepErr)
+		}
+		var repJSON bytes.Buffer
+		reportExecuteError(&repJSON, stdinRepErr)
+		var repDecoded map[string]any
+		_ = json.Unmarshal(repJSON.Bytes(), &repDecoded)
+		if repDecoded["outcome"] != "unknown" || repDecoded["stage"] != "Vault.ReplaceCredential" {
+			t.Fatalf("stdin vault replace 502 JSON unexpected: %+v", repDecoded)
+		}
+
+		// 4. Feishu credential update hitting HTTP 504 JSON -> preserves httpStatus=504 & outcome=unknown & zero leak.
+		runSecureInputFunc = func(ctx context.Context, _ secureinput.SessionSpec, _ secureinput.SessionReady, onSubmit secureinput.SubmitHandler) (secureinput.SubmitResult, error) {
+			res, err := onSubmit(ctx, map[string]string{"appSecret": canary})
+			if err != nil && secureinput.IsAmbiguousSubmitError(err) {
+				return secureinput.SubmitResult{}, fmt.Errorf("%w: %w", secureinput.ErrSubmitOutcomeUnknown, err)
+			}
+			return res, err
+		}
+		_, feishu504Err := runWave(t, func(w waveRequest) any {
+			switch w.path + "|" + w.action {
+			case "agent/v1/agent|GetResource":
+				return json.RawMessage(boundFeishuAgent)
+			case "agent/v1/feishu-registration/credential|UpdateResource":
+				return rawHTTPResp(504, "application/json", `{"code":504,"msg":"gateway timeout `+canary+`","data":{"reason":"gateway_timeout"}}`)
+			default:
+				return errors.New("unexpected: " + w.path)
+			}
+		}, "channel", "feishu", "credential", "demo", "--app", "shop", "--no-open-browser", "--output", "json")
+		var feishuJSON bytes.Buffer
+		reportExecuteError(&feishuJSON, feishu504Err)
+		if strings.Contains(feishuJSON.String(), canary) {
+			t.Fatalf("feishu 504 JSON leaked canary: %s", feishuJSON.String())
+		}
+		var feishuDecoded map[string]any
+		_ = json.Unmarshal(feishuJSON.Bytes(), &feishuDecoded)
+		if feishuDecoded["outcome"] != "unknown" || feishuDecoded["httpStatus"] != float64(504) || feishuDecoded["code"] != float64(504) {
+			t.Fatalf("feishu 504 JSON missing unknown outcome metadata: %+v", feishuDecoded)
+		}
+
+		// 5. Definite 409 version conflict on stdin replace MUST NOT set outcome=unknown.
+		_, rep409Err := runWaveWithStdin(t, strings.NewReader(canary+"\n"), func(w waveRequest) any {
+			switch w.path + "|" + w.action {
+			case "meta/v1/app|GetResource":
+				return vaultMetaHandler("shop_beta_")
+			case "secret/v1/vault|Vault.GetCredential":
+				return map[string]any{"connectionId": connID, "category": "shared", "scopeType": "APP_SHARED", "lifecycle": "manual", "referenceName": "K", "target": "https://git.qtech.cn", "kind": "secret", "version": 1}
+			case "secret/v1/vault|Vault.ReplaceCredential":
+				return rawHTTPResp(200, "application/json", `{"code":409,"msg":"version conflict"}`)
+			default:
+				return errors.New("unexpected: " + w.path)
+			}
+		}, "vault", "replace", connID, "--app", "shop_beta_", "--version", "1", "--input", "stdin", "--output", "json")
+		if errors.Is(rep409Err, secureinput.ErrSubmitOutcomeUnknown) {
+			t.Fatalf("409 conflict must NOT wrap ErrSubmitOutcomeUnknown: %v", rep409Err)
+		}
+		var rep409JSON bytes.Buffer
+		reportExecuteError(&rep409JSON, rep409Err)
+		var rep409Decoded map[string]any
+		_ = json.Unmarshal(rep409JSON.Bytes(), &rep409Decoded)
+		if rep409Decoded["code"] != float64(409) || rep409Decoded["outcome"] != nil {
+			t.Fatalf("409 conflict JSON must remain definite rejection without outcome=unknown: %+v", rep409Decoded)
+		}
+
+		// 6. Read-only vault list hitting HTTP 504 HTML MUST NOT emit write outcome=unknown.
+		_, list504Err := runWave(t, func(w waveRequest) any {
+			switch w.path + "|" + w.action {
+			case "meta/v1/app|GetResource":
+				return vaultMetaHandler("shop_beta_")
+			case "secret/v1/vault|Vault.ListCredentials":
+				return rawHTTPResp(504, "text/html", "<html>504</html>")
+			default:
+				return errors.New("unexpected: " + w.path)
+			}
+		}, "vault", "list", "--app", "shop_beta_", "--output", "json")
+		if errors.Is(list504Err, secureinput.ErrSubmitOutcomeUnknown) {
+			t.Fatalf("read-only vault list 504 must NOT wrap ErrSubmitOutcomeUnknown: %v", list504Err)
 		}
 	})
 }

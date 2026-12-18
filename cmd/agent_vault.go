@@ -166,6 +166,25 @@ func validateVaultMetadataText(flagName, value string, maxRunes int) error {
 	return nil
 }
 
+func wrapVaultWriteOutcomeError(stage, appKey string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, secureinput.ErrSubmitOutcomeUnknown) || secureinput.IsAmbiguousSubmitError(err) {
+		wrapped := err
+		if !errors.Is(wrapped, secureinput.ErrSubmitOutcomeUnknown) {
+			wrapped = fmt.Errorf("%w: %w", secureinput.ErrSubmitOutcomeUnknown, err)
+		}
+		return &commandErrorContext{
+			Stage:        stage,
+			ResourceKey:  appKey,
+			RecoveryHint: fmt.Sprintf("远端保险箱写入结果未知，请勿盲目重试；先运行 `makecli agent vault list --app %s` 核对当前凭据与版本后再决定是否重试。", appKey),
+			Err:          wrapped,
+		}
+	}
+	return err
+}
+
 func rejectInteractiveStdin(r io.Reader) error {
 	if f, ok := r.(*os.File); ok && isInteractiveTerminalFunc(f) {
 		return fmt.Errorf("refusing to read secret from an interactive terminal with echo enabled; pipe or redirect stdin (e.g. `cat secret.txt | makecli agent vault ... --input stdin`) or omit `--input stdin` to use the local 127.0.0.1 secure input page")
@@ -422,7 +441,7 @@ func newAgentVaultCreateCmd() *cobra.Command {
 			baseReq.Credential = cred
 			created, err := c.CreateVaultCredential(context.Background(), baseReq)
 			if err != nil {
-				return err
+				return wrapVaultWriteOutcomeError("Vault.CreateCredential", s.app, err)
 			}
 			if s.json() {
 				return writeJSON(created)
@@ -584,7 +603,7 @@ func newAgentVaultReplaceCmd() *cobra.Command {
 				Credential:   cred,
 			})
 			if err != nil {
-				return err
+				return wrapVaultWriteOutcomeError("Vault.ReplaceCredential", s.app, err)
 			}
 			if s.json() {
 				return writeJSON(updated)

@@ -56,6 +56,9 @@
 - **八轮终审三态模型收口**：
   - `internal/api/client.go`、`agent_transport.go`、`vault.go` 与 `secret.go` 补齐网关 HTTP 502/504（HTML、空正文及网关 JSON 回执）的 `AmbiguousResponseError` 归类并在结构化错误脱敏后完整保留外层标记（明确 401/403/409 拒绝维持确定失败）。
   - `internal/secureinput/session.go` 优先排除发包前 TLS 握手超时与 HTTP/2 发包前建连/请求头超限错误；`internal/api/agent_feishu.go` 补充 `PollFeishuRegistration` 的 `pollInterval` / `precheckMismatchCount` 非负校验；`cmd/agent_channel_feishu.go` 自动打开远端飞书扫码链接前校验必须为无 userinfo 的 HTTPS 地址。
+- **九轮终审 CLI 输出层与脱敏收口**：
+  - `cmd/errors.go`、`cmd/agent_vault.go` 与 `internal/api/vault.go` 贯通 Web 与 Vault `--input stdin` 写入错误出口：`VaultError` 保留真实 `HTTPStatus`，`reportExecuteError` 对 `ErrSubmitOutcomeUnknown` 在 JSON 出口显式输出 `outcome: "unknown"`、`httpStatus` 与 `recoveryHint`（文本出口附加核对提示），同时保持普通读查询与明确 409/401/403 拒绝不误标。
+  - `internal/api/client.go` 新增 `PreSendError`（实现 `DefiniteSubmitOutcome()`）在凭据脱敏前标记发包前失败，`session.go` 同步检查解包后 `*url.Error`；`agent_feishu.go` 用 `optionalNonNegInt` 拒绝 `Poll` 可选整数字段的显式 `null`；`cmd/agent_channel_feishu.go` 在打印和输出前即对异常扫码链接做脱敏与同一规范化校验。
 
 ## 验证范围
 

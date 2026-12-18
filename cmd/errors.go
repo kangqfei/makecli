@@ -100,6 +100,7 @@ type jsonAgentError struct {
 	HTTPStatus     int    `json:"httpStatus,omitempty"`
 	Code           int    `json:"code,omitempty"`
 	Message        string `json:"msg"`
+	Outcome        string `json:"outcome,omitempty"`
 	Data           any    `json:"data,omitempty"`
 	Stage          string `json:"stage,omitempty"`
 	ResourceKey    string `json:"resourceKey,omitempty"`
@@ -110,6 +111,8 @@ type jsonAgentError struct {
 	Version        int    `json:"version,omitempty"`
 	ManifestDigest string `json:"manifestDigest,omitempty"`
 }
+
+const defaultUnknownOutcomeHint = "远端写入结果未知，请先核对目标环境当前状态后再决定是否重试。"
 
 // reportExecuteError 是 CLI 错误呈现的单一出口（rootCmd 开 SilenceErrors 后由 Execute 调用）：
 //   - nil：无事发生
@@ -125,6 +128,16 @@ func reportExecuteError(w io.Writer, err error) {
 		return
 	}
 	ctxErr := mergeCommandErrorContext(err)
+	outcomeUnknown := errors.Is(err, secureinput.ErrSubmitOutcomeUnknown)
+	applyOutcome := func(out *jsonAgentError) {
+		if !outcomeUnknown {
+			return
+		}
+		out.Outcome = "unknown"
+		if out.RecoveryHint == "" {
+			out.RecoveryHint = defaultUnknownOutcomeHint
+		}
+	}
 	switch {
 	case err == nil:
 		return
@@ -150,12 +163,14 @@ func reportExecuteError(w io.Writer, err error) {
 			out.Version = ctxErr.Version
 			out.ManifestDigest = ctxErr.ManifestDigest
 		}
+		applyOutcome(&out)
 		_ = json.NewEncoder(w).Encode(out)
 	case resolvedOutput == outputJSON && errors.As(err, &vaultErr):
 		out := jsonAgentError{
-			Code:    vaultErr.Code,
-			Message: vaultErr.Message,
-			Stage:   vaultErr.Target,
+			HTTPStatus: vaultErr.HTTPStatus,
+			Code:       vaultErr.Code,
+			Message:    vaultErr.Message,
+			Stage:      vaultErr.Target,
 		}
 		if ctxErr != nil {
 			if ctxErr.Stage != "" {
@@ -163,25 +178,37 @@ func reportExecuteError(w io.Writer, err error) {
 			}
 			out.ResourceKey = ctxErr.ResourceKey
 			out.RequestID = ctxErr.RequestID
+			out.RecoveryHint = ctxErr.RecoveryHint
 		}
+		applyOutcome(&out)
 		_ = json.NewEncoder(w).Encode(out)
-	case resolvedOutput == outputJSON && ctxErr != nil:
+	case resolvedOutput == outputJSON && (ctxErr != nil || outcomeUnknown):
 		out := jsonAgentError{
-			Message:        err.Error(),
-			Stage:          ctxErr.Stage,
-			ResourceKey:    ctxErr.ResourceKey,
-			RequestID:      ctxErr.RequestID,
-			SessionID:      ctxErr.SessionID,
-			RecoveryHint:   ctxErr.RecoveryHint,
-			PluginKey:      ctxErr.PluginKey,
-			Version:        ctxErr.Version,
-			ManifestDigest: ctxErr.ManifestDigest,
+			Message: err.Error(),
 		}
+		if ctxErr != nil {
+			out.Stage = ctxErr.Stage
+			out.ResourceKey = ctxErr.ResourceKey
+			out.RequestID = ctxErr.RequestID
+			out.SessionID = ctxErr.SessionID
+			out.RecoveryHint = ctxErr.RecoveryHint
+			out.PluginKey = ctxErr.PluginKey
+			out.Version = ctxErr.Version
+			out.ManifestDigest = ctxErr.ManifestDigest
+		}
+		applyOutcome(&out)
 		_ = json.NewEncoder(w).Encode(out)
 	case errors.Is(err, api.ErrAuthFailed):
 		_, _ = fmt.Fprintln(w, "error:", authFailedHint(err))
 	default:
 		_, _ = fmt.Fprintln(w, "error:", err)
+		if outcomeUnknown {
+			hint := defaultUnknownOutcomeHint
+			if ctxErr != nil && ctxErr.RecoveryHint != "" {
+				hint = ctxErr.RecoveryHint
+			}
+			_, _ = fmt.Fprintln(w, "hint:", hint)
+		}
 	}
 }
 

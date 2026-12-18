@@ -68,12 +68,31 @@ func newAgentChannelFeishuCmd() *cobra.Command {
 
 // ---------------------------------- 公共校验与绑定解析 ----------------------------------
 
-func validateFeishuLaunchURL(raw string) error {
-	u, err := url.Parse(strings.TrimSpace(raw))
+func validateAndNormalizeFeishuURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	u, err := url.Parse(trimmed)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
-		return fmt.Errorf("expected an HTTPS authorization URL without userinfo")
+		return "", fmt.Errorf("expected an HTTPS authorization URL without userinfo")
 	}
-	return nil
+	return u.String(), nil
+}
+
+func safeDisplayFeishuURL(raw string) string {
+	if normalized, err := validateAndNormalizeFeishuURL(raw); err == nil {
+		return normalized
+	}
+	return api.SanitizeURLString(raw)
+}
+
+func safeStartForOutput(r *api.FeishuRegistrationStartResponse) *api.FeishuRegistrationStartResponse {
+	cp := *r
+	if cp.VerificationURL != "" {
+		cp.VerificationURL = safeDisplayFeishuURL(cp.VerificationURL)
+	}
+	if cp.QrVerificationURL != "" {
+		cp.QrVerificationURL = safeDisplayFeishuURL(cp.QrVerificationURL)
+	}
+	return &cp
 }
 
 func validateExplicitScopeFlags(cmd *cobra.Command, availability string) error {
@@ -588,13 +607,19 @@ By default prints the authorization link, opens the browser, and polls until com
 				pollInterval = time.Duration(started.PollInterval) * time.Second
 			}
 			if noWait {
+				safe := safeStartForOutput(started)
 				if s.json() {
-					return writeJSON(started)
+					return writeJSON(safe)
 				}
-				return renderFeishuStart(started)
+				return renderFeishuStart(safe)
 			}
-			launchURL := started.LaunchURL()
-			fmt.Fprintf(os.Stderr, "\n请在飞书/浏览器中打开以下链接并扫码确认授权（会话 %s，有效期 %ds）：\n\n  %s\n", started.SessionID, started.ExpiresIn, launchURL)
+			rawLaunchURL := started.LaunchURL()
+			normalizedLaunchURL, launchURLErr := validateAndNormalizeFeishuURL(rawLaunchURL)
+			displayLaunchURL := normalizedLaunchURL
+			if launchURLErr != nil {
+				displayLaunchURL = safeDisplayFeishuURL(rawLaunchURL)
+			}
+			fmt.Fprintf(os.Stderr, "\n请在飞书/浏览器中打开以下链接并扫码确认授权（会话 %s，有效期 %ds）：\n\n  %s\n", started.SessionID, started.ExpiresIn, displayLaunchURL)
 			if started.PrecheckEnabled && started.ExpectedOrgName != "" {
 				fmt.Fprintf(os.Stderr, "  期望企业（预检已启用）: %s\n", started.ExpectedOrgName)
 			}
@@ -603,9 +628,9 @@ By default prints the authorization link, opens the browser, and polls until com
 			}
 			fmt.Fprintln(os.Stderr)
 			if !noOpenBrowser {
-				if urlErr := validateFeishuLaunchURL(launchURL); urlErr != nil {
-					fmt.Fprintf(os.Stderr, "已阻止自动打开异常授权链接（%v），请核对服务端返回的链接后再决定是否手动打开。\n", urlErr)
-				} else if openErr := openBrowserFunc(launchURL); openErr != nil {
+				if launchURLErr != nil {
+					fmt.Fprintf(os.Stderr, "已阻止自动打开异常授权链接（%v），请核对服务端返回的链接后再决定是否手动打开。\n", launchURLErr)
+				} else if openErr := openBrowserFunc(normalizedLaunchURL); openErr != nil {
 					fmt.Fprintf(os.Stderr, "无法自动打开浏览器（%v），请手动打开上方链接。\n", openErr)
 				}
 			}
@@ -1407,13 +1432,14 @@ func secureReadyPrinter(noOpenBrowser bool) secureinput.SessionReady {
 func renderFeishuStart(r *api.FeishuRegistrationStartResponse) error {
 	table := tablewriter.NewTable(os.Stdout)
 	table.Header("FIELD", "VALUE")
+	safe := safeStartForOutput(r)
 	rows := [][]string{
-		{"Session ID", r.SessionID},
-		{"Launch URL", r.LaunchURL()},
-		{"Verification URL", r.VerificationURL},
+		{"Session ID", safe.SessionID},
+		{"Launch URL", safe.LaunchURL()},
+		{"Verification URL", safe.VerificationURL},
 	}
-	if r.QrVerificationURL != "" {
-		rows = append(rows, []string{"QR Verification URL", r.QrVerificationURL})
+	if safe.QrVerificationURL != "" {
+		rows = append(rows, []string{"QR Verification URL", safe.QrVerificationURL})
 	}
 	if r.PrecheckEnabled {
 		rows = append(rows, []string{"Precheck Enabled", "true"})

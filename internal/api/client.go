@@ -94,6 +94,29 @@ func (e *AmbiguousResponseError) Unwrap() error {
 // AmbiguousSubmitOutcome 实现 secureinput.AmbiguousOutcomeError 行为接口。
 func (e *AmbiguousResponseError) AmbiguousSubmitOutcome() bool { return true }
 
+// PreSendError 表示请求尚未发往远端即已确定失败（如 DNS/dial/TLS 握手超时/HTTP2 发包前校验失败/重定向拒绝）；
+// 在凭据字符串脱敏之前完成标记，确保脱敏替换不会破坏安全输入层对发包前失败的分类。
+type PreSendError struct {
+	Err error
+}
+
+func (e *PreSendError) Error() string {
+	if e == nil || e.Err == nil {
+		return "request failed before dispatch"
+	}
+	return e.Err.Error()
+}
+
+func (e *PreSendError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// DefiniteSubmitOutcome 实现 secureinput.DefiniteOutcomeError 行为接口。
+func (e *PreSendError) DefiniteSubmitOutcome() bool { return true }
+
 // conflictData 承载 409 唯一性冲突响应的 data 形态（constraint + fields）。
 type conflictData struct {
 	Constraint string   `json:"constraint"`
@@ -803,8 +826,14 @@ func (c *Client) requestContext(ctx context.Context, method, target, path string
 	resp, err := c.doHTTP(req.WithContext(traceCtx))
 	if err != nil {
 		wrapped := fmt.Errorf("请求失败: %w", err)
-		if requestDispatched.Load() && !isRedirectRefusal(err) {
+		if isRedirectRefusal(err) {
+			return &PreSendError{Err: wrapped}
+		}
+		if requestDispatched.Load() {
 			return &AmbiguousResponseError{Err: wrapped}
+		}
+		if isDefinitePreSendTransportErr(err) {
+			return &PreSendError{Err: wrapped}
 		}
 		return wrapped
 	}
@@ -861,6 +890,23 @@ func (c *Client) requestContext(ctx context.Context, method, target, path string
 
 func isAmbiguousGatewayCode(code int) bool {
 	return code == http.StatusBadGateway || code == http.StatusGatewayTimeout
+}
+
+func isDefinitePreSendTransportErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"tls handshake timeout",
+		"http2: client conn could not be established",
+		"http2: request header list larger than peer's advertised limit",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 func isRedirectRefusal(err error) bool {
