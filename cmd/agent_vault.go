@@ -379,19 +379,18 @@ func newAgentVaultCreateCmd() *cobra.Command {
 		var created *api.VaultCredentialMetadata
 		spec := secureinput.SessionSpec{
 			Title:       "新增保险箱凭据",
-			Subtitle:    "密钥将直接加密写入 Make 保险箱，绝不进入命令行历史或 AI 对话上下文。",
+			Subtitle:    "在当前设备安全填写凭据内容，提交后直接加密写入 Make 保险箱。",
 			Environment: ep.context,
 			ProdWarning: ep.context == "production" || scope.AppRole == api.RoleProd,
 			Context: []secureinput.ContextItem{
-				{Label: "后端环境", Value: ep.context, Mono: true},
+				{Label: "引用名", Value: refName},
+				{Label: "使用目标", Value: target, Mono: true},
+				{Label: "分类 / 类型", Value: fmt.Sprintf("%s · %s", vaultCategoryLabel(category), vaultKindLabel(kind))},
+				{Label: "目标应用", Value: fmt.Sprintf("%s (%s · #%s)", scope.AppKey, scope.AppRole, scope.AppID), Mono: true},
 				{Label: "服务端", Value: ep.server, Mono: true},
-				{Label: "物理应用", Value: fmt.Sprintf("%s (%s, appId=%s)", scope.AppKey, scope.AppRole, scope.AppID), Mono: true},
-				{Label: "分类 / 类型", Value: fmt.Sprintf("%s / %s", category, kind), Mono: true},
-				{Label: "引用名称", Value: refName},
-				{Label: "目标地址", Value: target, Mono: true},
 			},
 			Fields:      vaultSecureFields(kind),
-			SubmitLabel: "安全写入保险箱",
+			SubmitLabel: "保存至保险箱",
 			Timeout:     timeout,
 		}
 		_, err = runSecureInputFunc(ctx, spec, secureReadyPrinter(noOpenBrowser), func(submitCtx context.Context, values map[string]string) (secureinput.SubmitResult, error) {
@@ -519,17 +518,16 @@ func newAgentVaultReplaceCmd() *cobra.Command {
 		var replaced *api.VaultCredentialMetadata
 		spec := secureinput.SessionSpec{
 			Title:       "轮换保险箱凭据",
-			Subtitle:    "将基于当前版本号乐观锁替换为新密值，旧连接 ID 与引用关系保持不变。",
+			Subtitle:    "基于当前版本号乐观锁替换为新密值，既有连接 ID 与 Agent 引用保持不变。",
 			Environment: ep.context,
 			ProdWarning: ep.context == "production" || scope.AppRole == api.RoleProd,
 			Context: []secureinput.ContextItem{
-				{Label: "后端环境", Value: ep.context, Mono: true},
-				{Label: "服务端", Value: ep.server, Mono: true},
-				{Label: "物理应用", Value: fmt.Sprintf("%s (%s, appId=%s)", scope.AppKey, scope.AppRole, scope.AppID), Mono: true},
+				{Label: "引用名", Value: current.ReferenceName},
+				{Label: "使用目标", Value: current.Target, Mono: true},
+				{Label: "类型 / 当前版本", Value: fmt.Sprintf("%s · v%d", vaultKindLabel(current.Kind), expectedVer)},
 				{Label: "Connection ID", Value: current.ConnectionID, Mono: true},
-				{Label: "引用名称", Value: current.ReferenceName},
-				{Label: "目标地址", Value: current.Target, Mono: true},
-				{Label: "类型 / 预期版本", Value: fmt.Sprintf("%s / v%d", current.Kind, expectedVer), Mono: true},
+				{Label: "目标应用", Value: fmt.Sprintf("%s (%s · #%s)", scope.AppKey, scope.AppRole, scope.AppID), Mono: true},
+				{Label: "服务端", Value: ep.server, Mono: true},
 			},
 			Fields:      vaultSecureFields(current.Kind),
 			SubmitLabel: "确认轮换密值",
@@ -712,15 +710,29 @@ func newAgentVaultMyAuthCmd() *cobra.Command {
 
 // ---------------------------------- 表单/stdin 构造与渲染 ----------------------------------
 
+func vaultCategoryLabel(category string) string {
+	if category == api.VaultCategoryPersonal {
+		return "个人账号授权"
+	}
+	return "共享凭据"
+}
+
+func vaultKindLabel(kind string) string {
+	if kind == api.VaultKindAccountPassword {
+		return "账号与密码"
+	}
+	return "API 密钥 / Token"
+}
+
 func vaultSecureFields(kind string) []secureinput.FieldSpec {
 	if kind == api.VaultKindAccountPassword {
 		return []secureinput.FieldSpec{
-			{Name: "username", Label: "账号 (Username)", Placeholder: "输入服务账号名", HelpText: "最多 1024 字节，保留原样字符", Secret: false, Required: true, MaxBytes: vaultMaxUsernameBytes},
-			{Name: "password", Label: "密码 (Password)", Placeholder: "输入服务密码", HelpText: "最多 8192 UTF-8 字节，直达保险箱加密存储", Secret: true, Required: true, MaxBytes: vaultMaxSecretBytes},
+			{Name: "username", Label: "账号", Placeholder: "输入服务账号名", HelpText: "最多 1024 字节，保留原样字符", Secret: false, Required: true, MaxBytes: vaultMaxUsernameBytes},
+			{Name: "password", Label: "密码", Placeholder: "粘贴或输入服务密码", HelpText: "最多 8192 UTF-8 字节，支持保留原样空格与多行内容", Secret: true, Required: true, MaxBytes: vaultMaxSecretBytes},
 		}
 	}
 	return []secureinput.FieldSpec{
-		{Name: "value", Label: "密钥值 (Secret Value)", Placeholder: "粘贴 Token、API Key 或 Secret", HelpText: "最多 8192 UTF-8 字节，保留原始空格与换行", Secret: true, Required: true, MaxBytes: vaultMaxSecretBytes},
+		{Name: "value", Label: "密钥内容", Placeholder: "粘贴 API Key、Personal Access Token 或证书私钥", HelpText: "最多 8192 UTF-8 字节，支持保留原样空格与多行密钥", Secret: true, Required: true, MaxBytes: vaultMaxSecretBytes},
 	}
 }
 
