@@ -191,7 +191,7 @@ func wrapVaultWriteOutcomeError(stage, appKey, category, connID, epContext strin
 		return &commandErrorContext{
 			Stage:        stage,
 			ResourceKey:  appKey,
-			RecoveryHint: fmt.Sprintf("远端保险箱写入结果未知，请勿盲目重试；先运行 `%s` 核对当前凭据与版本后再决定是否重试。", cmdHint),
+			RecoveryHint: fmt.Sprintf("远端保险箱写入结果未知，请勿盲目重试；先运行 %#q 核对当前凭据与版本后再决定是否重试。", cmdHint),
 			Err:          wrapped,
 		}
 	}

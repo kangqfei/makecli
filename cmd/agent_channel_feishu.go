@@ -265,7 +265,7 @@ func wrapFeishuWriteOutcomeError(stage, agentKey, appKey, epContext string, err 
 		return &commandErrorContext{
 			Stage:        stage,
 			ResourceKey:  agentKey,
-			RecoveryHint: fmt.Sprintf("远端飞书渠道写入结果未知，请勿盲目重试；先运行 `%s` 核对当前绑定状态后再决定是否重试。", cmdHint),
+			RecoveryHint: fmt.Sprintf("远端飞书渠道写入结果未知，请勿盲目重试；先运行 %#q 核对当前绑定状态后再决定是否重试。", cmdHint),
 			Err:          wrapped,
 		}
 	}
