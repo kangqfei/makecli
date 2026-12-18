@@ -33,6 +33,7 @@
 - 设计意图：与 ErrNotFound / ErrAuthFailed 同为「api 报事实、cmd 管呈现」的分层边界
 
 ## 成员清单
+- `redeploy.go` 调用 Console 的 `/console/v1/deployment/build` 创建重建，按环境过滤 `/console/v1/deployment` 取最新一项。任务编号接受整型或十进制字符串。
 - `record.go` 的 `BulkCreateRecords`：通过同一 Record 路由提交一次批量创建并核对回执完整性。按条失败保留在明细中，无法确认结果时返回 `ErrBulkCreateOutcomeUnknown`，导入诊断只记录安全的请求摘要。
 - `record_bulk_create_test.go`：覆盖批量请求与数值精度、逐条回执、请求级拒绝、网关错误、超时、重定向和导入诊断脱敏。
 - `runtime_log.go`：调用 Console 日志列表的 Trace ID 查询，透传运行日志分页；不添加应用和时间参数。

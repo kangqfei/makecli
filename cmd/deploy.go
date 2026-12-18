@@ -1,6 +1,6 @@
 /**
  * [INPUT]: app.yaml、本地 Git 仓库、Meta 与仓库客户端、构建任务、部署总览与配置应用 API、Cobra、context。
- * [OUTPUT]: newDeployCmd、betaRepoURL、appKeyFromDSL、assertAppRegistered、envURLFor、shortSha 与等待退出码哨兵。
+ * [OUTPUT]: newDeployCmd、betaRepoURL、appKeyFromDSL、assertAppRegistered、envURLFor、shortSha、与 redeploy 共用的 waitForDeployment 与等待退出码哨兵。
  * [POS]: 固定提交 SHA 推到 Beta 仓库 main，普通部署回执 Pushed 并交给后台提交配置。--status 按 HEAD 只读查询。
  *        --wait 在同一截止时间内等待构建成功和 Beta Ready，匹配构建后使用实际 Beta 键提交配置，按已保存版本确认生效。
  *        JSON 仅供 --status 使用，进度和回执写入 stderr。单次查询返回构建状态及可选 URL，帮助引导用 app info 核对 Beta。
@@ -320,7 +320,10 @@ func waitAndRenderBuild(appKey, sha string, timeout time.Duration, output string
 			return errors.New("构建与目标 Beta 配置应用不匹配")
 		}
 	}
-	overview, err := waitForBeta(ctx, client, targetKey, task)
+	overview, err := waitForDeployment(ctx, client, targetKey, envBeta, task)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return deployTimeout(task.CommitSha, fmt.Sprintf("等待 Beta 就绪 #%d", task.ID))
+	}
 	if err != nil {
 		return err
 	}
@@ -371,36 +374,35 @@ func waitForBuild(ctx context.Context, client *api.Client, sha string, progress 
 		if err == nil && task.Finished() {
 			return task, nil
 		}
-		if err := waitDeployPoll(ctx, sha, lastLabel); err != nil {
-			return nil, err
+		if err := waitBuildPoll(ctx); err != nil {
+			return nil, deployTimeout(sha, lastLabel)
 		}
 	}
 }
 
-// waitForBeta 只接受本次构建。旧版本的 Ready 和 Failed 都不能决定本次结果。
-func waitForBeta(ctx context.Context, client *api.Client, appKey string, task *api.BuildTask) (*api.DeploymentOverview, error) {
+// waitForDeployment only accepts a release matching both the selected task and its commit.
+func waitForDeployment(ctx context.Context, client *api.Client, appKey, env string, task *api.BuildTask) (*api.DeploymentOverview, error) {
 	id := strconv.FormatInt(task.ID, 10)
-	label := "等待 Beta 就绪 #" + id
 	for {
 		overview, err := client.GetDeploymentOverviewContext(ctx, appKey)
 		if ctx.Err() != nil {
-			return nil, deployTimeout(task.CommitSha, label)
+			return nil, ctx.Err()
 		}
 		if err != nil && !errors.Is(err, api.ErrNotFound) {
-			return nil, fmt.Errorf("查询 Beta 部署失败: %w", err)
+			return nil, fmt.Errorf("查询 %s 部署失败: %w", env, err)
 		}
 		if err == nil {
-			beta := overview.Env(envBeta)
-			if beta != nil && beta.CommitSha == task.CommitSha && beta.BuildTaskID == id {
-				switch beta.Status {
+			deployment := overview.Env(env)
+			if deployment != nil && deployment.CommitSha == task.CommitSha && deployment.BuildTaskID == id {
+				switch deployment.Status {
 				case "Ready":
 					return overview, nil
 				case "Failed":
-					return nil, fmt.Errorf("%w（Beta #%s，Failed）", errBuildFailed, id)
+					return nil, fmt.Errorf("%w（%s #%s，Failed）", errBuildFailed, env, id)
 				}
 			}
 		}
-		if err := waitDeployPoll(ctx, task.CommitSha, label); err != nil {
+		if err := waitBuildPoll(ctx); err != nil {
 			return nil, err
 		}
 	}
@@ -471,10 +473,10 @@ func waitForConfiguration(ctx context.Context, client *api.Client, target *api.D
 	}
 }
 
-func waitDeployPoll(ctx context.Context, sha, label string) error {
+func waitBuildPoll(ctx context.Context) error {
 	select {
 	case <-ctx.Done():
-		return deployTimeout(sha, label)
+		return ctx.Err()
 	case <-time.After(buildPollInterval):
 		return nil
 	}

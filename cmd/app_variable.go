@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 依赖 cmd/app 的清单读取、cmd/client、cmd/output、delete_confirm.go、internal/api，errors、fmt、os、regexp、strings、tablewriter、cobra
+ * [INPUT]: 依赖 cmd/app 的 appKeyFromFlagOrManifest、cmd/client、cmd/output、delete_confirm.go、internal/api，errors、fmt、os、regexp、strings、tablewriter、cobra
  * [OUTPUT]: 对外提供 newAppVariableCmd；包内共享 --app/--appRole/--output、目标解析、配置 CRUD-L 与回执供 secret/apply 消费
  * [POS]: cmd/app 的配置公共流程，--app 优先，否则从 apps/dsl/app.yaml 定位；固定 runtime，--appRole beta|prod 默认 beta，按类型限制更新和删除
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
@@ -109,23 +109,12 @@ func (o appVariableOptions) target() (string, *api.Client, string, error) {
 	if err != nil {
 		return "", nil, "", err
 	}
-	appKey, err := o.resolveAppKey()
+	appKey, err := appKeyFromFlagOrManifest(o.appKey)
 	if err != nil {
 		return "", nil, "", err
 	}
 	client, err := newClientFromProfile(api.WithAppRole(o.appRole))
 	return appKey, client, output, err
-}
-
-func (o appVariableOptions) resolveAppKey() (string, error) {
-	if o.appKey != "" {
-		return o.appKey, validResourceKey(o.appKey)
-	}
-	appKey, err := appKeyFromManifest(appDSLPath)
-	if err != nil {
-		return "", fmt.Errorf("read app identity: %w; use --app <appKey> or run from the app project root", err)
-	}
-	return appKey, nil
 }
 
 // validVariable 是命令参数与 app.yaml 变量声明共用的输入规则。
