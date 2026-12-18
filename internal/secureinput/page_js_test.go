@@ -340,6 +340,28 @@ function runScenario(fetchImpl) {
     assert.ok(env.byId["err-text"].textContent.includes("连接中断或超时"));
   }
 
+  // 8. R3 Major #2: submit network disconnect (fetch rejects) MUST wipe revealed plaintext, restore password mask, hide spinner, and lock page closed.
+  {
+    const env = runScenario(async () => { throw new Error("ECONNRESET"); });
+    env.userInput.value = " svc-acct ";
+    await env.userInput.dispatch("input");
+    env.passInput.value = "super-secret-revealed";
+    await env.passInput.dispatch("input");
+    await env.eyeBtn.dispatch("click");
+    assert.strictEqual(env.passInput.type, "text", "password revealed before submit");
+
+    await env.form.dispatch("submit");
+    assert.strictEqual(env.userInput.value, "", "username cleared on submit disconnect");
+    assert.strictEqual(env.passInput.value, "", "revealed password wiped on submit disconnect");
+    assert.strictEqual(env.passInput.type, "password", "password field masked back to type=password");
+    assert.strictEqual(env.byId["submit-btn"].disabled, true, "submit disabled on terminal disconnect");
+    assert.strictEqual(env.byId["cancel-btn"].disabled, true, "cancel disabled on terminal disconnect");
+    assert.strictEqual(env.eyeBtn.disabled, true, "eye toggle disabled on terminal disconnect");
+    assert.strictEqual(env.byId["submit-spinner"].classList.contains("hidden"), true, "spinner hidden on terminal disconnect");
+    assert.strictEqual(env.isCleared(), true, "countdown timer cleared on terminal disconnect");
+    assert.ok(env.byId["err-text"].textContent.includes("远端是否已写入未知"), "error instructs checking terminal state");
+  }
+
   console.log("ALL_PAGE_JS_TESTS_PASSED");
 })().catch(err => {
   console.error(err);

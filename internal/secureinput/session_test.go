@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"regexp"
 	"strings"
@@ -528,6 +529,80 @@ func TestRunInFlightCancelAndTimeoutPropagateBaseContext(t *testing.T) {
 		out := <-doneCh
 		if !errors.Is(out.err, ErrSubmitOutcomeUnknown) {
 			t.Fatalf("expected ErrSubmitOutcomeUnknown on browser disconnect, got: %v", out.err)
+		}
+	})
+
+	t.Run("real remote http.Client timeout flushes 504 submit_outcome_unknown before WriteTimeout", func(t *testing.T) {
+		if serverWriteTimeout <= submitHandlerTimeout || submitHandlerTimeout <= 30*time.Second {
+			t.Fatalf("invalid timeout hierarchy: serverWriteTimeout=%v submitHandlerTimeout=%v (must exceed 30s remote client timeout)", serverWriteTimeout, submitHandlerTimeout)
+		}
+		releaseSlow := make(chan struct{})
+		slowRemote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-releaseSlow:
+			case <-r.Context().Done():
+			}
+		}))
+		defer func() {
+			close(releaseSlow)
+			slowRemote.Close()
+		}()
+
+		remoteClient := &http.Client{Timeout: 80 * time.Millisecond}
+		info, doneCh := startTestSession(t, context.Background(), baseTestSpec(), func(submitCtx context.Context, _ map[string]string) (SubmitResult, error) {
+			req, _ := http.NewRequestWithContext(submitCtx, http.MethodPost, slowRemote.URL, strings.NewReader(`{}`))
+			resp, err := remoteClient.Do(req)
+			if err != nil {
+				return SubmitResult{}, err
+			}
+			_ = resp.Body.Close()
+			return SubmitResult{Title: "unexpected"}, nil
+		})
+		_, _, csrf := fetchFormAndCSRF(t, info.URL)
+		u, _ := url.Parse(info.URL)
+		origin := "http://" + u.Host
+
+		status, data, err := postJSON(t, info.URL+"/submit", origin, csrf, `{"values":{"value":"real-timeout"}}`)
+		if err != nil || status != http.StatusGatewayTimeout || data["code"] != "submit_outcome_unknown" {
+			t.Fatalf("expected real HTTP 504 submit_outcome_unknown, got status=%d data=%+v err=%v", status, data, err)
+		}
+		out := <-doneCh
+		if !errors.Is(out.err, ErrSubmitOutcomeUnknown) {
+			t.Fatalf("expected ErrSubmitOutcomeUnknown, got: %v", out.err)
+		}
+	})
+
+	t.Run("remote io.EOF during submit maps to 504 submit_outcome_unknown", func(t *testing.T) {
+		info, doneCh := startTestSession(t, context.Background(), baseTestSpec(), func(_ context.Context, _ map[string]string) (SubmitResult, error) {
+			return SubmitResult{}, io.EOF
+		})
+		_, _, csrf := fetchFormAndCSRF(t, info.URL)
+		u, _ := url.Parse(info.URL)
+		origin := "http://" + u.Host
+
+		status, data, err := postJSON(t, info.URL+"/submit", origin, csrf, `{"values":{"value":"eof-remote"}}`)
+		if err != nil || status != http.StatusGatewayTimeout || data["code"] != "submit_outcome_unknown" {
+			t.Fatalf("expected 504 submit_outcome_unknown on io.EOF, got status=%d data=%+v err=%v", status, data, err)
+		}
+		out := <-doneCh
+		if !errors.Is(out.err, ErrSubmitOutcomeUnknown) {
+			t.Fatalf("expected ErrSubmitOutcomeUnknown on io.EOF, got: %v", out.err)
+		}
+	})
+
+	t.Run("parent cancel before submit returns ErrCancelled without ErrSubmitOutcomeUnknown", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var called atomic.Bool
+		info, doneCh := startTestSession(t, ctx, baseTestSpec(), func(_ context.Context, _ map[string]string) (SubmitResult, error) {
+			called.Store(true)
+			return SubmitResult{}, nil
+		})
+		_, _, _ = fetchFormAndCSRF(t, info.URL)
+		cancel()
+
+		out := <-doneCh
+		if !errors.Is(out.err, ErrCancelled) || errors.Is(out.err, ErrSubmitOutcomeUnknown) || called.Load() {
+			t.Fatalf("expected clean ErrCancelled without ErrSubmitOutcomeUnknown, got err=%v called=%v", out.err, called.Load())
 		}
 	})
 

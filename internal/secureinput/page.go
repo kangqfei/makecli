@@ -1376,9 +1376,10 @@ const formPageHTML = `<!DOCTYPE html>
       submitLabel.textContent = origSubmitText;
       setSubmitting(false);
     } catch (_) {
-      showError("无法连接本机 CLI 会话（可能已超时或被终端中止），请返回终端确认最终状态。");
-      submitLabel.textContent = origSubmitText;
-      setSubmitting(false);
+      clearInterval(timer);
+      clearInputs();
+      setClosedState();
+      showError("提交过程中与本机 CLI 会话断开连接，远端是否已写入未知；页面已清除输入并关闭，请返回终端核对最终状态后再决定是否重试。");
     }
   });
 

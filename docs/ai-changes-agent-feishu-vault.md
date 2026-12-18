@@ -36,7 +36,10 @@
   - 飞书凭据与单绑定错误脱敏升级为 `redactAgentSecretError`（克隆并递归脱敏 `*api.AgentError` 的 `Message` 与 `Data`），保证普通文本与 `--output json` 出口均零明文泄露。
   - `internal/secureinput/session.go` 将提交前上下文检查与 `submitStarted` 合并在同一状态锁内，并将独立远端超时、连接断开（EOF/timeout/canceled）统一归类为 `ErrSubmitOutcomeUnknown`（HTTP `504 submit_outcome_unknown`），避免把结果未知的在途中断误报为普通失败；`page.go` 将“提交中”与“已关闭”UI 状态分离，提交中禁用动态辅助/显隐按钮，终态/超时隐藏加载动画。
   - 飞书安全输入回调按 `TrimSpace` 规范化值执行必填与 `RequireAny` 校验（纯空白返回可重试 `ValidationError`，保留保险箱对原始空格的支持）；`feishu register --replace` 对未显式传入的策略参数默认继承已有绑定配置；轮询错误经 `commandErrorContext` 保留 `sessionId` 与 `recoveryHint` 到 JSON 错误出口。
-  - 保险箱列表接口拒绝缺少 `items` 键的空对象 `{}`，`vault create` 禁止 `--target-key` 使用工作负载保留前缀 `slot:`，根 `CLAUDE.md` 同步调整缓冲清理表述；测试移除 `waveTransport` 非主 goroutine `t.Fatal` 并自动从 `agent-management.md` 解析执行全部 20+ 条渠道/保险箱示例。
+  - 保险箱列表接口拒绝缺少 `items` 键的空对象 `{}`，`vault create` 禁止 `--target-key` 使用工作负载保留前缀 `slot:`，根 `CLAUDE.md` 同步调整缓冲清理表述；测试移除 `waveTransport` 非主 goroutine `t.Fatal` 并自动从 `agent-management.md` 解析执行全部 26 条渠道/保险箱示例。
+- **三轮复审边界收口**：
+  - `feishu register` / `config` / `credential` 新增 `validateExplicitScopeFlags`，传入 `--member-ids`、`--department-ids` 或 `--include-subdepartments` 时强制显式指定 `--availability partial`，彻底消除 `--replace` 搭配 partial 附属参数时默认落回 `availability=all` 的扩权风险；`--replace --with-agent-token` 支持在省略 `--invocation-mode` 时继承已有 `fixed_agent_member` 模式并在非固定身份绑定上前拦截。
+  - `internal/secureinput/session.go` 将 `http.Server.WriteTimeout` 调整为 `45s` 并为 `onSubmit` 注入 `35s` 上限（严格高于远端 30s HTTP 超时），保证远端超时后有充足写回窗口向浏览器输出 `504 submit_outcome_unknown`；同时收敛 `Run` 的 `doneCh` 分支确保会话中止在途错误稳定保留 `ErrCancelled`/`ErrTimedOut`；`page.go` 在提交断连（`catch`）时立即清理计时器、清空已显露明文密码、恢复 `type="password"` 并关闭页面防二次提交。
 
 ## 验证范围
 

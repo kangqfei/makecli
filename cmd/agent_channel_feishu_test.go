@@ -244,6 +244,103 @@ func TestAgentChannelFeishuRegisterPollStateMachineAndSync(t *testing.T) {
 		t.Fatalf("expected --replace to inherit partial availabilityScope, got %+v", repScope)
 	}
 
+	// Explicit --replace --availability partial updates partial scope without leaking into all; explicit --availability all switches to all.
+	replaceReq = nil
+	_, err = runWave(t, func(w waveRequest) any {
+		switch w.path + "|" + w.action {
+		case "agent/v1/agent|GetResource":
+			return json.RawMessage(partialContinuousAgent)
+		case "agent/v1/feishu-registration|CreateResource":
+			replaceReq = w.body
+			return map[string]any{"sessionId": "sess_rep_partial", "verificationUrl": "https://open.feishu.cn/qr/rep2", "expiresIn": 300, "pollInterval": 2}
+		default:
+			t.Fatalf("unexpected request: %+v", w)
+			return nil
+		}
+	}, "channel", "feishu", "register", "demo", "--app", "shop", "--replace",
+		"--availability", "partial", "--member-ids", "2002", "--include-subdepartments=false", "--no-wait", "--output", "json")
+	if err != nil {
+		t.Fatalf("explicit partial --replace failed: %v", err)
+	}
+	if repScope, _ := replaceReq["availabilityScope"].(map[string]any); repScope["mode"] != "partial" || repScope["includeSubdepartments"] != false {
+		t.Fatalf("expected updated partial scope with includeSubdepartments=false, got %+v", repScope)
+	}
+
+	replaceReq = nil
+	_, err = runWave(t, func(w waveRequest) any {
+		switch w.path + "|" + w.action {
+		case "agent/v1/agent|GetResource":
+			return json.RawMessage(partialContinuousAgent)
+		case "agent/v1/feishu-registration|CreateResource":
+			replaceReq = w.body
+			return map[string]any{"sessionId": "sess_rep_all", "verificationUrl": "https://open.feishu.cn/qr/rep3", "expiresIn": 300, "pollInterval": 2}
+		default:
+			t.Fatalf("unexpected request: %+v", w)
+			return nil
+		}
+	}, "channel", "feishu", "register", "demo", "--app", "shop", "--replace", "--availability", "all", "--no-wait", "--output", "json")
+	if err != nil {
+		t.Fatalf("explicit all --replace failed: %v", err)
+	}
+	if repScope, _ := replaceReq["availabilityScope"].(map[string]any); repScope["mode"] != "all" || repScope["includeSubdepartments"] != false {
+		t.Fatalf("expected explicit all scope, got %+v", repScope)
+	}
+
+	// --replace --with-agent-token inherits fixed_agent_member without repeating --invocation-mode, and rejects whitespace-only Agent Token.
+	origRun := runSecureInputFunc
+	defer func() { runSecureInputFunc = origRun }()
+	fixedMemberAgent := `{"key":"demo","appKey":"shop","name":"Demo","runtimeKey":"run","configVersion":{"id":"rev4","version":4},"plugins":[{"id":"f1","pluginKey":"channel_feishu","enabled":true,"config":{"appId":"cli_123","invocationMode":"fixed_agent_member","availabilityScope":{"mode":"all","memberIds":[],"departmentIds":[],"includeSubdepartments":false},"collectionPolicy":{"captureMode":"trigger_only"}},"bindingStatus":{"state":"active"},"secretFields":{"/agentToken":{"configured":true}}}]}`
+	replaceReq = nil
+	runSecureInputFunc = func(ctx context.Context, _ secureinput.SessionSpec, _ secureinput.SessionReady, onSubmit secureinput.SubmitHandler) (secureinput.SubmitResult, error) {
+		return onSubmit(ctx, map[string]string{"agentToken": "  at-replaced-token  "})
+	}
+	_, err = runWave(t, func(w waveRequest) any {
+		switch w.path + "|" + w.action {
+		case "agent/v1/agent|GetResource":
+			return json.RawMessage(fixedMemberAgent)
+		case "agent/v1/feishu-registration|CreateResource":
+			replaceReq = w.body
+			return map[string]any{"sessionId": "sess_rep_tok", "verificationUrl": "https://open.feishu.cn/qr/tok", "expiresIn": 300, "pollInterval": 2}
+		default:
+			t.Fatalf("unexpected request: %+v", w)
+			return nil
+		}
+	}, "channel", "feishu", "register", "demo", "--app", "shop", "--replace", "--with-agent-token", "--no-wait", "--no-open-browser", "--output", "json")
+	if err != nil || replaceReq["invocationMode"] != "fixed_agent_member" || replaceReq["agentToken"] != "at-replaced-token" {
+		t.Fatalf("expected inherited fixed_agent_member --replace --with-agent-token to succeed, got req=%+v err=%v", replaceReq, err)
+	}
+
+	// --replace --with-agent-token on a message_requester binding without --invocation-mode fails cleanly before opening secure input.
+	uiOpenedOnWrongMode := false
+	runSecureInputFunc = func(context.Context, secureinput.SessionSpec, secureinput.SessionReady, secureinput.SubmitHandler) (secureinput.SubmitResult, error) {
+		uiOpenedOnWrongMode = true
+		return secureinput.SubmitResult{}, nil
+	}
+	_, err = runWave(t, func(w waveRequest) any {
+		if w.action != "GetResource" {
+			t.Fatalf("unexpected write when inherited mode != fixed_agent_member: %+v", w)
+		}
+		return json.RawMessage(boundFeishuAgent)
+	}, "channel", "feishu", "register", "demo", "--app", "shop", "--replace", "--with-agent-token", "--no-wait")
+	if err == nil || !strings.Contains(err.Error(), "fixed_agent_member") || uiOpenedOnWrongMode {
+		t.Fatalf("expected inherited mode mismatch error before UI, got uiOpened=%v err=%v", uiOpenedOnWrongMode, err)
+	}
+
+	// Whitespace-only Agent Token returns retryable ValidationError without calling CreateResource.
+	runSecureInputFunc = func(ctx context.Context, _ secureinput.SessionSpec, _ secureinput.SessionReady, onSubmit secureinput.SubmitHandler) (secureinput.SubmitResult, error) {
+		return onSubmit(ctx, map[string]string{"agentToken": "   \t  "})
+	}
+	_, err = runWave(t, func(w waveRequest) any {
+		if w.action != "GetResource" {
+			t.Fatalf("whitespace-only agentToken must not call CreateResource: %+v", w)
+		}
+		return json.RawMessage(fixedMemberAgent)
+	}, "channel", "feishu", "register", "demo", "--app", "shop", "--replace", "--with-agent-token", "--no-wait", "--no-open-browser")
+	var regValErr *secureinput.ValidationError
+	if !errors.As(err, &regValErr) {
+		t.Fatalf("expected retryable ValidationError for whitespace-only agentToken, got: %v", err)
+	}
+
 	var upgradeReq map[string]any
 	_, err = runWave(t, func(w waveRequest) any {
 		switch w.path + "|" + w.action {
@@ -563,6 +660,20 @@ func TestAgentChannelFeishuCredentialBoundAndManualBindMatrix(t *testing.T) {
 		if !errors.As(err, &valErr) {
 			t.Fatalf("expected retryable ValidationError for whitespace-only bound update, got: %v", err)
 		}
+
+		// Whitespace-only on draft manual bind (--enabled=false, RequireAny=true) must also return retryable ValidationError.
+		runSecureInputFunc = func(ctx context.Context, _ secureinput.SessionSpec, _ secureinput.SessionReady, onSubmit secureinput.SubmitHandler) (secureinput.SubmitResult, error) {
+			return onSubmit(ctx, map[string]string{"appSecret": "   \t  "})
+		}
+		_, err = runWave(t, func(w waveRequest) any {
+			if w.action != "GetResource" {
+				t.Fatalf("whitespace-only draft bind must not send PatchBinding: %+v", w)
+			}
+			return json.RawMessage(unboundFeishuAgent)
+		}, "channel", "feishu", "credential", "demo", "--app", "shop", "--app-id", "cli_draft_ws", "--enabled=false", "--fields", "appSecret", "--no-open-browser")
+		if !errors.As(err, &valErr) {
+			t.Fatalf("expected retryable ValidationError for whitespace-only draft bind, got: %v", err)
+		}
 	})
 }
 
@@ -570,6 +681,16 @@ func TestAgentChannelFeishuValidationOffline(t *testing.T) {
 	bad := [][]string{
 		{"channel", "feishu", "register", "demo", "--app", "shop", "--availability", "partial"},
 		{"channel", "feishu", "register", "demo", "--app", "shop", "--availability", "all", "--member-ids", "123"},
+		{"channel", "feishu", "register", "demo", "--app", "shop", "--availability", "all", "--include-subdepartments"},
+		{"channel", "feishu", "register", "demo", "--app", "shop", "--availability", "all", "--include-subdepartments=false"},
+		{"channel", "feishu", "register", "demo", "--app", "shop", "--member-ids", "123"},
+		{"channel", "feishu", "register", "demo", "--app", "shop", "--include-subdepartments"},
+		// R3 Major #1: --replace with partial-only scope flags MUST NOT fall back to default availability=all!
+		{"channel", "feishu", "register", "demo", "--app", "shop", "--replace", "--include-subdepartments"},
+		{"channel", "feishu", "register", "demo", "--app", "shop", "--replace", "--include-subdepartments=false"},
+		{"channel", "feishu", "register", "demo", "--app", "shop", "--replace", "--member-ids="},
+		{"channel", "feishu", "register", "demo", "--app", "shop", "--replace", "--department-ids="},
+		{"channel", "feishu", "register", "demo", "--app", "shop", "--replace", "--member-ids", "1001"},
 		{"channel", "feishu", "register", "demo", "--app", "shop", "--availability", "partial", "--member-ids", "0"},
 		// m-01: int64 overflow (> 9223372036854775807) rejected locally!
 		{"channel", "feishu", "register", "demo", "--app", "shop", "--availability", "partial", "--member-ids", "9223372036854775808"},
@@ -587,8 +708,12 @@ func TestAgentChannelFeishuValidationOffline(t *testing.T) {
 		{"channel", "feishu", "register", "demo", "--app", "shop", "--capture-mode", "bad"},
 		{"channel", "feishu", "register", "demo", "--app", "shop", "--with-agent-token"},
 		{"channel", "feishu", "config", "demo", "--app", "shop"},
+		{"channel", "feishu", "config", "demo", "--app", "shop", "--availability", "all", "--include-subdepartments=false"},
+		{"channel", "feishu", "config", "demo", "--app", "shop", "--availability", "all", "--member-ids="},
 		{"channel", "feishu", "credential", "demo", "--app", "shop", "--fields", "unknown"},
 		{"channel", "feishu", "credential", "demo", "--app", "shop", "--app-id", ""},
+		{"channel", "feishu", "credential", "demo", "--app", "shop", "--app-id", "cli_1", "--include-subdepartments"},
+		{"channel", "feishu", "credential", "demo", "--app", "shop", "--app-id", "cli_1", "--member-ids", "1001"},
 	}
 	for _, args := range bad {
 		hits := 0
@@ -688,8 +813,8 @@ func TestAgentManagementGuideExecutableExamples(t *testing.T) {
 		}
 		examples = append(examples, cmdArgs)
 	}
-	if len(examples) < 20 {
-		t.Fatalf("expected at least 20 channel/vault examples in agent-management.md, extracted %d", len(examples))
+	if len(examples) < 26 {
+		t.Fatalf("expected all 26+ channel/vault examples in agent-management.md to be extracted, got %d", len(examples))
 	}
 
 	connID := "vc2_0123456789abcdef0123456789abcdef"

@@ -196,7 +196,7 @@ func TestReportExecuteErrorJSONPreservesCommandContext(t *testing.T) {
 		}
 	})
 
-	t.Run("Feishu credential AgentError redacts secret in BOTH text and JSON stderr outputs", func(t *testing.T) {
+	t.Run("Feishu secret-bearing AgentError redacts canary in BOTH text and JSON stderr outputs across all 3 write APIs", func(t *testing.T) {
 		canary := "feishu-json-canary-secret-777"
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
@@ -206,30 +206,58 @@ func TestReportExecuteErrorJSONPreservesCommandContext(t *testing.T) {
 		defer srv.Close()
 
 		c := api.New(srv.URL, "tok")
-		_, err := c.UpdateFeishuCredentials(t.Context(), api.FeishuCredentialsUpdateRequest{
-			AppKey: "shop", AgentKey: "demo", AppSecret: canary,
-		})
-		if err == nil {
-			t.Fatal("expected error from UpdateFeishuCredentials")
+		cases := []struct {
+			name string
+			call func() error
+		}{
+			{"UpdateFeishuCredentials", func() error {
+				_, err := c.UpdateFeishuCredentials(t.Context(), api.FeishuCredentialsUpdateRequest{
+					AppKey: "shop", AgentKey: "demo", AppSecret: canary,
+				})
+				return err
+			}},
+			{"StartFeishuRegistration", func() error {
+				_, err := c.StartFeishuRegistration(t.Context(), api.FeishuRegistrationStartRequest{
+					AppKey: "shop", AgentKey: "demo", Mode: api.FeishuRegistrationModeCreate, AgentToken: canary,
+				})
+				return err
+			}},
+			{"PatchBindingContext", func() error {
+				cfg := map[string]any{"appSecret": canary}
+				_, err := c.PatchBindingContext(t.Context(), api.BindingPatch{
+					BindingMutation: api.BindingMutation{BindingTarget: api.BindingTarget{AppKey: "shop", AgentKey: "demo", PluginKey: "channel_feishu"}},
+					Config:          &cfg,
+				})
+				return err
+			}},
 		}
-		var jsonBuf bytes.Buffer
-		reportExecuteError(&jsonBuf, err)
-		if strings.Contains(jsonBuf.String(), canary) {
-			t.Fatalf("JSON error output leaked secret canary: %s", jsonBuf.String())
-		}
-		var decoded map[string]any
-		if uerr := json.Unmarshal(jsonBuf.Bytes(), &decoded); uerr != nil {
-			t.Fatalf("invalid JSON error output: %v\n%s", uerr, jsonBuf.String())
-		}
-		if decoded["code"] != float64(400) {
-			t.Fatalf("lost structured code in JSON error: %+v", decoded)
-		}
-		resolvedOutput = outputTable
-		var textBuf bytes.Buffer
-		reportExecuteError(&textBuf, err)
-		resolvedOutput = outputJSON
-		if strings.Contains(textBuf.String(), canary) {
-			t.Fatalf("text error output leaked secret canary: %s", textBuf.String())
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				err := tc.call()
+				if err == nil {
+					t.Fatalf("expected error from %s", tc.name)
+				}
+				var jsonBuf bytes.Buffer
+				reportExecuteError(&jsonBuf, err)
+				if strings.Contains(jsonBuf.String(), canary) {
+					t.Fatalf("%s JSON error output leaked secret canary: %s", tc.name, jsonBuf.String())
+				}
+				var decoded map[string]any
+				if uerr := json.Unmarshal(jsonBuf.Bytes(), &decoded); uerr != nil {
+					t.Fatalf("%s invalid JSON error output: %v\n%s", tc.name, uerr, jsonBuf.String())
+				}
+				if decoded["code"] != float64(400) {
+					t.Fatalf("%s lost structured code in JSON error: %+v", tc.name, decoded)
+				}
+				resolvedOutput = outputTable
+				var textBuf bytes.Buffer
+				reportExecuteError(&textBuf, err)
+				resolvedOutput = outputJSON
+				if strings.Contains(textBuf.String(), canary) {
+					t.Fatalf("%s text error output leaked secret canary: %s", tc.name, textBuf.String())
+				}
+			})
 		}
 	})
 

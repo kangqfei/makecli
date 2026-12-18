@@ -67,17 +67,27 @@ func newAgentChannelFeishuCmd() *cobra.Command {
 
 // ---------------------------------- 公共校验与绑定解析 ----------------------------------
 
+func validateExplicitScopeFlags(cmd *cobra.Command, availability string) error {
+	f := cmd.Flags()
+	if f.Changed("member-ids") || f.Changed("department-ids") || f.Changed("include-subdepartments") {
+		if !f.Changed("availability") || availability != "partial" {
+			return fmt.Errorf("--member-ids, --department-ids, and --include-subdepartments require explicit --availability partial")
+		}
+	}
+	return nil
+}
+
 func buildAvailabilityScope(mode string, members, depts []string, includeSub bool) (*api.ChannelAvailabilityScope, error) {
 	switch mode {
 	case "all":
-		if len(members) > 0 || len(depts) > 0 {
-			return nil, fmt.Errorf("--member-ids and --department-ids require --availability partial")
+		if len(members) > 0 || len(depts) > 0 || includeSub {
+			return nil, fmt.Errorf("--member-ids, --department-ids, and --include-subdepartments require --availability partial")
 		}
 		return &api.ChannelAvailabilityScope{
 			Mode:                  "all",
 			MemberIDs:             []string{},
 			DepartmentIDs:         []string{},
-			IncludeSubdepartments: includeSub,
+			IncludeSubdepartments: false,
 		}, nil
 	case "partial":
 		cleanMembers, err := cleanInt64IDList("--member-ids", members, false)
@@ -397,12 +407,16 @@ By default prints the authorization link, opens the browser, and polls until com
 		if err := validateInvocationMode(invocationMode); err != nil {
 			return err
 		}
-		if withAgentToken && invocationMode != "fixed_agent_member" {
+		isReplacing := replaceExisting || strings.TrimSpace(replacingAppID) != ""
+		if withAgentToken && invocationMode != "fixed_agent_member" && (!isReplacing || cmd.Flags().Changed("invocation-mode")) {
 			return fmt.Errorf("--with-agent-token requires --invocation-mode fixed_agent_member")
 		}
 		var err error
 		receiveAll, err = validateCaptureMode(captureMode)
 		if err != nil {
+			return err
+		}
+		if err := validateExplicitScopeFlags(cmd, availability); err != nil {
 			return err
 		}
 		preparedScope, err = buildAvailabilityScope(availability, memberIDs, departmentIDs, includeSub)
@@ -521,6 +535,9 @@ By default prints the authorization link, opens the browser, and polls until com
 						firstNonEmpty(resolvedReplacing, "-"), existing.ID, effInvocation, effAvail, effCapture)
 				} else if replaceExisting || resolvedReplacing != "" {
 					return fmt.Errorf("--replace / --replacing-app-id requires an existing channel_feishu binding")
+				}
+				if withAgentToken && effInvocation != "fixed_agent_member" {
+					return fmt.Errorf("--with-agent-token requires fixed_agent_member invocation mode (effective mode is %s)", effInvocation)
 				}
 				if effInvocation == "fixed_agent_member" && !withAgentToken {
 					hasExistingToken := existing != nil && existing.SecretFields["/agentToken"].Configured
@@ -884,6 +901,9 @@ func newAgentChannelFeishuConfigCmd() *cobra.Command {
 			if !changed("availability") {
 				return fmt.Errorf("specify --availability all|partial when changing availability scope")
 			}
+			if err := validateExplicitScopeFlags(cmd, availability); err != nil {
+				return err
+			}
 			var err error
 			preparedScope, err = buildAvailabilityScope(availability, memberIDs, departmentIDs, includeSub)
 			if err != nil {
@@ -1044,6 +1064,9 @@ When --app-id is supplied for an unbound agent, creates the initial channel_feis
 			return err
 		}
 		if _, err := validateCaptureMode(captureMode); err != nil {
+			return err
+		}
+		if err := validateExplicitScopeFlags(cmd, availability); err != nil {
 			return err
 		}
 		var err error

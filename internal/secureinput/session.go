@@ -36,6 +36,13 @@ const (
 	inFlightShutdownGrace = 2 * time.Second
 )
 
+// serverWriteTimeout 必须严格大于 submitHandlerTimeout（以及远端 30s HTTP Client 超时），
+// 确保远端超时触发后本机仍有充足时间向浏览器完整写出 504 submit_outcome_unknown 响应。
+var (
+	submitHandlerTimeout = 35 * time.Second
+	serverWriteTimeout   = 45 * time.Second
+)
+
 // ErrCancelled 表示用户在网页或终端主动取消了本次安全录入。
 var ErrCancelled = errors.New("secure input cancelled by user")
 
@@ -198,7 +205,7 @@ func Run(ctx context.Context, spec SessionSpec, onReady SessionReady, onSubmit S
 		BaseContext:       func(net.Listener) context.Context { return runCtx },
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      30 * time.Second,
+		WriteTimeout:      serverWriteTimeout,
 		IdleTimeout:       30 * time.Second,
 	}
 
@@ -232,12 +239,21 @@ func Run(ctx context.Context, spec SessionSpec, onReady SessionReady, onSubmit S
 			time.Sleep(gracefulCloseDelay)
 			return out.result, nil
 		}
-		if isAmbiguousSubmitError(out.err) && !errors.Is(out.err, ErrSubmitOutcomeUnknown) {
-			cause := out.err
+		if isAmbiguousSubmitError(out.err) || errors.Is(out.err, ErrSubmitOutcomeUnknown) {
 			if runCtx.Err() != nil {
-				cause = sessionTerminateErr(ctx, runCtx)
+				termErr := sessionTerminateErr(ctx, runCtx)
+				if !errors.Is(out.err, termErr) {
+					if errors.Is(out.err, ErrSubmitOutcomeUnknown) {
+						return SubmitResult{}, fmt.Errorf("%w: %w", out.err, termErr)
+					}
+					return SubmitResult{}, fmt.Errorf("%w: %w", ErrSubmitOutcomeUnknown, termErr)
+				}
 			}
-			return SubmitResult{}, fmt.Errorf("%w: %w", ErrSubmitOutcomeUnknown, cause)
+			if !errors.Is(out.err, ErrSubmitOutcomeUnknown) {
+				return SubmitResult{}, fmt.Errorf("%w: %w", ErrSubmitOutcomeUnknown, out.err)
+			}
+			time.Sleep(gracefulCloseDelay)
+			return SubmitResult{}, out.err
 		}
 		time.Sleep(gracefulCloseDelay)
 		return out.result, out.err
@@ -477,7 +493,10 @@ func (s *session) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	s.submitStarted = true
 	s.mu.Unlock()
 
-	res, err := s.onSubmit(r.Context(), values)
+	submitCtx, submitCancel := context.WithTimeout(r.Context(), submitHandlerTimeout)
+	defer submitCancel()
+
+	res, err := s.onSubmit(submitCtx, values)
 	clearStringMap(values)
 	if err != nil {
 		var valErr *ValidationError
