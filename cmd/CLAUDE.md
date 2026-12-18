@@ -266,3 +266,5 @@ apply.go → api.UpdateApp（配对应用契约）/ saveAppVariable（Beta runti
 - 2026-11-05：Agent 列表、部署状态/等待与日志编排将已知 appKey 通过 Client.ForApp 传给请求层；查到任务后日志请求使用任务的实际 AppKey，应用身份显式传递，不解析 CEL。
 
 - Agent 列表与日志测试覆盖 X-Make-App-Key 的真实 HTTP 请求头断言；logs_deploy_contract_test.go 验证配对应用查询使用输入 key、后续日志使用任务实际 key。
+- `agent_channel_feishu.go` / `agent_channel_feishu_test.go`：提供 `agent channel feishu`（`register` 扫码一键接入/升级权限与轮询、`sync` 刷新发布态/续跑自动配置、`config` 修改可用范围 `all|partial` / 群消息捕获模式 `trigger_only|continuous` / 调用身份、`credential` 经本机 `127.0.0.1` 一次性安全输入页更新或手动首绑自建飞书应用凭据），同时放开 `agent channel enable/disable --channel feishu`（仅允许命中已有绑定并带版本保护）。
+- `agent_vault.go` / `agent_vault_test.go`：提供 `agent vault`（`list`/`get`/`create`/`replace`/`delete` 及员工自助 `my-auth list`/`revoke`），通过 Meta GetApp 解析物理应用 `appId`/`appKey`/`appRole`；写入与轮换默认启动本机 `127.0.0.1` 一次性安全输入页（另支持 `--input stdin`），不提供明文参数与明文回看。`agent.go` 递归设置 `SilenceUsage = true`。

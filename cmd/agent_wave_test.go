@@ -171,7 +171,7 @@ func TestWaveNoAccidentalWrites(t *testing.T) {
 	for _, args := range []string{
 		"update demo", "update demo --model a --name new", "update demo --description foo --clear-description",
 		"binding add demo --plugin make_model", "binding update demo --plugin missing --enabled=false", "binding enable demo --plugin a --binding id",
-		"channel enable demo --channel feishu", "skill push demo --key existing", "binding add demo --plugin test --config-json {\"apiKey\":\"hidden\"}",
+		"channel enable demo --channel slack", "skill push demo --key existing", "binding add demo --plugin test --config-json {\"apiKey\":\"hidden\"}",
 		"create demo --model small --plugins-json [{\"pluginKey\":\"make_model\",\"config\":{\"modelKey\":\"large\"}}]",
 	} {
 		_, err := runWave(t, func(w waveRequest) any {
@@ -2029,7 +2029,7 @@ func TestWaveParentSymlinkAndSecretContentAndManifestDigestGuards(t *testing.T) 
 			{"plugin", "info", longKey, "--app", "shop", "--appRole", "prod"},
 			{"plugin", "file", longKey, "SKILL.md", "--app", "shop", "--appRole", "prod"},
 			{"export", "demo", "--app", "shop", "--appRole", "prod", "--output", "bad"},
-			{"channel", "enable", "demo", "--app", "shop", "--appRole", "prod", "--channel", "feishu"},
+			{"channel", "enable", "demo", "--app", "shop", "--appRole", "prod", "--channel", "slack"},
 			{"delete", "a", "--app", "shop", "--appRole", "prod"},
 			{"skill", "pull", "demo_skill", "--app", "shop", "--appRole", "prod", "--out", "."},
 			{"skill", "delete", longKey, "--app", "shop", "--appRole", "prod", "--expected-version", "1"},

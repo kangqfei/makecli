@@ -112,15 +112,41 @@ makecli agent skill delete demo --expected-version 1
 
 顶层 `makecli skills` 管理本机 Coding Agent 技能。应用目录包须有根文件 SKILL.md，可用 .makeignore 过滤。被排除的符号链接不会被跟随，包内不允许符号链接。最多 256 文件，入口 256 KiB，单文件 5 MiB，总计 20 MiB，ZIP 5 MiB。目录更新会替换整包，单个 .md 仅替换入口。先检查候选、增删文件、security_high_risk 和 security_caution。即使 HTTP 200 也要检查 conflict。只有明确更新才同时给出 key 和 expected-version。缺少 plugin-package-v1 回显时停止。正式发布使用预检摘要和新请求 ID，随后读取 status。内容和元数据均未变更时，发布成功的版本号可以保持不变。下载校验大小与 SHA-256，--force 会替换目标目录。删除前核对受影响 Agent 和摘要。
 
-## 渠道
+## 渠道与飞书群聊
 
 ```sh
 makecli agent channel list assistant
 makecli agent channel status assistant --channel feishu
 makecli agent channel enable assistant --channel webchat
 makecli agent channel disable assistant --channel webchat --expected-version-id "$REV" --dry-run
+makecli agent channel enable assistant --channel feishu
+makecli agent channel disable assistant --channel feishu --expected-version-id "$REV" --dry-run
 makecli agent channel verify assistant --channel feishu
 makecli agent channel verify assistant --binding "$ID"
+makecli agent channel feishu register assistant --bot-name 客服助手 --availability all --capture-mode trigger_only
+makecli agent channel feishu register assistant --availability partial --department-ids 0 --include-subdepartments --capture-mode continuous
+makecli agent channel feishu register assistant --mode upgrade_scopes --target-app-id cli_xxx
+makecli agent channel feishu sync assistant
+makecli agent channel feishu config assistant --capture-mode continuous --dry-run
+makecli agent channel feishu config assistant --availability partial --member-ids 1001,1002 --department-ids 0
+makecli agent channel feishu credential assistant
+makecli agent channel feishu credential assistant --app-id cli_xxx --availability all --capture-mode trigger_only
 ```
 
-日常检查使用 list 或 status，关注 WebChat 部署状态、飞书发布状态和缺失项。verify 仅在明确需要实时核验时使用。仅 WebChat 支持启停。Agent 和 WebChat 启停均支持 `--expected-version-id`、`--request-id` 和 `--dry-run`。停用 WebChat 或按 `--plugin` 更新、启停绑定时，未指定版本则使用查询绑定时的配置版本。
+日常检查使用 list 或 status，关注 WebChat 部署状态、飞书发布状态和缺失项。verify 仅在明确需要实时核验时使用。WebChat 可直接启停；飞书渠道启停仅作用于已有绑定，未配置时先用 `feishu register` 发起飞书扫码一键创建（零手动复制 AppSecret），若返回 `pending_approval` 或 `pending_config`，待审批/就绪后运行 `feishu sync` 刷新发布态。修改群消息捕获模式（`trigger_only` 仅 @ 触发 / `continuous` 持续收集）、可用范围（`all` 全员 / `partial` 指定成员与部门 ID）或调用身份使用 `feishu config`。更新自建飞书应用密钥或手动首次绑定自建应用时使用 `feishu credential`，CLI 会拉起本机 `127.0.0.1` 一次性安全输入页让用户直接填写并提交，密值不经过对话或命令行参数。
+
+## 保险箱凭据（Agent Vault）
+
+```sh
+makecli agent vault list --category shared
+makecli agent vault list --category personal
+makecli agent vault get vc2_0123456789abcdef0123456789abcdef
+makecli agent vault create --name "GitLab" --target "https://git.qtech.cn" --kind secret
+makecli agent vault create --name "业务账号" --target "https://erp.internal" --kind account_password --category shared
+makecli agent vault replace vc2_0123456789abcdef0123456789abcdef --version 1
+makecli agent vault delete vc2_0123456789abcdef0123456789abcdef
+makecli agent vault my-auth list
+makecli agent vault my-auth revoke vc2_0123456789abcdef0123456789abcdef
+```
+
+保险箱管理应用共享（`shared`）或个人（`personal`）外部连接凭据，默认定位 Beta 物理应用（显式 `--appRole prod` 才操作生产）。CLI 永不接受明文密钥参数，也永不提供明文回看（`RevealCredentialField` 由网关与服务端硬性禁止）。执行 `create` 或 `replace` 时默认拉起本机 `127.0.0.1` 一次性安全输入页（终端 stderr 输出带核对码的本机链接），请用户核对上下文后在页面填写密值提交；提交成功后 CLI 仅返回脱敏后的 `connectionId` 与版本号，随后可把 `connectionId` 写入对应连接器插件绑定（如 `agent binding add`）并核验。`replace` 基于版本号乐观锁，遇 409 冲突立即停止并重新 `get`。`my-auth` 管理当前登录员工本人的跨应用个人授权，不要求应用管理员权限。

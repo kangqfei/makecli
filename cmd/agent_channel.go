@@ -77,13 +77,13 @@ func renderChannels(rows []channelReport) error {
 }
 
 func newAgentChannelCmd() *cobra.Command {
-	group := &cobra.Command{Use: "channel", Short: "Inspect channels, toggle WebChat, or explicitly verify a binding"}
+	group := &cobra.Command{Use: "channel", Short: "Inspect channels, toggle WebChat/Feishu, configure Feishu group chat, or verify a binding"}
 	for _, verb := range []string{"list", "status", "enable", "disable", "verify"} {
 		var s agentScope
 		var name, id string
 		cmd := &cobra.Command{Use: verb + " <agentKey>", Short: verb + " agent channel", Args: cobra.ExactArgs(1)}
 		if verb != "list" {
-			cmd.Flags().StringVar(&name, "channel", "", "webchat|feishu (only webchat can be toggled)")
+			cmd.Flags().StringVar(&name, "channel", "", "webchat|feishu")
 		}
 		if verb == "verify" {
 			cmd.Flags().StringVar(&id, "binding", "", "channel binding ID")
@@ -97,13 +97,19 @@ func newAgentChannelCmd() *cobra.Command {
 			addAgentMutationFlags(cmd, &mutation.ExpectedConfigVersionID, &mutation.RequestID, &mutation.DryRun)
 		}
 		s.flagsWithPrecheck(cmd, func(_ *cobra.Command, args []string) error {
-			if toggle && name != "webchat" || name != "" && name != "webchat" && name != "feishu" {
+			if name != "" && name != "webchat" && name != "feishu" {
+				return fmt.Errorf("unsupported --channel for %s", verb)
+			}
+			if toggle && name != "webchat" && name != "feishu" {
 				return fmt.Errorf("unsupported --channel for %s", verb)
 			}
 			return validResourceKey(args[0])
 		})
 		cmd.RunE = func(cmd *cobra.Command, args []string) error {
-			if toggle && name != "webchat" || name != "" && name != "webchat" && name != "feishu" {
+			if name != "" && name != "webchat" && name != "feishu" {
+				return fmt.Errorf("unsupported --channel for %s", verb)
+			}
+			if toggle && name != "webchat" && name != "feishu" {
 				return fmt.Errorf("unsupported --channel for %s", verb)
 			}
 			if err := validResourceKey(args[0]); err != nil {
@@ -117,14 +123,17 @@ func newAgentChannelCmd() *cobra.Command {
 			var list []api.AgentPlugin
 			switch {
 			case toggle:
-				if verb == "disable" {
-					// 按 pluginKey 的 Patch 可以新增绑定，停用只允许命中已有 ID。
+				if verb == "disable" || name == "feishu" {
+					// 按 pluginKey 的 Patch 会新增空绑定；停用任意渠道或启用飞书渠道均只允许命中已有绑定 ID。
 					current, err := c.GetAgent(args[0], s.app)
 					if err != nil {
 						return err
 					}
-					b, err := uniqueBinding(current, "channel_webchat")
+					b, err := uniqueBinding(current, "channel_"+name)
 					if err != nil {
+						if name == "feishu" {
+							return fmt.Errorf("no channel_feishu binding found; run `makecli agent channel feishu register %s` first", args[0])
+						}
 						return err
 					}
 					t.BindingID = b.ID
@@ -186,5 +195,6 @@ func newAgentChannelCmd() *cobra.Command {
 		}
 		group.AddCommand(cmd)
 	}
+	group.AddCommand(newAgentChannelFeishuCmd())
 	return group
 }

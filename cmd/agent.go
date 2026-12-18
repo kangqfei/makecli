@@ -24,7 +24,7 @@ func newAgentCmd() *cobra.Command {
 	}
 	addAgentCommandGroup(cmd, &cobra.Group{ID: "management", Title: "AGENT MANAGEMENT COMMANDS"},
 		newAgentCreateCmd(), newAgentUpdateCmd(), newAgentExportCmd(), newAgentDoctorCmd(),
-		newAgentBindingCmd(), newAgentChannelCmd(), newAgentSkillCmd(),
+		newAgentBindingCmd(), newAgentChannelCmd(), newAgentSkillCmd(), newAgentVaultCmd(),
 		newAgentListCmd(), newAgentDeleteCmd(), newAgentInfoCmd(),
 		newAgentStatusCmd("enable", "enabled"), newAgentStatusCmd("disable", "disabled"))
 	addAgentCommandGroup(cmd, &cobra.Group{ID: "catalog", Title: "CATALOG COMMANDS"},
@@ -33,13 +33,21 @@ func newAgentCmd() *cobra.Command {
 	return cmd
 }
 
-// addAgentCommandGroup 用同一份 group.ID 注册分组与成员，避免归属和展示定义漂移。
+// addAgentCommandGroup 用同一份 group.ID 注册分组与成员，并统一递归设置 SilenceUsage 避免业务错误刷屏帮助文本。
 func addAgentCommandGroup(parent *cobra.Command, group *cobra.Group, commands ...*cobra.Command) {
 	parent.AddGroup(group)
 	for _, command := range commands {
 		command.GroupID = group.ID
+		silenceUsageTree(command)
 	}
 	parent.AddCommand(commands...)
+}
+
+func silenceUsageTree(cmd *cobra.Command) {
+	cmd.SilenceUsage = true
+	for _, sub := range cmd.Commands() {
+		silenceUsageTree(sub)
+	}
 }
 
 // validAgentAppKey 统一远端配置命令的应用归属约束，不套用资源 key 的 20 字符限制。

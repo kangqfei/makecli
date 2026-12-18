@@ -3,6 +3,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -410,8 +411,12 @@ type agentEnvelope[T any] struct {
 }
 
 func agentCall[T any](c *Client, app, path, verb string, body any) (*T, error) {
+	return agentCallContext[T](context.Background(), c, app, path, verb, body)
+}
+
+func agentCallContext[T any](ctx context.Context, c *Client, app, path, verb string, body any) (*T, error) {
 	var r agentEnvelope[*T]
-	if err := c.ForApp(app).do("MakeService."+verb, "/agent/v1/"+path, body, &r); err != nil {
+	if err := c.ForApp(app).requestContext(ctx, "POST", "MakeService."+verb, "/agent/v1/"+path, body, &r); err != nil {
 		return nil, fmt.Errorf("Agent 响应: %w", err)
 	}
 	if r.Data == nil {

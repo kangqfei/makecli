@@ -49,6 +49,8 @@
 - `client.go`（App 配对知识）: App.Role（meta.appRole，缺省视为 prod）/ PairAppKey / HostedEnv（beta 角色承载 EnvBeta，prod 承载 EnvProduction）/ KeyForEnv(env)（自身承载则自己，否则配对 app，无配对报错）——环境 → 承载 app key 的定位收口在数据类型上，deploy 建仓库与 delete 定位配对共用；RoleProd / RoleBeta 常量
 - `agent_plugin.go` 提供按应用的插件目录、文件、发布和删除回执。GetPlugin 结果携带本次响应的能力回显，不序列化到业务 JSON。
 - `agent_binding.go` 提供按绑定的查询、Patch、原子删除和显式核验。
+- `agent_feishu.go` / `agent_feishu_test.go` 封装 `/agent/v1/feishu-registration{,/provision,/credential}` 扫码注册、轮询、发布同步与受控凭据更新接口，复用 Agent 响应上限、正文隐藏与凭据错误脱敏。
+- `vault.go` / `vault_test.go` 封装 `/secret/v1/vault` 保险箱元数据查询、创建、版本 CAS 轮换、删除及员工自助个人授权接口；隔离 `?appRole=` 与 `X-Dry-Run`、强制隐藏 debug 正文、脱敏错误且永不封装明文回看。
 - `agent_transport.go` 负责响应上限、结构化错误、请求级能力回显。Agent 接口不追加 appRole 查询参数，仅使用请求体 dryRun。目录接口共用 agentEnvelope 和统一错误处理。
 - `agent_contract_test.go` 按路径和标准动作选择 testdata 两份公开 OpenAPI 3.1 的请求及响应 Schema，并覆盖凭据脱敏与响应上限。
 - `agent_plugin_test.go`: httptest 验证插件字段、嵌套 JSON Schema 保留、空数组、业务/鉴权错误与非法响应。
