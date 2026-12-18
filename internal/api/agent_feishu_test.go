@@ -344,6 +344,102 @@ func TestFeishuRegistrationFlowAndRedaction(t *testing.T) {
 	if preDispatchErr == nil || errors.As(preDispatchErr, &preDispatchAmbig) {
 		t.Fatalf("pre-dispatch dial error must NOT wrap AmbiguousResponseError, got: %v", preDispatchErr)
 	}
+
+	// R8 Major #1: Gateway HTTP 502/504 (HTML, empty body, or gateway JSON) on Agent & Vault MUST wrap
+	// AmbiguousResponseError (preserved across secret redaction with zero leak), while 401/403/409 remain definite.
+	gwCanary := "gw-504-secret-canary-888"
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"HTTP 504 HTML", 504, `<html><body>504 Gateway Timeout ` + gwCanary + `</body></html>`},
+		{"HTTP 502 empty", 502, ``},
+		{"HTTP 504 gateway JSON", 504, `{"code":504,"msg":"gateway timeout ` + gwCanary + `"}`},
+		{"HTTP 504 strict envelope", 504, `{"code":504,"msg":"gateway timeout ` + gwCanary + `","data":{"reason":"gateway_timeout"}}`},
+		{"HTTP 502 JSON with 500 code", 502, `{"code":500,"msg":"bad gateway ` + gwCanary + `"}`},
+	} {
+		t.Run("Agent_"+tc.name, func(t *testing.T) {
+			cGW := New("https://example.invalid/api/make", "tok", WithAppRole(RoleBeta))
+			cGW.httpClient.Transport = agentTransport(func(_ *http.Request) (*http.Response, error) {
+				return testResponse(tc.status, tc.body), nil
+			})
+			_, gwErr := cGW.UpdateFeishuCredentials(ctx, FeishuCredentialsUpdateRequest{
+				AppKey: "demo_beta_", AgentKey: "bot1", AppSecret: gwCanary,
+			})
+			var gwAmbig *AmbiguousResponseError
+			if gwErr == nil || !errors.As(gwErr, &gwAmbig) {
+				t.Fatalf("Agent %s expected AmbiguousResponseError, got: %v", tc.name, gwErr)
+			}
+			if strings.Contains(gwErr.Error(), gwCanary) {
+				t.Fatalf("Agent %s leaked secret canary: %v", tc.name, gwErr)
+			}
+		})
+		t.Run("Vault_"+tc.name, func(t *testing.T) {
+			cGW := New("https://example.invalid/api/make", "tok")
+			cGW.httpClient.Transport = agentTransport(func(_ *http.Request) (*http.Response, error) {
+				return testResponse(tc.status, tc.body), nil
+			})
+			vSec := gwCanary
+			_, gwErr := cGW.CreateVaultCredential(ctx, VaultCreateRequest{
+				VaultScope: VaultScope{AppID: "1", AppKey: "shop_beta_", AppRole: RoleBeta},
+				Category:   VaultCategoryShared, ReferenceName: "G", Target: "https://git.qtech.cn", Kind: VaultKindSecret,
+				Credential: &VaultCredentialInput{Value: &vSec},
+			})
+			var gwAmbig *AmbiguousResponseError
+			if gwErr == nil || !errors.As(gwErr, &gwAmbig) {
+				t.Fatalf("Vault %s expected AmbiguousResponseError, got: %v", tc.name, gwErr)
+			}
+			if strings.Contains(gwErr.Error(), gwCanary) {
+				t.Fatalf("Vault %s leaked secret canary: %v", tc.name, gwErr)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		status int
+		body   string
+	}{
+		{401, `{"code":401,"msg":"unauthorized","data":{"reason":"unauthorized"}}`},
+		{403, `{"code":403,"msg":"forbidden","data":{"reason":"forbidden"}}`},
+		{409, `{"code":409,"msg":"conflict","data":{"reason":"version_conflict"}}`},
+	} {
+		cDef := New("https://example.invalid/api/make", "tok", WithAppRole(RoleBeta))
+		cDef.httpClient.Transport = agentTransport(func(_ *http.Request) (*http.Response, error) {
+			return testResponse(tc.status, tc.body), nil
+		})
+		_, defErr := cDef.UpdateFeishuCredentials(ctx, FeishuCredentialsUpdateRequest{
+			AppKey: "demo_beta_", AgentKey: "bot1", AppSecret: "sec",
+		})
+		var defAmbig *AmbiguousResponseError
+		if defErr == nil || errors.As(defErr, &defAmbig) {
+			t.Fatalf("HTTP %d definite rejection must NOT wrap AmbiguousResponseError, got: %v", tc.status, defErr)
+		}
+	}
+
+	// R8 Minor #2: PollFeishuRegistration rejects negative pollInterval / precheckMismatchCount while accepting 0 or omitted.
+	for _, negPoll := range []string{
+		`{"code":200,"msg":"ok","data":{"status":"waiting","pollInterval":-1}}`,
+		`{"code":200,"msg":"ok","data":{"status":"waiting","precheckMismatchCount":-1}}`,
+	} {
+		cPollNeg := New("https://example.invalid/api/make", "tok", WithAppRole(RoleBeta))
+		cPollNeg.httpClient.Transport = agentTransport(func(_ *http.Request) (*http.Response, error) {
+			return testResponse(200, negPoll), nil
+		})
+		if _, err := cPollNeg.PollFeishuRegistration(ctx, FeishuRegistrationPollRequest{
+			AppKey: "demo_beta_", AgentKey: "bot1", SessionID: "freg_1",
+		}); err == nil {
+			t.Fatalf("expected negative poll field rejected for %s", negPoll)
+		}
+	}
+	cPollZero := New("https://example.invalid/api/make", "tok", WithAppRole(RoleBeta))
+	cPollZero.httpClient.Transport = agentTransport(func(_ *http.Request) (*http.Response, error) {
+		return testResponse(200, `{"code":200,"msg":"ok","data":{"status":"waiting","pollInterval":0,"precheckMismatchCount":0}}`), nil
+	})
+	if res, err := cPollZero.PollFeishuRegistration(ctx, FeishuRegistrationPollRequest{
+		AppKey: "demo_beta_", AgentKey: "bot1", SessionID: "freg_1",
+	}); err != nil || res.Status != "waiting" {
+		t.Fatalf("explicit zero poll fields should succeed, got res=%+v err=%v", res, err)
+	}
 }
 
 // TestFeishuContractSchemas validates all 4 Feishu registration/sync/credential requests and responses

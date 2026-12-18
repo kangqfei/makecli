@@ -190,6 +190,32 @@ func TestAgentChannelFeishuRegisterPollStateMachineAndSync(t *testing.T) {
 		t.Fatalf("unexpected register output: %s", out)
 	}
 
+	// 1b. R8 Minor #3: Non-HTTPS or userinfo launch URL MUST NOT be auto-opened in browser.
+	for _, badLaunch := range []string{"http://open.feishu.cn/qr/insecure", "file:///etc/passwd", "https://user:pass@open.feishu.cn/qr/1"} {
+		openedBad := false
+		openBrowserFunc = func(string) error { openedBad = true; return nil }
+		_, err := runWave(t, func(w waveRequest) any {
+			switch w.path + "|" + w.action {
+			case "agent/v1/agent|GetResource":
+				return json.RawMessage(unboundFeishuAgent)
+			case "agent/v1/feishu-registration|CreateResource":
+				return map[string]any{"sessionId": "sess_badurl", "verificationUrl": badLaunch, "expiresIn": 300, "pollInterval": 1}
+			case "agent/v1/feishu-registration|StatusResource":
+				return map[string]any{"status": "completed", "appId": "cli_ok", "feishuPublishState": "published"}
+			default:
+				t.Fatalf("unexpected request: %+v", w)
+				return nil
+			}
+		}, "channel", "feishu", "register", "demo", "--app", "shop", "--output", "json")
+		if err != nil {
+			t.Fatalf("register with bad launch URL %q failed unexpectedly: %v", badLaunch, err)
+		}
+		if openedBad {
+			t.Fatalf("openBrowserFunc must NOT be invoked for unsafe launch URL %q", badLaunch)
+		}
+	}
+	openBrowserFunc = func(u string) error { openedURL = u; return nil }
+
 	// 2. --no-wait returns start response with precheck fields without polling.
 	noWaitOut, err := runWave(t, func(w waveRequest) any {
 		switch w.path + "|" + w.action {

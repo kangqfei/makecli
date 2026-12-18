@@ -62,9 +62,12 @@ func (e *AgentError) Unwrap() error {
 	return nil
 }
 
-// DefiniteSubmitOutcome 标记结构化业务错误或明确 4xx 拒绝，确保安全输入层不会因错误文案子串误判为结果未知。
+// DefiniteSubmitOutcome 标记结构化业务错误或明确 4xx 拒绝（排除网关 502/504），确保安全输入层不会因错误文案子串误判为结果未知。
 func (e *AgentError) DefiniteSubmitOutcome() bool {
 	if e == nil {
+		return false
+	}
+	if isAmbiguousGatewayCode(e.HTTPStatus) || isAmbiguousGatewayCode(e.Code) {
 		return false
 	}
 	return e.parsedEnvelope || (e.HTTPStatus >= 400 && e.HTTPStatus < 500)
@@ -161,6 +164,9 @@ func checkAgentResponse(status int, raw []byte, headers [][2]string) error {
 		parsed.Data.RequestID = clean(parsed.Data.RequestID)
 		parsed.Data.CurrentRevision = clean(parsed.Data.CurrentRevision)
 		parsed.Data.Details = safeDetail(parsed.Data.Details, clean)
+		if isAmbiguousGatewayCode(status) || isAmbiguousGatewayCode(parsed.Code) {
+			return &AmbiguousResponseError{Err: &parsed}
+		}
 		return &parsed
 	}
 	var e AgentError
@@ -175,6 +181,9 @@ func checkAgentResponse(status int, raw []byte, headers [][2]string) error {
 	e.Data.RequestID = clean(e.Data.RequestID)
 	e.Data.CurrentRevision = clean(e.Data.CurrentRevision)
 	e.Data.Details = safeDetail(e.Data.Details, clean)
+	if isAmbiguousGatewayCode(status) || isAmbiguousGatewayCode(e.Code) {
+		return &AmbiguousResponseError{Err: &e}
+	}
 	return &e
 }
 

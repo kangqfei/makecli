@@ -107,6 +107,8 @@ func redactAgentSecretError(err error, values ...string) error {
 	if len(nonEmpty) == 0 {
 		return err
 	}
+	var ambig *AmbiguousResponseError
+	isAmbig := errors.As(err, &ambig)
 	var ae *AgentError
 	if errors.As(err, &ae) {
 		sanitized := *ae
@@ -116,6 +118,9 @@ func redactAgentSecretError(err error, values ...string) error {
 		sanitized.Data.RequestID = redactSecretsInString(ae.Data.RequestID, nonEmpty)
 		if ae.Data.Details != nil {
 			sanitized.Data.Details = redactSecretsInAny(ae.Data.Details, nonEmpty)
+		}
+		if isAmbig {
+			return &AmbiguousResponseError{Err: &sanitized}
 		}
 		return &sanitized
 	}

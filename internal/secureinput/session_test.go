@@ -31,6 +31,12 @@ type stubDefiniteErr struct{ msg string }
 func (e stubDefiniteErr) Error() string             { return e.msg }
 func (stubDefiniteErr) DefiniteSubmitOutcome() bool { return true }
 
+type stubTLSHandshakeTimeoutErr struct{}
+
+func (stubTLSHandshakeTimeoutErr) Error() string   { return "net/http: TLS handshake timeout" }
+func (stubTLSHandshakeTimeoutErr) Timeout() bool   { return true }
+func (stubTLSHandshakeTimeoutErr) Temporary() bool { return true }
+
 func baseTestSpec() SessionSpec {
 	return SessionSpec{
 		Title:       "新增保险箱凭据",
@@ -861,6 +867,9 @@ func TestRunInFlightCancelAndTimeoutPropagateBaseContext(t *testing.T) {
 			{"business upstream error substring", errors.New("upstream error: version conflict")},
 			{"business downstream error substring", errors.New("downstream error: forbidden")},
 			{"DefiniteOutcomeError carrying http2 text", stubDefiniteErr{msg: "http2: server sent GOAWAY"}},
+			{"TLS handshake timeout", &url.Error{Op: "Post", URL: "https://example.invalid", Err: stubTLSHandshakeTimeoutErr{}}},
+			{"HTTP/2 pre-send conn failure", &url.Error{Op: "Post", URL: "https://example.invalid", Err: errors.New("http2: client conn could not be established")}},
+			{"HTTP/2 pre-send header limit", &url.Error{Op: "Post", URL: "https://example.invalid", Err: errors.New("http2: request header list larger than peer's advertised limit")}},
 		} {
 			if isAmbiguousSubmitError(tc.err) {
 				t.Errorf("%s: expected definite failure (false), got ambiguous (true)", tc.name)

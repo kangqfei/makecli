@@ -62,9 +62,9 @@ func (e *VaultError) Error() string {
 
 func (e *VaultError) Unwrap() error { return e.cause }
 
-// DefiniteSubmitOutcome 标记保险箱服务端已返回明确业务错误码，避免被安全输入层误判为结果未知。
+// DefiniteSubmitOutcome 标记保险箱服务端已返回明确业务错误码（排除网关 502/504），避免被安全输入层误判为结果未知。
 func (e *VaultError) DefiniteSubmitOutcome() bool {
-	return e != nil && e.Code != 0
+	return e != nil && e.Code != 0 && !isAmbiguousGatewayCode(e.Code)
 }
 
 // VaultScope 定位保险箱所属的物理应用环境（beta 的 appKey 以 _beta_ 结尾且 appId 为 Beta 实例 ID）。
@@ -149,12 +149,17 @@ func (c *Client) vaultClient(appKey string) *Client {
 	return &scoped
 }
 
+type vaultEnvelope struct {
+	httpStatus int
+	Code       *int            `json:"code"`
+	Message    string          `json:"msg"`
+	Data       json.RawMessage `json:"data"`
+}
+
+func (e *vaultEnvelope) setHTTPStatus(code int) { e.httpStatus = code }
+
 func vaultDo[T any](ctx context.Context, c *Client, appKey, target string, body any, requireData bool) (*T, error) {
-	var envelope struct {
-		Code    *int            `json:"code"`
-		Message string          `json:"msg"`
-		Data    json.RawMessage `json:"data"`
-	}
+	var envelope vaultEnvelope
 	if err := c.vaultClient(appKey).requestContext(ctx, http.MethodPost, target, vaultPath, body, &envelope); err != nil {
 		return nil, err
 	}
@@ -162,6 +167,9 @@ func vaultDo[T any](ctx context.Context, c *Client, appKey, target string, body 
 		return nil, &AmbiguousResponseError{Err: fmt.Errorf("无效的保险箱响应: 缺少 code")}
 	}
 	code := *envelope.Code
+	if isAmbiguousGatewayCode(envelope.httpStatus) || isAmbiguousGatewayCode(code) {
+		return nil, &AmbiguousResponseError{Err: &VaultError{Code: code, Target: target, Message: envelope.Message}}
+	}
 	switch code {
 	case 200:
 	case 401:
@@ -205,6 +213,8 @@ func redactVaultCredError(err error, cred *VaultCredentialInput) error {
 	if err == nil || cred == nil {
 		return err
 	}
+	var ambig *AmbiguousResponseError
+	isAmbig := errors.As(err, &ambig)
 	var ve *VaultError
 	if errors.As(err, &ve) {
 		sanitized := *ve
@@ -213,6 +223,9 @@ func redactVaultCredError(err error, cred *VaultCredentialInput) error {
 			sanitized.cause = redactSecretError(sanitized.cause, cred.Value)
 			sanitized.cause = redactSecretError(sanitized.cause, cred.Username)
 			sanitized.cause = redactSecretError(sanitized.cause, cred.Password)
+		}
+		if isAmbig {
+			return &AmbiguousResponseError{Err: &sanitized}
 		}
 		return &sanitized
 	}

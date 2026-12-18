@@ -197,6 +197,9 @@ func (c *Client) PollFeishuRegistration(ctx context.Context, req FeishuRegistrat
 	if res.Status == "" {
 		return nil, fmt.Errorf("飞书注册轮询响应缺少 status")
 	}
+	if res.PollInterval < 0 || res.PrecheckMismatchCount < 0 {
+		return nil, fmt.Errorf("飞书注册轮询响应包含非法负数字段")
+	}
 	return res, nil
 }
 

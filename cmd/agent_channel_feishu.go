@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/signal"
 	"slices"
@@ -66,6 +67,14 @@ func newAgentChannelFeishuCmd() *cobra.Command {
 }
 
 // ---------------------------------- 公共校验与绑定解析 ----------------------------------
+
+func validateFeishuLaunchURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
+		return fmt.Errorf("expected an HTTPS authorization URL without userinfo")
+	}
+	return nil
+}
 
 func validateExplicitScopeFlags(cmd *cobra.Command, availability string) error {
 	f := cmd.Flags()
@@ -594,7 +603,9 @@ By default prints the authorization link, opens the browser, and polls until com
 			}
 			fmt.Fprintln(os.Stderr)
 			if !noOpenBrowser {
-				if openErr := openBrowserFunc(launchURL); openErr != nil {
+				if urlErr := validateFeishuLaunchURL(launchURL); urlErr != nil {
+					fmt.Fprintf(os.Stderr, "已阻止自动打开异常授权链接（%v），请核对服务端返回的链接后再决定是否手动打开。\n", urlErr)
+				} else if openErr := openBrowserFunc(launchURL); openErr != nil {
 					fmt.Fprintf(os.Stderr, "无法自动打开浏览器（%v），请手动打开上方链接。\n", openErr)
 				}
 			}

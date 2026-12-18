@@ -847,13 +847,20 @@ func (c *Client) requestContext(ctx context.Context, method, target, path string
 		}
 		return nil
 	}
+	if receiver, ok := result.(interface{ setHTTPStatus(int) }); ok {
+		receiver.setHTTPStatus(resp.StatusCode)
+	}
 	if err := json.Unmarshal(raw, result); err != nil {
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if (resp.StatusCode >= 200 && resp.StatusCode < 300) || isAmbiguousGatewayCode(resp.StatusCode) {
 			return &AmbiguousResponseError{Err: fmt.Errorf("无效的响应格式: %w", err)}
 		}
 		return fmt.Errorf("无效的响应格式: %w", err)
 	}
 	return nil
+}
+
+func isAmbiguousGatewayCode(code int) bool {
+	return code == http.StatusBadGateway || code == http.StatusGatewayTimeout
 }
 
 func isRedirectRefusal(err error) bool {

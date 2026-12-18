@@ -53,6 +53,9 @@
 - **七轮终审收口（httptrace 传输阶段归类）**：
   - `internal/api/client.go` 通过 `net/http/httptrace` 追踪 `WroteHeaders`/`WroteRequest`，对请求发出后发生的任意传输/HTTP/2 响应帧错误（如 `http2: frame too large`）自动包装为 `AmbiguousResponseError`（排除明确重定向拒绝与建连前失败）；`internal/secureinput/session.go` 同步补齐 `http2:` 前缀兜底并保持 `DefiniteOutcomeError` 与 DNS/dial 优先。
   - `cmd/agent_binding.go` 将 `validatePluginVersionFlag` 与版本策略校验前移至 `--config-json` 读取之前，避免非法 `--version` 阻塞等待 stdin；`internal/api/agent_feishu.go` 补充 `expiresIn` / `pollInterval` 非负约束（拒绝负数、接受显式 0）。
+- **八轮终审三态模型收口**：
+  - `internal/api/client.go`、`agent_transport.go`、`vault.go` 与 `secret.go` 补齐网关 HTTP 502/504（HTML、空正文及网关 JSON 回执）的 `AmbiguousResponseError` 归类并在结构化错误脱敏后完整保留外层标记（明确 401/403/409 拒绝维持确定失败）。
+  - `internal/secureinput/session.go` 优先排除发包前 TLS 握手超时与 HTTP/2 发包前建连/请求头超限错误；`internal/api/agent_feishu.go` 补充 `PollFeishuRegistration` 的 `pollInterval` / `precheckMismatchCount` 非负校验；`cmd/agent_channel_feishu.go` 自动打开远端飞书扫码链接前校验必须为无 userinfo 的 HTTPS 地址。
 
 ## 验证范围
 

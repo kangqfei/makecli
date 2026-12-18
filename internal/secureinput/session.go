@@ -341,7 +341,7 @@ func isAmbiguousSubmitError(err error) bool {
 	if errors.As(err, &definite) && definite.DefiniteSubmitOutcome() {
 		return false
 	}
-	// 3. 优先排除请求尚未发出前的建连/DNS 失败（含 dial 阶段 ECONNREFUSED / ECONNRESET / timeout）。
+	// 3. 优先排除请求尚未发出前的建连/DNS/TLS 握手/HTTP2 发包前失败（含 dial 阶段 ECONNREFUSED / ECONNRESET / timeout）。
 	var dnsErr *net.DNSError
 	if errors.As(err, &dnsErr) {
 		return false
@@ -354,6 +354,9 @@ func isAmbiguousSubmitError(err error) bool {
 		if opErr.Op == "read" || opErr.Op == "write" {
 			return true
 		}
+	}
+	if isDefinitePreSendText(err.Error()) {
+		return false
 	}
 	// 4. 其余在途上下文中止、EOF、连接关闭、连接重置或读写超时均视为结果未知。
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
@@ -373,6 +376,20 @@ func isAmbiguousSubmitError(err error) bool {
 		}
 	}
 	return isAmbiguousHTTP2Text(err.Error())
+}
+
+func isDefinitePreSendText(msg string) bool {
+	lower := strings.ToLower(msg)
+	for _, needle := range []string{
+		"tls handshake timeout",
+		"http2: client conn could not be established",
+		"http2: request header list larger than peer's advertised limit",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 func isAmbiguousHTTP2Text(msg string) bool {
