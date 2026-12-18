@@ -1,6 +1,6 @@
 /**
  * [INPUT]: --app or app.yaml, selected role, Meta pairing, Console and Build clients
- * [OUTPUT]: newRedeployCmd, remote build receipt or read-only latest status
+ * [OUTPUT]: newRedeployCmd, build receipt or latest status, scoped status command on timeout
  * [POS]: app redeploy, no local Git or configuration writes
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -70,7 +70,7 @@ func (o redeployOptions) run(ctx context.Context, out, progress io.Writer) error
 	if err != nil {
 		return err
 	}
-	client, err := newClientFromProfile()
+	client, endpoint, err := profileClient()
 	if err != nil {
 		return err
 	}
@@ -108,7 +108,8 @@ func (o redeployOptions) run(ctx context.Context, out, progress io.Writer) error
 	}
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			err = fmt.Errorf("%w，可通过 makecli app redeploy --status --app %s --appRole %s 查看该环境最新任务", errWaitTimeout, key, o.role)
+			err = fmt.Errorf("%w，可通过 makecli app redeploy --status --app %s --appRole %s --context %s --profile %s 查看该环境最新任务",
+				errWaitTimeout, key, o.role, endpoint.context, Profile)
 		} else {
 			err = fmt.Errorf("redeploy %s (%s): %w", key, o.role, err)
 		}

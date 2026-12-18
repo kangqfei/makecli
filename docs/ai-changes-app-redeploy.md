@@ -1,3 +1,8 @@
+## 2026-12-18 · 保留超时后的查询目标
+
+- cmd/redeploy.go 复用创建客户端时解析的 context，超时提示同时带上当前 profile、应用和角色，避免查询切回默认环境。
+- cmd/redeploy_test.go 覆盖显式 context 优先、环境变量回退、默认和自定义 profile，校验回执及退出码 124 保持不变。
+
 ## 2026-12-18 · app redeploy
 
 - 新增 cmd/redeploy.go 和 internal/api/redeploy.go，按角色定位应用，调用 Console 创建重建或只读查询最新构建。

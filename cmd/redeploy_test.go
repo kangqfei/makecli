@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Cobra app command, local HTTP fixtures and project manifests
- * [OUTPUT]: app redeploy command and wire contract tests
+ * [OUTPUT]: app redeploy wire contracts and timeout hints for the original context and profile
  * [POS]: Verify target selection, read-only status and task-bound waits without Git
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -181,8 +181,37 @@ func TestRedeployWait(t *testing.T) {
 			if tc.exit == 124 && (!json.Valid([]byte(out)) || !strings.Contains(out, `"buildTaskId": "42"`) || !strings.Contains(out, "RUNNING")) {
 				t.Fatalf("missing last known build on timeout: %s", out)
 			}
-			if tc.exit == 124 && !strings.Contains(err.Error(), "redeploy --status") {
+			if tc.exit == 124 && !strings.Contains(err.Error(), "makecli app redeploy --status --app shop --appRole beta --context dev --profile default") {
 				t.Fatalf("unsafe resume: %v", err)
+			}
+		})
+	}
+}
+
+func TestRedeployTimeoutPreservesTarget(t *testing.T) {
+	for _, tc := range []struct{ name, flag, env, want string }{
+		{"explicit context wins", "test", "production", "test"},
+		{"context from environment", "", "dev", "dev"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupRedeploy(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/make/console/v1/deployment":
+					_, _ = fmt.Fprint(w, `{"code":200,"data":{"buildTasks":{"items":[{"buildTaskId":42,"environment":"prod","status":"RUNNING"}]}}}`)
+				case "/api/make/build/v1/build":
+					_, _ = fmt.Fprint(w, `{"code":200,"data":{"id":42,"environment":"prod","appKey":"shop","status":"RUNNING"}}`)
+				default:
+					t.Errorf("unexpected request %s", r.URL)
+					http.Error(w, "unexpected", http.StatusBadRequest)
+				}
+			})
+			setContextFlag(t, tc.flag)
+			t.Setenv(EnvContext, tc.env)
+			setProfile(t, "review-demo")
+			_, err := executeRedeploy("--app", "shop", "--appRole", "prod", "--status", "--wait", "--timeout", "100ms")
+			want := "makecli app redeploy --status --app shop --appRole prod --context " + tc.want + " --profile review-demo"
+			if ExitCode(err) != 124 || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "test-token") {
+				t.Fatalf("expected safe timeout hint %q, got %v", want, err)
 			}
 		})
 	}
