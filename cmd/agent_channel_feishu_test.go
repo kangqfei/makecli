@@ -459,36 +459,41 @@ func TestAgentChannelFeishuRegisterPollStateMachineAndSync(t *testing.T) {
 	}
 
 	// 6. m-04 / T-06: Timeout, cancel, HTTP error, and pending_config next-step output.
-	t.Run("poll completed pending_config prints sync next-step", func(t *testing.T) {
+	t.Run("poll completed pending_config prints sync next-step with context and profile", func(t *testing.T) {
 		out, err := runWave(t, func(w waveRequest) any {
+			Profile = "dev-team"
 			return map[string]any{
 				"status": "completed", "appId": "cli_pc", "feishuPublishState": "pending_config",
 				"steps": []map[string]any{{"key": "config", "label": "配置回调", "status": "pending"}},
 			}
 		}, "channel", "feishu", "register", "demo", "--app", "shop", "--session-id", "freg_pc_1", "--output", "table")
-		if err != nil || !strings.Contains(out, "feishu sync demo") {
-			t.Fatalf("expected pending_config sync hint, got out=%s err=%v", out, err)
+		if err != nil || !strings.Contains(out, "feishu sync demo --app shop --context dev --profile dev-team") {
+			t.Fatalf("expected pending_config sync hint with context/profile, got out=%s err=%v", out, err)
 		}
 	})
 
-	t.Run("poll transient HTTP error preserves sessionId in commandErrorContext", func(t *testing.T) {
+	t.Run("poll transient HTTP error preserves sessionId, context, and profile in commandErrorContext", func(t *testing.T) {
 		_, err := runWave(t, func(w waveRequest) any {
+			Profile = "dev-team"
 			return waveResponse(503, map[string]any{"reason": "service_unavailable"}, false)
 		}, "channel", "feishu", "register", "demo", "--app", "shop", "--session-id", "freg_http_503")
 		ctxErr := mergeCommandErrorContext(err)
-		if ctxErr == nil || ctxErr.SessionID != "freg_http_503" || !strings.Contains(ctxErr.RecoveryHint, "--session-id freg_http_503") {
-			t.Fatalf("expected structured sessionId recovery context on poll 503, got ctx=%+v err=%v", ctxErr, err)
+		wantHint := "makecli agent channel feishu register demo --app shop --session-id freg_http_503 --context dev --profile dev-team"
+		if ctxErr == nil || ctxErr.SessionID != "freg_http_503" || ctxErr.RecoveryHint != wantHint {
+			t.Fatalf("expected structured sessionId recovery context %q on poll 503, got ctx=%+v err=%v", wantHint, ctxErr, err)
 		}
 	})
 
-	t.Run("poll timeout preserves sessionId and exits 124", func(t *testing.T) {
+	t.Run("poll timeout preserves sessionId, context, profile and exits 124", func(t *testing.T) {
 		feishuSleepFunc = func(_ context.Context, _ time.Duration) error { return context.DeadlineExceeded }
 		defer func() { feishuSleepFunc = func(_ context.Context, _ time.Duration) error { return nil } }()
 		_, err := runWave(t, func(w waveRequest) any {
+			Profile = "dev-team"
 			return map[string]any{"status": "waiting", "pollInterval": 1}
 		}, "channel", "feishu", "register", "demo", "--app", "shop", "--session-id", "freg_to_1")
-		if err == nil || !strings.Contains(err.Error(), "freg_to_1") || ExitCode(err) != 124 {
-			t.Fatalf("expected timeout exit 124 with sessionId, got err=%v exit=%d", err, ExitCode(err))
+		wantHint := "makecli agent channel feishu register demo --app shop --session-id freg_to_1 --context dev --profile dev-team"
+		if err == nil || !strings.Contains(err.Error(), wantHint) || ExitCode(err) != 124 {
+			t.Fatalf("expected timeout exit 124 with %q, got err=%v exit=%d", wantHint, err, ExitCode(err))
 		}
 	})
 
@@ -498,8 +503,19 @@ func TestAgentChannelFeishuRegisterPollStateMachineAndSync(t *testing.T) {
 		_, err := runWave(t, func(w waveRequest) any {
 			return map[string]any{"status": "waiting", "pollInterval": 1}
 		}, "channel", "feishu", "register", "demo", "--app", "shop", "--session-id", "freg_cancel_1")
-		if err == nil || !strings.Contains(err.Error(), "freg_cancel_1") || ExitCode(err) != 130 {
-			t.Fatalf("expected cancel exit 130 with sessionId, got err=%v exit=%d", err, ExitCode(err))
+		if err == nil || !strings.Contains(err.Error(), "freg_cancel_1") || !strings.Contains(err.Error(), "--context dev") || ExitCode(err) != 130 {
+			t.Fatalf("expected cancel exit 130 with sessionId and context, got err=%v exit=%d", err, ExitCode(err))
+		}
+	})
+
+	t.Run("feishu register launch tip reminds desktop browser and formal org alignment and strips control chars", func(t *testing.T) {
+		tipWithOrg := formatFeishuLaunchTip("Make\x1b[31m团队\n")
+		if !strings.Contains(tipWithOrg, "手机飞书") || !strings.Contains(tipWithOrg, "open.feishu.cn") || !strings.Contains(tipWithOrg, "正式企业") || strings.ContainsAny(tipWithOrg, "\x1b\n\r") {
+			t.Fatalf("unexpected launch tip with org: %q", tipWithOrg)
+		}
+		tipGeneric := formatFeishuLaunchTip("   ")
+		if !strings.Contains(tipGeneric, "手机飞书") || !strings.Contains(tipGeneric, "open.feishu.cn") || !strings.Contains(tipGeneric, "目标正式企业") {
+			t.Fatalf("unexpected generic launch tip: %q", tipGeneric)
 		}
 	})
 

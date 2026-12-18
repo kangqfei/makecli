@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/olekukonko/tablewriter"
@@ -272,8 +273,8 @@ func wrapFeishuWriteOutcomeError(stage, agentKey, appKey, epContext string, err 
 	return err
 }
 
-func wrapFeishuPollError(agentKey, appKey, sessionID string, err error) error {
-	resume := fmt.Sprintf("makecli agent channel feishu register %s --app %s --session-id %s", agentKey, appKey, sessionID)
+func wrapFeishuPollError(agentKey, appKey, sessionID, epContext string, err error) error {
+	resume := fmt.Sprintf("makecli agent channel feishu register %s --app %s --session-id %s%s", agentKey, appKey, sessionID, recoveryGlobalFlags(epContext))
 	var cause error
 	var msg string
 	switch {
@@ -295,6 +296,31 @@ func wrapFeishuPollError(agentKey, appKey, sessionID string, err error) error {
 		Message:      msg,
 		Err:          cause,
 	}
+}
+
+func sanitizeTerminalInlineText(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	lastSpace := false
+	for _, r := range strings.TrimSpace(s) {
+		if unicode.IsControl(r) {
+			if !lastSpace {
+				b.WriteByte(' ')
+				lastSpace = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		lastSpace = unicode.IsSpace(r)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func formatFeishuLaunchTip(expectedOrgName string) string {
+	if org := sanitizeTerminalInlineText(expectedOrgName); org != "" {
+		return fmt.Sprintf("  提示: 建议直接用手机飞书（已切换到「%s」）扫码；若在电脑浏览器打开，请确认浏览器中的 open.feishu.cn 与桌面飞书客户端均已切换到同一正式企业，避免在错误企业误建应用。", org)
+	}
+	return "  提示: 建议直接用手机飞书扫码；若在电脑浏览器打开，请确认浏览器中的 open.feishu.cn 与桌面飞书客户端均已切换到目标正式企业，避免在错误企业误建应用。"
 }
 
 func inheritFeishuReplacePolicies(cmd *cobra.Command, existing *api.AgentPlugin, invocationMode string, scope *api.ChannelAvailabilityScope, receiveAll bool) (string, *api.ChannelAvailabilityScope, bool) {
@@ -641,11 +667,12 @@ By default prints the authorization link, opens the browser, and polls until com
 			}
 			fmt.Fprintf(os.Stderr, "\n请在飞书/浏览器中打开以下链接并扫码确认授权（会话 %s，有效期 %ds）：\n\n  %s\n", started.SessionID, started.ExpiresIn, displayLaunchURL)
 			if started.PrecheckEnabled && started.ExpectedOrgName != "" {
-				fmt.Fprintf(os.Stderr, "  期望企业（预检已启用）: %s\n", started.ExpectedOrgName)
+				fmt.Fprintf(os.Stderr, "  期望企业（预检已启用）: %s\n", sanitizeTerminalInlineText(started.ExpectedOrgName))
 			}
 			if started.UserCode != "" {
-				fmt.Fprintf(os.Stderr, "  确认码: %s\n", started.UserCode)
+				fmt.Fprintf(os.Stderr, "  确认码: %s\n", sanitizeTerminalInlineText(started.UserCode))
 			}
+			fmt.Fprintln(os.Stderr, formatFeishuLaunchTip(started.ExpectedOrgName))
 			fmt.Fprintln(os.Stderr)
 			if !noOpenBrowser {
 				if launchURLErr != nil {
@@ -667,7 +694,7 @@ By default prints the authorization link, opens the browser, and polls until com
 				SessionID: sessionID,
 			})
 			if err != nil {
-				return wrapFeishuPollError(agentKey, s.app, sessionID, err)
+				return wrapFeishuPollError(agentKey, s.app, sessionID, ep.context, err)
 			}
 			switch res.Status {
 			case api.FeishuRegistrationStatusWaiting:
@@ -675,7 +702,7 @@ By default prints the authorization link, opens the browser, and polls until com
 					switch res.PrecheckStatus {
 					case api.FeishuPrecheckStatusMismatch:
 						fmt.Fprintf(os.Stderr, "企业归属预检不匹配（当前扫码组织：%s，期望组织：%s，累计不匹配 %d 次），请切换飞书账号到目标企业后重新扫码...\n",
-							firstNonEmpty(res.PrecheckMismatchOrg, "-"), firstNonEmpty(res.ExpectedOrgName, "-"), max(res.PrecheckMismatchCount, 1))
+							firstNonEmpty(sanitizeTerminalInlineText(res.PrecheckMismatchOrg), "-"), firstNonEmpty(sanitizeTerminalInlineText(res.ExpectedOrgName), "-"), max(res.PrecheckMismatchCount, 1))
 					case api.FeishuPrecheckStatusVerified:
 						fmt.Fprintln(os.Stderr, "企业归属预检已通过，请在飞书中确认授权...")
 					}
@@ -688,13 +715,13 @@ By default prints the authorization link, opens the browser, and polls until com
 					wait = time.Duration(res.PollInterval) * time.Second
 				}
 				if err := feishuSleepFunc(ctx, wait); err != nil {
-					return wrapFeishuPollError(agentKey, s.app, sessionID, err)
+					return wrapFeishuPollError(agentKey, s.app, sessionID, ep.context, err)
 				}
 			case api.FeishuRegistrationStatusCompleted:
 				if s.json() {
 					return writeJSON(res)
 				}
-				return renderFeishuPollResult(res, agentKey, s.app)
+				return renderFeishuPollResult(res, agentKey, s.app, ep.context)
 			case api.FeishuRegistrationStatusExpired:
 				return fmt.Errorf("feishu registration session expired (%s): %s", sessionID, firstNonEmpty(res.Message, "please re-run register"))
 			case api.FeishuRegistrationStatusDenied:
@@ -1242,8 +1269,8 @@ When --app-id is supplied for an unbound agent, creates the initial channel_feis
 				return err
 			}
 			if rep.State != "active" && len(rep.Missing) > 0 {
-				fmt.Printf("\nBinding saved with missing fields (%s). Complete credentials via `makecli agent channel feishu credential %s --app %s` before enabling.\n",
-					strings.Join(rep.Missing, ", "), agentKey, s.app)
+				fmt.Printf("\nBinding saved with missing fields (%s). Complete credentials via `makecli agent channel feishu credential %s --app %s%s` before enabling.\n",
+					strings.Join(rep.Missing, ", "), agentKey, s.app, recoveryGlobalFlags(ep.context))
 			}
 			return nil
 		}
@@ -1478,7 +1505,7 @@ func renderFeishuStart(r *api.FeishuRegistrationStartResponse) error {
 	return table.Render()
 }
 
-func renderFeishuPollResult(r *api.FeishuRegistrationPollResponse, agentKey, appKey string) error {
+func renderFeishuPollResult(r *api.FeishuRegistrationPollResponse, agentKey, appKey, epContext string) error {
 	table := tablewriter.NewTable(os.Stdout)
 	table.Header("FIELD", "VALUE")
 	rows := [][]string{
@@ -1498,7 +1525,7 @@ func renderFeishuPollResult(r *api.FeishuRegistrationPollResponse, agentKey, app
 		return err
 	}
 	if r.FeishuPublishState == "pending_approval" || r.FeishuPublishState == "pending_config" {
-		fmt.Printf("\nNext step: run `makecli agent channel feishu sync %s --app %s` after approval/config readiness.\n", agentKey, appKey)
+		fmt.Printf("\nNext step: run `makecli agent channel feishu sync %s --app %s%s` after approval/config readiness.\n", agentKey, appKey, recoveryGlobalFlags(epContext))
 	}
 	return nil
 }

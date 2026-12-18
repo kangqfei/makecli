@@ -62,6 +62,10 @@
 - **十轮终审元数据与回归收口**：
   - `internal/api/client.go`、`agent_transport.go`、`vault.go`、`secret.go` 与 `cmd/errors.go` 为 `AmbiguousResponseError` 保留真实 `HTTPStatus`，在响应读体失败、畸形非 JSON 网关响应（504 HTML / 502 空正文）及缺 `code` 响应下透传真实状态而不伪造 `code`；修正网关 502/504 优先于共享 `990300403` 鉴权探针、无 `code` 的 4xx JSON 保持确定失败，并在 Web Vault 与飞书写入命令边界统一补齐 `stage`。
   - `internal/api/agent_feishu.go` 在 `feishuRegistrationPollWire` 及返回映射中补回 `CanAutoSyncConfig` 并补充 `completed` 契约样例；`cmd/agent_vault.go` 与 `cmd/errors.go` 按真实 `category`、操作类型（创建用 `vault list --category <cat> --all`、轮换用 `vault get <connId> --category <cat>`）及非默认 `--context` / `--profile` 生成精确恢复核对指令。
+- **beta.6 实测体验优化**：
+  - `cmd/agent_channel_feishu.go` 在 `wrapFeishuPollError`、`renderFeishuPollResult` 与草稿手动绑定后续指引中复用 `recoveryGlobalFlags(ep.context)`，自动保留非默认 `--context` / `--profile`（不拼入 token/凭据）。
+  - `feishu register` 终端扫码输出新增 `formatFeishuLaunchTip`（并对远端 `ExpectedOrgName`/`UserCode` 做内联控制字符清理），显式提醒优先手机飞书扫码或确保浏览器 `open.feishu.cn` 与桌面飞书客户端均切换到同一正式企业，并在内嵌指南 `internal/skillcontent/agent-management.md` 同步说明。
+  - `internal/skillcontent/reader.go` 对 `makecli/SKILL.md` 追加 `## Make Agent management` 增加幂等去重判断，配合外部 `make-platform-skills` 同步 Agent/Vault/Feishu 文档后避免重复输出。
 
 ## 验证范围
 

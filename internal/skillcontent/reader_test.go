@@ -104,4 +104,16 @@ func TestAgentManagementGuide(t *testing.T) {
 			t.Errorf("agent-management guide missing %q", snippet)
 		}
 	}
+
+	// Dedup guard: once upstream make-platform-skills adds ## Make Agent management, Read("makecli") MUST NOT append a duplicate section.
+	alreadySynced := fstest.MapFS{
+		"makecli/SKILL.md": {Data: []byte("# makecli\n\n## Make Agent management\n\nSee [Make Agent guide](references/agent-management.md).\n")},
+	}
+	resSynced, err := Read(alreadySynced, "makecli")
+	if err != nil {
+		t.Fatalf("Read already-synced makecli SKILL.md: %v", err)
+	}
+	if got := strings.Count(string(resSynced.Content), "## Make Agent management"); got != 1 {
+		t.Fatalf("expected exactly 1 Make Agent management section, got %d:\n%s", got, string(resSynced.Content))
+	}
 }

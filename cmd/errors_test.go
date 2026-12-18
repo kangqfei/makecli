@@ -263,18 +263,39 @@ func TestReportExecuteErrorJSONPreservesCommandContext(t *testing.T) {
 		}
 	})
 
-	t.Run("Feishu poll AgentError preserves sessionId and recoveryHint in JSON output", func(t *testing.T) {
+	t.Run("Feishu poll AgentError preserves sessionId, context/profile flags, and recoveryHint in JSON output", func(t *testing.T) {
 		remote := &api.AgentError{HTTPStatus: 503, Code: 503, Message: "upstream busy"}
 		remote.Data.Reason = "service_unavailable"
-		wrapped := wrapFeishuPollError("demo", "shop", "freg_abc123", remote)
+		prevCtx, prevProf, prevTok := Context, Profile, AccessToken
+		defer func() { Context, Profile, AccessToken = prevCtx, prevProf, prevTok }()
+
+		Context, Profile, AccessToken = "", "default", "secret-tok-999"
+		wrappedDefault := wrapFeishuPollError("demo", "shop", "freg_abc123", "production", remote)
 		var buf bytes.Buffer
-		reportExecuteError(&buf, wrapped)
+		reportExecuteError(&buf, wrappedDefault)
 		var decoded map[string]any
 		if uerr := json.Unmarshal(buf.Bytes(), &decoded); uerr != nil {
 			t.Fatalf("invalid JSON: %v\n%s", uerr, buf.String())
 		}
-		if decoded["sessionId"] != "freg_abc123" || !strings.Contains(fmt.Sprint(decoded["recoveryHint"]), "--session-id freg_abc123") || decoded["code"] != float64(503) {
-			t.Fatalf("missing poll recovery metadata in JSON output: %+v", decoded)
+		if decoded["sessionId"] != "freg_abc123" || decoded["recoveryHint"] != "makecli agent channel feishu register demo --app shop --session-id freg_abc123" || decoded["code"] != float64(503) {
+			t.Fatalf("unexpected default poll recovery metadata in JSON output: %+v", decoded)
+		}
+
+		// Non-default resolved epContext + custom profile MUST be preserved without leaking tokens.
+		Context, Profile = "", "dev-team"
+		wrappedScoped := wrapFeishuPollError("demo", "shop_beta_", "freg_dev456", "dev", remote)
+		var scopedBuf bytes.Buffer
+		reportExecuteError(&scopedBuf, wrappedScoped)
+		if strings.Contains(scopedBuf.String(), "secret-tok-999") || strings.Contains(scopedBuf.String(), "--access-token") {
+			t.Fatalf("feishu poll JSON leaked token: %s", scopedBuf.String())
+		}
+		var scopedDecoded map[string]any
+		if uerr := json.Unmarshal(scopedBuf.Bytes(), &scopedDecoded); uerr != nil {
+			t.Fatalf("invalid scoped JSON: %v\n%s", uerr, scopedBuf.String())
+		}
+		wantHint := "makecli agent channel feishu register demo --app shop_beta_ --session-id freg_dev456 --context dev --profile dev-team"
+		if scopedDecoded["recoveryHint"] != wantHint {
+			t.Fatalf("scoped poll recoveryHint = %v, want %q", scopedDecoded["recoveryHint"], wantHint)
 		}
 	})
 
