@@ -190,7 +190,7 @@ func (r *eventReporter) finish(ctx context.Context, result adapter.Result) {
 	}
 	if !result.IsError && result.Text != "" {
 		// @Name 切成结构化 mention 块——互@的平台内直通只认 mention 块，
-		// 纯文本 @ 只是字面量（Design.md §7.5）。
+		// 纯文本 @ 只是字面量。
 		r.buffer = append(r.buffer, NewEvent{
 			Type: "message", Actor: Actor{Kind: "agent"}, RunID: r.claim.RunID,
 			Payload: mustJSON(map[string]any{"blocks": parseMentionBlocks(result.Text)}),
