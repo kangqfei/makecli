@@ -34,7 +34,7 @@ func readJSONFlag(value string) ([]byte, error) {
 	}
 }
 
-// decodeJSONFlag 读取并严格解码 JSON 型 flag 到 dst：未知字段即报错，错误信息带 --name 定位
+// decodeJSONFlag 读取并严格解码 JSON 型 flag 到 dst：禁止未知字段、保留大整数精度并拒绝多值拼接或尾随垃圾数据，错误信息带 --name 定位
 func decodeJSONFlag(name, value string, dst any) error {
 	raw, err := readJSONFlag(value)
 	if err != nil {
@@ -42,8 +42,15 @@ func decodeJSONFlag(name, value string, dst any) error {
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
+	dec.UseNumber()
 	if err := dec.Decode(dst); err != nil {
 		return fmt.Errorf("--%s: invalid JSON: %w", name, err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		if err == nil {
+			return fmt.Errorf("--%s: invalid JSON: unexpected trailing data", name)
+		}
+		return fmt.Errorf("--%s: invalid JSON: unexpected trailing data: %w", name, err)
 	}
 	return nil
 }

@@ -104,7 +104,10 @@ func TestRunWhoami(t *testing.T) {
 		t.Setenv("HOME", t.TempDir())
 		srv := newUserInfoServer(t, "fresh-token", true)
 		defer srv.Close()
-		stubMetaServer(t, srv.URL)
+		if err := config.SaveConfig(config.Config{"default": config.ConfigProfile{MetaServerURL: srv.URL}}); err != nil {
+			t.Fatal(err)
+		}
+		stubMetaServer(t, "")
 		calls := stubLogin(t, func() error {
 			saveToken(t, "fresh-token")
 			return nil
@@ -134,7 +137,10 @@ func TestRunWhoami(t *testing.T) {
 		saveToken(t, "stale-token")
 		srv := newUserInfoServer(t, "fresh-token", true)
 		defer srv.Close()
-		stubMetaServer(t, srv.URL)
+		if err := config.SaveConfig(config.Config{"default": config.ConfigProfile{MetaServerURL: srv.URL}}); err != nil {
+			t.Fatal(err)
+		}
+		stubMetaServer(t, "")
 		calls := stubLogin(t, func() error {
 			saveToken(t, "fresh-token")
 			return nil
@@ -164,7 +170,10 @@ func TestRunWhoami(t *testing.T) {
 		saveToken(t, "stale-token")
 		srv := newUserInfoServer(t, "never-issued", true)
 		defer srv.Close()
-		stubMetaServer(t, srv.URL)
+		if err := config.SaveConfig(config.Config{"default": config.ConfigProfile{MetaServerURL: srv.URL}}); err != nil {
+			t.Fatal(err)
+		}
+		stubMetaServer(t, "")
 		calls := stubLogin(t, func() error {
 			saveToken(t, "still-bad-token")
 			return nil

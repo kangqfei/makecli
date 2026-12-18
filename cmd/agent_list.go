@@ -26,8 +26,15 @@ func newAgentListCmd() *cobra.Command {
 			return runAgentList(appKey, page, size, output)
 		},
 	}
-	cmd.Flags().StringVar(&appKey, "app", "", "actual environment app key (required)")
-	_ = cmd.MarkFlagRequired("app")
+	addAgentTargetPrecheck(cmd, &appKey, func(_ *cobra.Command, _ []string) error {
+		if _, err := resolveOutputFormat(output); err != nil {
+			return err
+		}
+		if page < 1 || size < 1 || size > 100 {
+			return fmt.Errorf("--page must be at least 1 and --size must be between 1 and 100")
+		}
+		return nil
+	})
 	cmd.Flags().IntVar(&page, "page", 1, "page number to fetch (starts from 1)")
 	cmd.Flags().IntVar(&size, "size", 20, "number of agents per page (1–100)")
 	addOutputFlag(cmd, &output)
@@ -65,10 +72,10 @@ func runAgentList(appKey string, page, size int, output string) error {
 	}
 	rows := make([][]string, len(agents))
 	for i, agent := range agents {
-		rows[i] = []string{agent.Key, agent.Name, agent.Description, agent.ModelKey, agent.Status, agent.Meta.CreatedAt}
+		rows[i] = []string{agent.Key, agent.Name, agent.Description, fmt.Sprint(agent.ConfigVersion.Version), agent.Status, agent.Meta.CreatedAt}
 	}
 	table := tablewriter.NewTable(os.Stdout)
-	table.Header("KEY", "NAME", "DESCRIPTION", "MODEL", "STATUS", "CREATED AT")
+	table.Header("KEY", "NAME", "DESCRIPTION", "VERSION", "STATUS", "CREATED AT")
 	if err := table.Bulk(rows); err != nil {
 		return err
 	}

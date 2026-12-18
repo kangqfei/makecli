@@ -8,6 +8,7 @@
 package cmd
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +22,84 @@ type commandOutputError struct{ error }
 
 func (err *commandOutputError) Unwrap() error { return err.error }
 
+// commandErrorContext 保留安全的结构化上下文（操作阶段、资源键、发布 requestId、插件版本），
+// 确保 --output json 在解包 AgentError 时不丢失用于恢复排查的本地元数据。
+type commandErrorContext struct {
+	Stage          string
+	ResourceKey    string
+	RequestID      string
+	PluginKey      string
+	Version        int
+	ManifestDigest string
+	Message        string
+	Err            error
+}
+
+func (e *commandErrorContext) Error() string {
+	switch {
+	case e.Message != "" && e.Err != nil:
+		return e.Message + ": " + e.Err.Error()
+	case e.Message != "":
+		return e.Message
+	case e.Err != nil:
+		return e.Err.Error()
+	default:
+		return "command failed"
+	}
+}
+
+func (e *commandErrorContext) Unwrap() error { return e.Err }
+
+func mergeCommandErrorContext(err error) *commandErrorContext {
+	var merged commandErrorContext
+	found := false
+	for cur := err; cur != nil; cur = errors.Unwrap(cur) {
+		ctx, ok := cur.(*commandErrorContext)
+		if !ok {
+			continue
+		}
+		found = true
+		if merged.Stage == "" {
+			merged.Stage = ctx.Stage
+		}
+		if merged.ResourceKey == "" {
+			merged.ResourceKey = ctx.ResourceKey
+		}
+		if merged.RequestID == "" {
+			merged.RequestID = ctx.RequestID
+		}
+		if merged.PluginKey == "" {
+			merged.PluginKey = ctx.PluginKey
+		}
+		if merged.Version == 0 {
+			merged.Version = ctx.Version
+		}
+		if merged.ManifestDigest == "" {
+			merged.ManifestDigest = ctx.ManifestDigest
+		}
+		if merged.Message == "" {
+			merged.Message = ctx.Message
+		}
+	}
+	if !found {
+		return nil
+	}
+	return &merged
+}
+
+type jsonAgentError struct {
+	HTTPStatus     int    `json:"httpStatus,omitempty"`
+	Code           int    `json:"code,omitempty"`
+	Message        string `json:"msg"`
+	Data           any    `json:"data,omitempty"`
+	Stage          string `json:"stage,omitempty"`
+	ResourceKey    string `json:"resourceKey,omitempty"`
+	RequestID      string `json:"requestId,omitempty"`
+	PluginKey      string `json:"pluginKey,omitempty"`
+	Version        int    `json:"version,omitempty"`
+	ManifestDigest string `json:"manifestDigest,omitempty"`
+}
+
 // reportExecuteError 是 CLI 错误呈现的单一出口（rootCmd 开 SilenceErrors 后由 Execute 调用）：
 //   - nil：无事发生
 //   - commandOutputError：输出由命令 worker 负责，根出口不重复写入
@@ -29,14 +108,46 @@ func (err *commandOutputError) Unwrap() error { return err.error }
 //   - 其余：复刻 cobra 默认的 `error: <msg>` 行
 func reportExecuteError(w io.Writer, err error) {
 	var owned *commandOutputError
+	var remote *api.AgentError
 	if errors.As(err, &owned) {
 		return
 	}
+	ctxErr := mergeCommandErrorContext(err)
 	switch {
 	case err == nil:
 		return
 	case errors.Is(err, errDiffFound), errors.Is(err, errPreflightFailed), errors.Is(err, errDoctorFailed):
 		return
+	case resolvedOutput == outputJSON && errors.As(err, &remote):
+		out := jsonAgentError{
+			HTTPStatus: remote.HTTPStatus,
+			Code:       remote.Code,
+			Message:    remote.Message,
+			Data:       remote.Data,
+			RequestID:  remote.Data.RequestID,
+		}
+		if ctxErr != nil {
+			out.Stage = ctxErr.Stage
+			out.ResourceKey = ctxErr.ResourceKey
+			if ctxErr.RequestID != "" {
+				out.RequestID = ctxErr.RequestID
+			}
+			out.PluginKey = ctxErr.PluginKey
+			out.Version = ctxErr.Version
+			out.ManifestDigest = ctxErr.ManifestDigest
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	case resolvedOutput == outputJSON && ctxErr != nil:
+		out := jsonAgentError{
+			Message:        err.Error(),
+			Stage:          ctxErr.Stage,
+			ResourceKey:    ctxErr.ResourceKey,
+			RequestID:      ctxErr.RequestID,
+			PluginKey:      ctxErr.PluginKey,
+			Version:        ctxErr.Version,
+			ManifestDigest: ctxErr.ManifestDigest,
+		}
+		_ = json.NewEncoder(w).Encode(out)
 	case errors.Is(err, api.ErrAuthFailed):
 		_, _ = fmt.Fprintln(w, "error:", authFailedHint(err))
 	default:

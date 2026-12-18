@@ -3,6 +3,10 @@
 
 需求变更记录说明修改原因、验证和影响范围，不替代模块契约或发布说明。
 
+ai-changes-agent-config-wave1b.md 记录 Agent 和 Skill 声明式比较、应用、作用域锁及预检边界。
+
+ai-changes-agent-config-wave0-1a.md 记录 Agent 控制面协议、包安全和本地验证。
+
 ai-changes-makecli-device-authorization.md 记录设备授权优先、授权码兼容与 dev 配置验证。
 
 ai-changes-app-build-logs.md: logs deploy 的 beta/prod、build/deploy/all、tail/timeout、游标跟随及真实环境验证记录

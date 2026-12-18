@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 cmd/client（newClientFromProfile）、cmd/app_variable（validVariable/saveAppVariable）、internal/api（Client/ErrNotFound/CreateApp/UpdateApp/CreateEntity/GetApp/GetEntity/UpdateEntity/GetRelation/CreateRelation/UpdateRelation/Field/EntityProperties/UniqueConstraint/RelationProperties/RelationEnd）、errors、fmt、io、io/fs、maps、math、os、path/filepath、slices、strings、gopkg.in/yaml.v3、github.com/spf13/cobra
- * [OUTPUT]: 对外提供 newApplyCmd 函数、ResourceManifest 类型（Key/Name/Type/AppKey/Meta/Properties）、applyApp/appRuntimeVariables/validateRequiredSecrets/extractUniqueConstraints/loadManifestsFromFile/loadManifestsFromDir/subdirLevel helper
+ * [OUTPUT]: newApplyCmd、ResourceManifest（SourcePath 只用于本地相对路径）、共享清单加载与 App/Entity/Relation 应用；Agent 清单由 agent_manifest 编排
  * [POS]: cmd 模块的顶层 apply 命令，从 YAML 文件/目录批量应用资源（create-or-update 语义），按 Key 标识资源，Name 仅为展示名；App vars 同步 Beta runtime，requiredSecrets 保存于 Meta；存在性判定依赖 api.ErrNotFound，瞬时/传输错误不会被误判为"不存在"；目录扫描经 filepath.WalkDir 递归，--max-depth 控制层级（1=当前目录/2=含子目录默认/0=不限），隐藏文件与隐藏子目录跳过
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -26,7 +26,9 @@ import (
 
 // ---------------------------------- 命令定义 ----------------------------------
 
-func newApplyCmd() *cobra.Command {
+func newApplyCmd() *cobra.Command { return manifestOptions{}.applyCmd() }
+
+func (o manifestOptions) applyCmd() *cobra.Command {
 	var path string
 	var maxDepth int
 
@@ -34,7 +36,10 @@ func newApplyCmd() *cobra.Command {
 		Use:   "apply -f <path>",
 		Short: "Apply resources from YAML file or directory",
 		Long: `Apply resources defined in YAML files or directories.
-Creates or updates App, Entity, and Relation resources. App properties.vars are
+Creates or updates App, Entity, Relation, AgentSkill and Agent resources in that order.
+Agent resources target Beta only. Preview new agents, pending Skill bindings, and
+additions depending on a prior removal at the 32-binding limit locally; other existing
+mutations and Skill packages are previewed on the server. App properties.vars are
 saved as Beta runtime variables; requiredSecrets declares secret names in App
 metadata. Saving variables does not trigger a deployment or delete omitted keys.`,
 		Example: `  makecli apply -f app.yaml
@@ -42,11 +47,13 @@ metadata. Saving variables does not trigger a deployment or delete omitted keys.
 		Args:         cobra.NoArgs,
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runAppApply(path, maxDepth)
+			return o.runApply(path, maxDepth)
 		},
 	}
 
 	cmd.Flags().StringVarP(&path, "file", "f", "", "path to YAML file or directory (required)")
+	cmd.Flags().StringVar(&o.lockFile, "lock-file", "", "override .make/agent-skills.lock.json")
+	cmd.Flags().BoolVar(&o.dryRun, "dry-run", false, "preview Make.Agent and Make.AgentSkill only, without saving")
 	cmd.Flags().IntVar(&maxDepth, "max-depth", 2, "directory recursion depth (1=top level, 2=+subdirs, 0=unlimited)")
 	_ = cmd.MarkFlagRequired("file")
 	return cmd
@@ -55,40 +62,53 @@ metadata. Saving variables does not trigger a deployment or delete omitted keys.
 // ---------------------------------- 执行函数 ----------------------------------
 
 func runAppApply(path string, maxDepth int) error {
+	return manifestOptions{}.runApply(path, maxDepth)
+}
+
+func (o manifestOptions) runApply(path string, maxDepth int) error {
 	if maxDepth < 0 {
 		return fmt.Errorf("--max-depth 不能为负数（0=递归全部，1=当前目录，2=含子目录）")
 	}
 
-	client, err := newClientFromProfile()
+	// 保留旧 apply 的凭据错误优先级。预检先报告不支持的清单类型。
+	client, endpoint, clientErr := profileClient()
+	if clientErr != nil && !o.dryRun {
+		return clientErr
+	}
+	resources, err := loadResourceManifests(path, maxDepth)
 	if err != nil {
 		return err
 	}
-	variableClient, err := newClientFromProfile(api.WithAppRole(api.RoleBeta))
-	if err != nil {
-		return err
-	}
-
-	info, err := os.Stat(path)
-	if err != nil {
-		return fmt.Errorf("路径不存在: %w", err)
-	}
-
-	var resources []ResourceManifest
-	if info.IsDir() {
-		resources, err = loadManifestsFromDir(path, maxDepth)
-	} else {
-		resources, err = loadManifestsFromFile(path)
-	}
-	if err != nil {
-		return err
-	}
-
 	if len(resources) == 0 {
 		return fmt.Errorf("no objects passed to apply")
 	}
-
-	if err := applyResources(resources, client, variableClient); err != nil {
+	legacy, batch, err := prepareAgentBatch(resources, path, o.lockFile, o.dryRun)
+	if err != nil {
 		return err
+	}
+	if clientErr != nil {
+		return clientErr
+	}
+	if o.afterValidation != nil {
+		o.afterValidation("apply")
+	}
+	if len(legacy) > 0 {
+		variableClient, err := newClientFromProfile(api.WithAppRole(api.RoleBeta))
+		if err != nil {
+			return err
+		}
+		if err := applyResources(legacy, client, variableClient); err != nil {
+			return err
+		}
+	}
+	if batch != nil {
+		if err := batch.reconcile(client, endpoint, nil, o.dryRun); err != nil {
+			return err
+		}
+	}
+	if o.dryRun {
+		fmt.Printf("Dry run: %d resources planned, no changes saved\n", len(resources))
+		return nil
 	}
 
 	fmt.Printf("Applied %d resources successfully\n", len(resources))
@@ -98,8 +118,8 @@ func runAppApply(path string, maxDepth int) error {
 // ---------------------------------- 资源清单 ----------------------------------
 
 // ResourceManifest YAML 资源清单的通用结构
-// Key 是英文标识符（创建后不可改），Name 是用户可见展示名（必填，支持中文）
-// AppKey 用于 Entity/Relation 引用所属 App 的 key
+// Key 是英文标识符（创建后不可改），Name 是用户可见展示名（支持中文）
+// AppKey 用于引用所属 App。SourcePath 不属于 DSL 或 API。
 type ResourceManifest struct {
 	Key        string         `yaml:"key"`
 	Name       string         `yaml:"name"`
@@ -107,11 +127,23 @@ type ResourceManifest struct {
 	AppKey     string         `yaml:"appKey,omitempty"`
 	Meta       map[string]any `yaml:"meta"`
 	Properties map[string]any `yaml:"properties"`
+	SourcePath string         `yaml:"-" json:"-"`
 }
 
 var recognizedManifestExtensions = []string{".yaml", ".yml"}
 
 // ---------------------------------- YAML 解析 ----------------------------------
+
+func loadResourceManifests(path string, maxDepth int) ([]ResourceManifest, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("路径不存在: %w", err)
+	}
+	if info.IsDir() {
+		return loadManifestsFromDir(path, maxDepth)
+	}
+	return loadManifestsFromFile(path)
+}
 
 // loadManifestsFromFile 从文件加载多文档 YAML
 func loadManifestsFromFile(path string) ([]ResourceManifest, error) {
@@ -123,17 +155,37 @@ func loadManifestsFromFile(path string) ([]ResourceManifest, error) {
 	var manifests []ResourceManifest
 	decoder := yaml.NewDecoder(strings.NewReader(string(data)))
 	for {
-		var m ResourceManifest
-		if err := decoder.Decode(&m); err != nil {
+		var node yaml.Node
+		if err := decoder.Decode(&node); err != nil {
 			if errors.Is(err, io.EOF) {
 				break
 			}
 			return nil, fmt.Errorf("解析 YAML 失败: %w", err)
 		}
+		if node.Kind == 0 || (node.Kind == yaml.DocumentNode && (len(node.Content) == 0 || node.Content[0].Tag == "!!null")) {
+			continue
+		}
+		if kind, ok := peekAgentManifestType(&node); ok {
+			m, err := decodeAgentResourceManifest(&node, kind)
+			if err != nil {
+				return nil, err
+			}
+			m.SourcePath = path
+			manifests = append(manifests, m)
+			continue
+		}
+		var m ResourceManifest
+		if err := node.Decode(&m); err != nil {
+			return nil, fmt.Errorf("解析 YAML 失败: %w", err)
+		}
+		if isAgentManifest(m.Type) {
+			return nil, fmt.Errorf("%s manifest must declare top-level type as a direct string without YAML merge keys, aliases, or non-string tags", m.Type)
+		}
 		// 跳过空文档
 		if m.Key == "" || m.Type == "" {
 			continue
 		}
+		m.SourcePath = path
 		manifests = append(manifests, m)
 	}
 	return manifests, nil

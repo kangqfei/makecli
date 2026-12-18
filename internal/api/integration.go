@@ -128,14 +128,21 @@ func (c *Client) OCR(filename string, content io.Reader, opts OCROptions) (map[s
 		headers = append(headers, [2]string{"X-Make-App-Key", c.appKey})
 	}
 
+	if err := ValidateServerURL(c.baseURL); err != nil {
+		return nil, fmt.Errorf("请求失败: invalid server base URL: %w", err)
+	}
 	req, err := http.NewRequest(http.MethodPost, endpoint, &buf)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("请求失败: %w", SanitizeTransportError(err))
+	}
+	if err := c.validateRequestURL(req.URL); err != nil {
+		return nil, fmt.Errorf("请求失败: %w", err)
 	}
 	for _, h := range headers {
 		req.Header.Set(h[0], h[1])
 	}
-	if c.debug != nil {
+	debug := c.debug.forRequest(false)
+	if debug != nil {
 		form := [][2]string{{"file", "@" + filename}}
 		if opts.BusinessID > 0 {
 			form = append(form, [2]string{"business_id", strconv.FormatInt(opts.BusinessID, 10)})
@@ -143,10 +150,10 @@ func (c *Client) OCR(filename string, content io.Reader, opts OCROptions) (map[s
 		if opts.VerifyVAT != nil {
 			form = append(form, [2]string{"verify_vat", strconv.FormatBool(*opts.VerifyVAT)})
 		}
-		c.debug.request(debugRequest{Method: http.MethodPost, URL: endpoint, Headers: headers, Form: form})
+		debug.request(debugRequest{Method: http.MethodPost, URL: sanitizeURL(req.URL), Headers: headers, Form: form})
 	}
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doHTTP(req)
 	if err != nil {
 		return nil, fmt.Errorf("请求失败: %w", err)
 	}
@@ -156,8 +163,8 @@ func (c *Client) OCR(filename string, content io.Reader, opts OCROptions) (map[s
 	if err != nil {
 		return nil, fmt.Errorf("读取响应失败: %w", err)
 	}
-	if c.debug != nil {
-		c.debug.response(resp, raw)
+	if debug != nil {
+		debug.response(resp, raw)
 	}
 
 	var result struct {

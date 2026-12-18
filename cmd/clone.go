@@ -24,6 +24,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/transport"
 	"github.com/go-git/go-git/v5/plumbing/transport/http"
+	"github.com/qfeius/makecli/internal/api"
 	"github.com/spf13/cobra"
 )
 
@@ -175,6 +176,11 @@ func cloneDeployBranch(repo *git.Repository, cloneURL, token string) (cloneResul
 // fetchDeployBranch 经匿名 remote 把远端 deployBranch 取到 cloneTrackingRef，返回其指向的提交。
 // up-to-date 不当错误；远端空仓库或尚无 deployBranch 翻译成「先 deploy」的可操作指引。
 func fetchDeployBranch(repo *git.Repository, cloneURL, token string) (plumbing.Hash, error) {
+	if token != "" {
+		if err := api.ValidateGitCloneURL(cloneURL, ""); err != nil {
+			return plumbing.ZeroHash, fmt.Errorf("准备拉取来源失败: %w", err)
+		}
+	}
 	remote, err := repo.CreateRemoteAnonymous(&config.RemoteConfig{
 		Name: anonymousRemote,
 		URLs: []string{cloneURL},
@@ -193,7 +199,7 @@ func fetchDeployBranch(repo *git.Repository, cloneURL, token string) (plumbing.H
 	case errors.Is(err, transport.ErrEmptyRemoteRepository), errors.Is(err, git.NoMatchingRefSpecError{}):
 		return plumbing.ZeroHash, fmt.Errorf("remote has no '%s' branch yet: nothing deployed; run `makecli app deploy` first", deployBranch)
 	case err != nil && !errors.Is(err, git.NoErrAlreadyUpToDate):
-		return plumbing.ZeroHash, fmt.Errorf("git fetch 失败: %w", err)
+		return plumbing.ZeroHash, fmt.Errorf("git fetch 失败: %w", api.SanitizeTransportError(err))
 	}
 	ref, err := repo.Reference(cloneTrackingRef, true)
 	if err != nil {

@@ -1008,6 +1008,7 @@ func saveDefaultTokenForApply(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv(EnvAccessToken, fakeToken)
 }
 
 // writeYAMLFileForApply 在指定目录写入 YAML 文件，返回路径

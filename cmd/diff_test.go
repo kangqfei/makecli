@@ -54,7 +54,12 @@ func TestRunDiff(t *testing.T) {
 		defer srv.Close()
 		t.Setenv("HOME", t.TempDir())
 		saveDiffToken(t)
-		MetaServerURL = srv.URL
+		if err := config.SaveConfig(config.Config{
+			"default": config.ConfigProfile{MetaServerURL: srv.URL},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		stubMetaServer(t, "")
 		dir := writeDiffYAML(t, entityYAML("Task", "myapp", "title", "Make.Field.Text"))
 
 		err := runDiff(dir, outputTable, 2)
@@ -90,7 +95,12 @@ func TestRunDiffExitContract(t *testing.T) {
 		t.Cleanup(srv.Close)
 		t.Setenv("HOME", t.TempDir())
 		saveDiffToken(t)
-		MetaServerURL = srv.URL
+		if err := config.SaveConfig(config.Config{
+			"default": config.ConfigProfile{MetaServerURL: srv.URL},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		stubMetaServer(t, "")
 		return writeDiffYAML(t, entityYAML("Task", "myapp", "title", "Make.Field.Text"))
 	}
 
@@ -531,6 +541,45 @@ func TestJsonDeepEqual(t *testing.T) {
 	t.Run("different values", func(t *testing.T) {
 		if jsonDeepEqual("a", "b") {
 			t.Error("different strings should not be equal")
+		}
+	})
+
+	t.Run("preserves existing Entity diff compatibility on Meta float64 large integers", func(t *testing.T) {
+		// Meta API 的 ListEntities 仍按默认 float64 解码；相同大整数 9007199254740993 在本地 YAML(int) 与远端 Meta(float64) 下不得产生虚假漂移。
+		var remoteValidations map[string]any
+		if err := json.Unmarshal([]byte(`{"maximum":9007199254740993}`), &remoteValidations); err != nil {
+			t.Fatal(err)
+		}
+		localValidations := map[string]any{"maximum": 9007199254740993}
+		if !jsonDeepEqual(localValidations, remoteValidations) {
+			t.Fatal("existing Entity diff must not report false drift for identical large integer decoded via Meta float64")
+		}
+	})
+
+	t.Run("agentConfigDeepEqual preserves exact arbitrary-precision numbers", func(t *testing.T) {
+		a := map[string]any{"externalId": json.Number("9007199254740993")}
+		b := map[string]any{"externalId": json.Number("9007199254740992")}
+		if agentConfigDeepEqual(a, b) {
+			t.Fatal("9007199254740993 and 9007199254740992 must not compare equal")
+		}
+		if !agentConfigDeepEqual(map[string]any{"externalId": int64(9007199254740993)}, a) {
+			t.Fatal("int64(9007199254740993) should equal json.Number(9007199254740993)")
+		}
+		if agentConfigDeepEqual(map[string]any{"externalId": "9007199254740993"}, a) {
+			t.Fatal("string must not equal number")
+		}
+		if agentConfigDeepEqual(json.Number("18446744073709551617"), json.Number("18446744073709551616")) {
+			t.Fatal("integers beyond uint64 must not compare equal when distinct")
+		}
+		if agentConfigDeepEqual(json.Number("0.1234567890123456789"), json.Number("0.12345678901234568")) {
+			t.Fatal("high-precision decimals must not compare equal when distinct")
+		}
+		if !agentConfigDeepEqual(json.Number("9007199254740993e0"), json.Number("9007199254740993")) ||
+			!agentConfigDeepEqual(json.Number("9007199254740993.0"), json.Number("9007199254740993")) {
+			t.Fatal("equivalent exact numeric forms should compare equal")
+		}
+		if !agentConfigDeepEqual(json.Number("1e9999999"), json.Number("1e9999999")) {
+			t.Fatal("bounded exponent fallback should compare identical strings safely")
 		}
 	})
 }

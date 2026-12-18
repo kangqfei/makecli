@@ -250,7 +250,12 @@ func TestRunConfigureVerify(t *testing.T) {
 		issued := time.Now().Add(-time.Hour)
 		expires := time.Now().Add(24 * time.Hour)
 		saveTokenWithClaims(t, map[string]any{"iat": issued.Unix(), "exp": expires.Unix()})
-		MetaServerURL = srv.URL
+		if err := config.SaveConfig(config.Config{
+			"default": config.ConfigProfile{MetaServerURL: srv.URL},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		stubMetaServer(t, "")
 
 		out := captureStdout(t, func() {
 			_, _ = runConfigureVerify(outputJSON)

@@ -38,7 +38,7 @@ func TestDebugText(t *testing.T) {
 	out := roundTrip(t, DebugText, `{"code":200,"data":{"key":"demo"}}`)
 	for _, want := range []string{
 		"→ POST http://", "/meta/v1/app  MakeService.CreateResource\n",
-		"\n  curl -X POST 'http://", "\n    -H 'Authorization: Bearer tok' \\\n",
+		"\n  curl -X POST 'http://", "\n    -H 'Authorization: [REDACTED]' \\\n",
 		"\n    -d '{\"key\":\"demo\"",
 		"← 200 OK  ", "  34 B\n",
 		"-H 'X-Make-Source: cli'",
@@ -82,7 +82,7 @@ func TestDebugJSON(t *testing.T) {
 	if entry.Request.Method != "POST" || !strings.HasSuffix(entry.Request.URL, "/meta/v1/app") {
 		t.Errorf("request = %+v", entry.Request)
 	}
-	if entry.Request.Headers["X-Make-Target"] != "MakeService.CreateResource" || entry.Request.Headers["Authorization"] != "Bearer tok" {
+	if entry.Request.Headers["X-Make-Target"] != "MakeService.CreateResource" || entry.Request.Headers["Authorization"] != "[REDACTED]" {
 		t.Errorf("request headers = %v", entry.Request.Headers)
 	}
 	if entry.Request.Headers["X-Make-Source"] != "cli" {

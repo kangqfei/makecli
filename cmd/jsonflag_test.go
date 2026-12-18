@@ -8,6 +8,7 @@
 package cmd
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -75,6 +76,44 @@ func TestDecodeJSONFlag(t *testing.T) {
 		err := decodeJSONFlag("sort-json", "@"+filepath.Join(t.TempDir(), "missing.json"), &sort)
 		if err == nil || !strings.Contains(err.Error(), "--sort-json") {
 			t.Fatalf("expected error naming the flag, got %v", err)
+		}
+	})
+
+	t.Run("rejects trailing JSON values and garbage across inline, @file, and stdin", func(t *testing.T) {
+		payloads := []string{
+			`{"a":1}{"b":2}`,
+			`{"a":1} null`,
+			`{"a":1} trailing`,
+			`[{"pluginKey":"a","config":{}}][{"pluginKey":"b","config":{}}]`,
+		}
+		for _, payload := range payloads {
+			var dst any
+			if err := decodeJSONFlag("config-json", payload, &dst); err == nil || !strings.Contains(err.Error(), "--config-json") {
+				t.Fatalf("inline %q: expected trailing-data error, got %v", payload, err)
+			}
+			path := filepath.Join(t.TempDir(), "trailing.json")
+			if err := os.WriteFile(path, []byte(payload), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := decodeJSONFlag("config-json", "@"+path, &dst); err == nil || !strings.Contains(err.Error(), "--config-json") {
+				t.Fatalf("@file %q: expected trailing-data error, got %v", payload, err)
+			}
+			orig := flagStdin
+			flagStdin = strings.NewReader(payload)
+			err := decodeJSONFlag("config-json", "-", &dst)
+			flagStdin = orig
+			if err == nil || !strings.Contains(err.Error(), "--config-json") {
+				t.Fatalf("stdin %q: expected trailing-data error, got %v", payload, err)
+			}
+		}
+		// 仅含尾随空白的合法单文档仍应通过。
+		var cfg map[string]any
+		if err := decodeJSONFlag("config-json", "  {\"externalId\": 9007199254740993} \n\t ", &cfg); err != nil {
+			t.Fatalf("valid JSON with trailing whitespace rejected: %v", err)
+		}
+		num, ok := cfg["externalId"].(json.Number)
+		if !ok || num.String() != "9007199254740993" {
+			t.Fatalf("expected exact json.Number 9007199254740993, got %T %v", cfg["externalId"], cfg["externalId"])
 		}
 	})
 }

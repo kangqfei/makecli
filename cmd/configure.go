@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/qfeius/makecli/internal/api"
 	"github.com/qfeius/makecli/internal/config"
 	"github.com/spf13/cobra"
 )
@@ -58,11 +59,11 @@ channel = stable
 # Default backend for this profile; --context and MAKE_CLI_CONTEXT override it
 context = dev
 # Meta Server host (the gateway prefix /api/make is added automatically)
-meta-server-url = meta.dev.example.com
+meta-server-url = https://meta.dev.example.com
 # Code Repository Server host
-repo-server-url = repo.dev.example.com
+repo-server-url = https://repo.dev.example.com
 # OAuth identity server base (used by the login command)
-auth-server-url = myaccount.dev.example.com
+auth-server-url = https://myaccount.dev.example.com
 # Tenant / operator headers injected on every outbound request
 X-Tenant-ID = your-tenant-id
 X-Operator-ID = your-operator-id
@@ -181,6 +182,9 @@ func runConfigureConfig() error {
 		return err
 	}
 	if serverURL != "" {
+		if err := validateConfiguredServerURL("meta-server-url", serverURL); err != nil {
+			return err
+		}
 		current.MetaServerURL = serverURL
 	}
 
@@ -189,6 +193,9 @@ func runConfigureConfig() error {
 		return err
 	}
 	if repoServerURL != "" {
+		if err := validateConfiguredServerURL("repo-server-url", repoServerURL); err != nil {
+			return err
+		}
 		current.RepoServerURL = repoServerURL
 	}
 
@@ -197,6 +204,9 @@ func runConfigureConfig() error {
 		return err
 	}
 	if authServerURL != "" {
+		if err := validateConfiguredServerURL("auth-server-url", authServerURL); err != nil {
+			return err
+		}
 		current.AuthServerURL = authServerURL
 	}
 
@@ -256,7 +266,7 @@ Global settings (%s) are managed by "makecli settings".`,
 			strings.Join(validConfigKeys, ", "),
 			strings.Join(settingKeyNames(), ", ")),
 		Example: `  # point the current profile at a custom meta server host
-  makecli configure set meta-server-url meta.dev.example.com
+  makecli configure set meta-server-url https://meta.dev.example.com
 
   # set the default backend for a specific profile
   makecli --profile staging configure set context test
@@ -290,10 +300,19 @@ func runConfigureSet(key, value string) error {
 		}
 		p.Context = value
 	case "meta-server-url":
+		if err := validateConfiguredServerURL(key, value); err != nil {
+			return err
+		}
 		p.MetaServerURL = value
 	case "repo-server-url":
+		if err := validateConfiguredServerURL(key, value); err != nil {
+			return err
+		}
 		p.RepoServerURL = value
 	case "auth-server-url":
+		if err := validateConfiguredServerURL(key, value); err != nil {
+			return err
+		}
 		p.AuthServerURL = value
 	case "X-Tenant-ID":
 		p.XTenantID = value
@@ -381,6 +400,16 @@ func mask(s string) string {
 		return strings.Repeat("*", len(s))
 	}
 	return strings.Repeat("*", len(s)-4) + s[len(s)-4:]
+}
+
+func validateConfiguredServerURL(key, value string) error {
+	if value == "" {
+		return nil
+	}
+	if err := api.ValidateServerURL(value); err != nil {
+		return fmt.Errorf("invalid %s: %w", key, err)
+	}
+	return nil
 }
 
 // validateJWT 校验 token 是否符合 JWT 格式（三段 base64url，不验证签名）

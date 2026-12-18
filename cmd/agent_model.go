@@ -49,6 +49,7 @@ func runAgentModelList(page, size int, output string) error {
 	if page < 1 || size < 1 || size > 100 {
 		return fmt.Errorf("--page must be at least 1 and --size must be between 1 and 100")
 	}
+	notifyAgentValidated()
 	client, err := newClientFromProfile()
 	if err != nil {
 		return err

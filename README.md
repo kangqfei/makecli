@@ -190,14 +190,41 @@ makecli agent run --approve -p "Implement this change"
 
 `agent` 无子命令时显示帮助；`run` 为隐藏子命令，默认帮助不显示，可显式调用或查看 `agent run --help`。本地运行参数 `--token`、`--gateway-server-url`、`--model`、`--prompt/-p`、`--system`、`--approve`、`--chat-only` 仅属于 `run`；token 默认读取 `MAKE_AGENT_TOKEN`，gateway 默认使用 `MAKE_AGENT_SERVER_URL` 或当前 context。默认使用编程工具，`--chat-only` 使用纯聊天；不传 `-p` 进入交互模式。
 
-### 查看 Agent 插件目录
+### 管理应用中的 Agent
+
+工程根目录默认读取 `apps/dsl/app.yaml`，通过 Meta 查询配对的 Beta，缺少配对即停止。指定 `--appRole prod` 选择生产。工程外传 `--app <actualAppKey>`，直接使用该应用，不做环境转换。仅传 `--app` 不额外查询 Meta，同时传角色会校验一致性。模型和运行服务目录无需指定应用。
 
 ```bash
-makecli agent plugin list
-makecli agent plugin list --page 2 --size 20 --output json
+makecli agent plugin list --app expense_app --type skill --owner-scope app --expand usage,files
+makecli agent plugin info demo --version 1 --expand files
+makecli agent plugin file demo SKILL.md --out entry.md
+makecli agent plugin usage demo
+makecli agent doctor expense_agent
+makecli agent export expense_agent --output yaml
+makecli agent update expense_agent --prompt-file prompt.txt --expected-version-id "$REV" --dry-run
+makecli agent binding list expense_agent
+makecli agent binding update expense_agent --binding "$ID" --enabled=false --dry-run
+makecli agent channel status expense_agent --channel webchat
+makecli agent skill init ./demo
+makecli agent skill validate ./demo
+makecli agent skill push ./demo --dry-run
 ```
 
-不要求 `--app`，默认查询可用插件，分页默认 1/20（size 上限 100）。表格展示 KEY / NAME / DESCRIPTION / STATUS / CAPABILITIES；JSON 保留完整 `configSchema`，插件 key 用于 Agent 的 `plugins[].pluginKey`。
+更新只提交指定字段。清空使用 `--clear-description` 或 `--clear-prompt`。单独指定 `--model` 时只更新模型绑定。`--plugins-json` 会整体替换绑定。版本冲突时先回读并比较，不能自动重放。只读体检不触发渠道核验。导出默认 YAML，也可指定 `--output json`。
+
+应用级 `agent skill` 支持目录和单文件发布，与本机 `skills` 安装分开。发布前核对能力回显、候选、文件增删和安全告警。凭据不要写进参数或 YAML，远端输出仅作为数据处理。完整示例见[内嵌操作指南](internal/skillcontent/agent-management.md)，也可运行 `makecli skills read makecli references/agent-management.md`。
+
+### 用清单管理 Agent 和 Skill
+
+```bash
+makecli diff -f agents.yaml --output json
+makecli apply -f agents.yaml --dry-run
+makecli apply -f agents.yaml
+```
+
+`Make.Agent` 与 `Make.AgentSkill` 固定操作 Beta。只更新声明的字段和绑定，删除绑定须显式写 `state: absent`。Skill 用 `.make/agent-skills.lock.json` 记录应用范围内的键、版本和摘要，两条命令都支持 `--lock-file`。
+
+预检时文件中只能包含这两类资源。已有 Agent 的变更和 Skill 包使用服务端预检。新建 Agent 或绑定尚未发布的新 Skill 时，CLI 会明确标出仅在本地生成的计划。见 [YAML 示例和操作边界](internal/skillcontent/agent-management.md#用-yaml-管理-beta)。
 
 ### 查看 Agent 模型目录
 
@@ -225,10 +252,10 @@ makecli agent create expense_agent --app expense_app --model deepseek \
   --prompt-file prompt.txt --plugins-json @plugins.json --output json
 ```
 
-只创建远端配置，不生成本地工程。`--app` 必填，原样传入实际环境 App 的 `appKey`；beta 和 production 使用各自的 App key。`runtimeKey` 固定为 `make-runtime-service`，不提供覆盖参数。
+只创建远端配置。省略 `--runtime` 时由服务端选择默认运行服务。模型通过 `make_model` 绑定传递，和插件数组内的同名绑定冲突时会报错。
 `--model` 必填；`--name` 默认等于 agentKey；`--status` 默认 `disabled`，可显式传 `enabled`。
 `--prompt` 与 `--prompt-file` 互斥；`--plugins-json` 接受内联 JSON 数组、`@文件` 或 `-`（标准输入），插件项格式为 `{"pluginKey":"mcp_make","enabled":true,"config":{}}`。
-凭证和后端沿用全局 `--profile` / `--access-token` / `--context` / `--meta-server-url`；输出默认 auto，终端显示创建结果，管道或 Agent 调用时输出保存后的 Agent JSON。
+凭证建议使用已登录的 profile，后端沿用全局 context；输出默认 auto，终端显示创建结果，管道或 Agent 调用时输出保存后的 Agent JSON。
 
 ### 列出 Agent
 
@@ -238,18 +265,18 @@ makecli agent list --app expense_app --output table
 makecli agent list --app expense_app --page 2 --size 20 --output json
 ```
 
-`--app` 必填，使用实际环境 App 的 key；`--page` 默认 1，`--size` 默认 20，范围 1–100。
-输出沿用 `app list`：auto 在终端显示表格，在管道中输出 JSON；表格列为 KEY / NAME / DESCRIPTION / MODEL / STATUS / CREATED AT，并显示当前条数与总数。
+`--page` 默认 1，`--size` 默认 20，范围 1–100。
+输出沿用 `app list`：auto 在终端显示表格，在管道中输出 JSON；表格列为 KEY / NAME / DESCRIPTION / VERSION / STATUS / CREATED AT，并显示当前条数与总数。
 JSON 包含 `data` 概要数组和 `pagination.count/page/size/total`，不展开 `prompt` 或 `plugins`；空列表返回 `data: []`。
 
 ### 查看 Agent 详情
 
 ```bash
-makecli agent --app agent_poc info poc_agent
+makecli agent info poc_agent --app agent_poc
 makecli agent info poc_agent --app agent_poc --output json
 ```
 
-`--app` 必填，使用实际环境 App key；文本展示基本信息、提示词和插件配置，JSON 返回完整 Agent 配置。
+文本展示版本、模型、提示词、插件配置和渠道状态，JSON 返回完整 Agent 配置。
 
 ### 启用或停用 Agent
 
@@ -258,7 +285,7 @@ makecli agent enable poc_agent --app agent_poc
 makecli agent disable poc_agent --app agent_poc
 ```
 
-`--app` 必填，仅更新 `status` 为 `enabled` / `disabled`；名称、提示词、模型和插件配置保持。支持 `--output auto|table|json`，JSON 返回保存后的完整 Agent。
+仅更新 `status` 为 `enabled` / `disabled`，名称、提示词、模型和插件配置保持不变。Agent 和 WebChat 启停均可用 `--expected-version-id` 校验版本、`--request-id` 指定幂等键、`--dry-run` 预检。Agent 启停支持 `--output auto|table|json`，JSON 返回完整 Agent，预检结果不会保存。
 
 ### 删除 Agent
 
@@ -267,7 +294,7 @@ makecli agent delete invoice_agent --app invoice_app
 makecli agent delete invoice_agent --app invoice_app --yes --output json
 ```
 
-`--app` 必填，使用实际环境 App 的 key。软删除 Agent，保留历史记录。与 app delete 一致，默认要求输入 Agent key 确认，--yes/-y 跳过；非交互环境必须加 --yes。输出默认 auto，终端显示删除结果，管道输出 `key`、`appKey` 和 `deleted: true`。
+可传 `--expected-version-id` 校验配置版本。软删除 Agent，保留历史记录。与 app delete 一致，默认要求输入 Agent key 确认，--yes/-y 跳过；非交互环境必须加 --yes。输出默认 auto，终端显示删除结果，管道输出 `key`、`appKey` 和 `deleted: true`。
 
 ### 列出 App
 

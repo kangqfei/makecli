@@ -9,6 +9,7 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -112,4 +113,64 @@ func TestCommandOutputErrorPreservesCauseWithoutReportingAgain(t *testing.T) {
 			t.Fatalf("root repeated worker diagnostic: %s", output.String())
 		}
 	}
+}
+
+func TestReportExecuteErrorJSONPreservesCommandContext(t *testing.T) {
+	oldOut := resolvedOutput
+	resolvedOutput = outputJSON
+	t.Cleanup(func() { resolvedOutput = oldOut })
+
+	t.Run("wrapped AgentError retains stage, resourceKey and local requestId", func(t *testing.T) {
+		remote := &api.AgentError{
+			HTTPStatus: 503,
+			Code:       503,
+			Message:    "upstream unavailable",
+		}
+		remote.Data.Reason = "service_unavailable"
+		err := &commandErrorContext{
+			ResourceKey: "refund_guide",
+			Message:     `Make.AgentSkill "refund_guide"`,
+			Err: &commandErrorContext{
+				Stage:     "skill_readback",
+				RequestID: "req-recover-12345",
+				PluginKey: "skill_remote",
+				Version:   2,
+				Message:   "publication submitted, check skill status req-recover-12345",
+				Err:       remote,
+			},
+		}
+		var buf bytes.Buffer
+		reportExecuteError(&buf, err)
+		var decoded map[string]any
+		if uerr := json.Unmarshal(buf.Bytes(), &decoded); uerr != nil {
+			t.Fatalf("invalid JSON error output: %v\n%s", uerr, buf.String())
+		}
+		if decoded["requestId"] != "req-recover-12345" || decoded["stage"] != "skill_readback" || decoded["resourceKey"] != "refund_guide" || decoded["pluginKey"] != "skill_remote" || decoded["version"] != float64(2) || decoded["httpStatus"] != float64(503) {
+			t.Fatalf("missing recovery metadata in JSON error: %+v", decoded)
+		}
+	})
+
+	t.Run("non-AgentError commandErrorContext emits structured JSON with recovery fields", func(t *testing.T) {
+		err := &commandErrorContext{
+			ResourceKey: "refund_guide",
+			Err: &commandErrorContext{
+				Stage:          "skill_lock_save",
+				RequestID:      "req-lock-999",
+				PluginKey:      "skill_remote",
+				Version:        3,
+				ManifestDigest: strings.Repeat("b", 64),
+				Message:        "could not save Skill lock",
+				Err:            errors.New("permission denied"),
+			},
+		}
+		var buf bytes.Buffer
+		reportExecuteError(&buf, err)
+		var decoded map[string]any
+		if uerr := json.Unmarshal(buf.Bytes(), &decoded); uerr != nil {
+			t.Fatalf("invalid JSON error output: %v\n%s", uerr, buf.String())
+		}
+		if decoded["stage"] != "skill_lock_save" || decoded["requestId"] != "req-lock-999" || decoded["pluginKey"] != "skill_remote" || decoded["version"] != float64(3) || decoded["manifestDigest"] != strings.Repeat("b", 64) {
+			t.Fatalf("missing lock recovery metadata: %+v", decoded)
+		}
+	})
 }

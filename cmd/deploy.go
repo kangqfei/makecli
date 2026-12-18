@@ -20,10 +20,20 @@ import (
 
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/config"
+	"github.com/go-git/go-git/v5/plumbing/transport/client"
 	"github.com/go-git/go-git/v5/plumbing/transport/http"
 	"github.com/qfeius/makecli/internal/api"
 	"github.com/spf13/cobra"
 )
+
+func init() {
+	// 禁止 go-git 在首次 /info/refs 或后续请求跟随 HTTP 重定向，防止 Basic Auth 发往其他端口/主机/协议。
+	strictGitHTTP := http.NewClientWithOptions(nil, &http.ClientOptions{
+		RedirectPolicy: http.NoFollowRedirects,
+	})
+	client.InstallProtocol("http", strictGitHTTP)
+	client.InstallProtocol("https", strictGitHTTP)
+}
 
 // deploy 只推 beta：production 没有本地 push 入口，只能经 app promote 从 beta 发布——
 // 「先 beta 后 production」由此成为结构约束（词汇 beta ⇄ 服务端 preview 的翻译收口在 internal/api）
@@ -170,7 +180,7 @@ func betaRepoURL(appKey string) (cloneURL, token string, err error) {
 	if err != nil {
 		return "", "", err
 	}
-	client, token, err := newRepoClientFromProfile()
+	client, token, repoServer, err := newRepoClientFromProfile()
 	if err != nil {
 		return "", "", err
 	}
@@ -181,6 +191,9 @@ func betaRepoURL(appKey string) (cloneURL, token string, err error) {
 	cloneURL = repoInfo.CloneURL()
 	if cloneURL == "" {
 		return "", "", fmt.Errorf("服务端未返回 app '%s'（%s 环境）的仓库地址", targetKey, envBeta)
+	}
+	if err := api.ValidateGitCloneURL(cloneURL, repoServer); err != nil {
+		return "", "", err
 	}
 	return cloneURL, token, nil
 }
@@ -466,6 +479,11 @@ func assertAppRegistered(appKey string) (*api.App, error) {
 // 用匿名 remote 承载 cloneUrl（不落 .git/config）；token 走 HTTP BasicAuth(make:<token>)；
 // up-to-date（远端已是该提交）视为成功，不当错误。
 func pushHead(repo *git.Repository, sha, cloneURL, token string, force bool) error {
+	if token != "" {
+		if err := api.ValidateGitCloneURL(cloneURL, ""); err != nil {
+			return fmt.Errorf("准备推送目标失败: %w", err)
+		}
+	}
 	remote, err := repo.CreateRemoteAnonymous(&config.RemoteConfig{
 		Name: anonymousRemote,
 		URLs: []string{cloneURL},
@@ -483,7 +501,7 @@ func pushHead(repo *git.Repository, sha, cloneURL, token string, force bool) err
 		Progress:   os.Stdout,
 	})
 	if err != nil && !errors.Is(err, git.NoErrAlreadyUpToDate) {
-		return fmt.Errorf("git push 失败: %w", err)
+		return fmt.Errorf("git push 失败: %w", api.SanitizeTransportError(err))
 	}
 	return nil
 }

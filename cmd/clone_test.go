@@ -98,7 +98,7 @@ func TestRunClone(t *testing.T) {
 			}
 		})
 
-		if p.cloneURL != "https://repo.example/org/myapp_beta_.git" {
+		if !strings.HasSuffix(p.cloneURL, "/org/myapp_beta_.git") {
 			t.Errorf("clone url = %q, want the beta pair app repo", p.cloneURL)
 		}
 		if p.token == "" {

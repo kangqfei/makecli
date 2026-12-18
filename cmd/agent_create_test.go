@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 agent_create.go、agent_list.go、agentCmd、stdout/client 测试 helper，encoding/json、net/http、net/http/httptest、os、path/filepath、strings、testing、github.com/spf13/cobra
- * [OUTPUT]: 覆盖 Agent 创建分发、应用归属、固定运行服务、输入文件、默认值、错误和输出
+ * [OUTPUT]: 覆盖 Agent 创建分发、应用归属、默认运行服务与模型绑定、输入文件、默认值、错误和输出
  * [POS]: cmd/agent create 的端到端命令测试，通过 httptest 验证真实 HTTP 请求，不创建远端资源
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -62,8 +62,8 @@ func TestAgentCreateRemote(t *testing.T) {
 					t.Error(err)
 				}
 				for key, want := range map[string]string{
-					"key": "expense_agent", "name": "expense_agent", "modelKey": "deepseek",
-					"appKey": tc.appKey, "runtimeKey": "make-runtime-service", "status": "disabled",
+					"key": "expense_agent", "name": "expense_agent",
+					"appKey": tc.appKey, "status": "disabled",
 				} {
 					if body[key] != want {
 						t.Errorf("%s = %v, want %s", key, body[key], want)
@@ -72,7 +72,14 @@ func TestAgentCreateRemote(t *testing.T) {
 				if _, exists := body["productKey"]; exists {
 					t.Error("request must not contain productKey")
 				}
-				body["prompt"], body["plugins"], body["meta"] = "", []any{}, map[string]any{}
+				if body["modelKey"] != nil || body["runtimeKey"] != nil {
+					t.Error("top level modelKey or implicit runtime")
+				}
+				raw, _ := json.Marshal(body["plugins"])
+				if string(raw) != `[{"config":{"modelKey":"deepseek"},"enabled":true,"pluginKey":"make_model"}]` {
+					t.Errorf("model binding %s", raw)
+				}
+				body["prompt"], body["meta"] = "", map[string]any{}
 				_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "msg": "success", "data": body})
 			}))
 			defer srv.Close()
@@ -141,7 +148,7 @@ func TestAgentCreateInputFiles(t *testing.T) {
 			if req.Prompt != "按实际结果回答。\n" || req.Name != "报销助手" || req.Description != "报销查询" || req.Status != "enabled" {
 				t.Errorf("unexpected request: %+v", req)
 			}
-			if len(req.Plugins) != 1 || req.Plugins[0].Enabled == nil || *req.Plugins[0].Enabled || req.Plugins[0].Config == nil {
+			if len(req.Plugins) != 2 || req.Plugins[0].Enabled == nil || *req.Plugins[0].Enabled || req.Plugins[0].Config == nil {
 				t.Errorf("unexpected plugins: %+v", req.Plugins)
 			}
 		})

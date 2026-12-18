@@ -133,6 +133,22 @@ func TestDeviceLoginNoFallbackOnError(t *testing.T) {
 	}
 }
 
+func setProfileMetaServerURL(t *testing.T, metaURL string) {
+	t.Helper()
+	t.Setenv(EnvMetaServerURL, "")
+	stubMetaServer(t, "")
+	cfg, err := config.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := cfg[Profile]
+	p.MetaServerURL = metaURL
+	cfg[Profile] = p
+	if err := config.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestWhoamiFallsBackToAuthorizationCode(t *testing.T) {
 	t.Setenv(config.EnvConfigDir, t.TempDir())
 	t.Setenv(EnvAccessToken, "")
@@ -142,7 +158,7 @@ func TestWhoamiFallsBackToAuthorizationCode(t *testing.T) {
 	stubBrowserInjectCallback(t, "code")
 	user := newUserInfoServer(t, "fallback", true)
 	defer user.Close()
-	stubMetaServer(t, user.URL)
+	setProfileMetaServerURL(t, user.URL)
 	var err error
 	out := captureStdout(t, func() { err = runWhoami(outputJSON) })
 	if err != nil || !json.Valid([]byte(out)) {
@@ -154,7 +170,7 @@ func TestWhoamiUsesDevice(t *testing.T) {
 	opened := setupDeviceLogin(t, 1)
 	srv := newUserInfoServer(t, "new-access", true)
 	defer srv.Close()
-	stubMetaServer(t, srv.URL)
+	setProfileMetaServerURL(t, srv.URL)
 	var err error
 	var out string
 	progress := captureStderr(t, func() {

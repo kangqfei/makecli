@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 context、bytes、encoding/json、errors、fmt、io、net/http、net/url、strings、time，依赖 debug.go 的 debugSink，依赖 internal/trace 的 TraceID/Traceparent
  * [OUTPUT]: 对外提供 Client 类型、ErrNotFound / ErrAuthFailed 哨兵错误、UniqueConstraintError 类型化错误（409 且 data 带 constraint 的唯一性冲突，errors.As 判定；其余 409 是业务规则拒绝，服务端 msg 原样返回）、Client.ForApp（不可变应用作用域副本）/ Option / WithDebug(on, DebugFormat) / WithHeaders / WithDryRun / WithAppRole 功能选项、New 构造函数、App（Role / PairAppKey / HostedEnv / KeyForEnv：prod/beta 配对知识收口，环境 → 承载 app key）、RoleForEnv（HostedEnv 逆映射：环境 → app 角色）、RoleProd / RoleBeta 常量 / Field / Entity / EntityProperties / UniqueConstraint / RelationEnd / RelationProperties / Relation / Schema 类型、CreateApp(key, name, properties) / UpdateApp(key, name, properties) / ListApps(page, size, filter) / DeleteApp(key) / AppDeletionStatus / GetAppDeletionStatus(Context) / GetApp(key) / GetAppContext(ctx, key) / CreateEntity(key, name, appKey, props) / ListEntities(appKey, page, size, filter) / GetEntity(appKey, key) / UpdateEntity(key, name, appKey, props) / DeleteEntity / CreateRelation(key, name, appKey, props) / UpdateRelation / ListRelations(appKey, ...) / GetRelation(appKey, key) / DeleteRelation / GetSchema(appKey) 方法。资源以 Key 为唯一标识符（英数下划线），Name 为用户可见展示名（支持中文）。Get* 方法在资源确实不存在时返回 ErrNotFound（可用 errors.Is 判定），其余错误（传输/非 not-found 业务码/解码）原样返回
- * [POS]: 已知 appKey 时通过 ForApp 副本携带 X-Make-App-Key；出站请求固定携带 X-Make-Source: cli；internal/api 的核心，封装 Make Meta Service 的 HTTP 调用；requestContext 支持取消，旧 request 委托同一路径以保持兼容；新增可判别的 409 与删除状态响应错误类型
+ * [POS]: 已知 appKey 时通过 ForApp 副本携带 X-Make-App-Key；出站请求固定携带 X-Make-Source: cli；internal/api 的核心，封装 Make Meta Service 的 HTTP 调用；requestContext 支持取消，旧 request 委托同一路径以保持兼容；有界读取，Agent 隔离 appRole、调试正文与能力协商
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 
@@ -100,14 +100,16 @@ func writeStatusErr(code int, msg string, data json.RawMessage) error {
 
 // Client 封装 Make Meta Service 的 HTTP 调用
 type Client struct {
-	baseURL    string
-	token      string
-	httpClient *http.Client
-	debug      *debugSink // nil 即关闭
-	dryRun     bool
-	headers    map[string]string
-	appKey     string // 当前调用的应用身份，仅用于请求头
-	appRole    string // 非空即每请求带 ?appRole=，选中 App 对里的哪一半（prod / beta）
+	baseURL            string
+	token              string
+	httpClient         *http.Client
+	debug              *debugSink // nil 即关闭
+	dryRun             bool
+	headers            map[string]string
+	appKey             string // 当前调用的应用身份，仅用于请求头
+	appRole            string // 非空时非 Agent 请求带 ?appRole=，选中 App 对里的哪一半（prod / beta）
+	savedCredOrigin    string // 非空时限制已保存凭据只能发往该可信源
+	savedCredOriginErr error  // 可信源配置畸形时 fail-closed，拒绝发送已保存凭据
 }
 
 // Option 是 Client 的功能选项
@@ -135,11 +137,26 @@ func WithDryRun(on bool) Option {
 	return func(c *Client) { c.dryRun = on }
 }
 
-// WithAppRole 选定 App 对中操作哪一半：每个请求带上横切 query ?appRole=prod|beta（MetaAPIDesign.md），
+// WithAppRole 选定 App 对中操作哪一半：非 Agent 请求带上横切 query ?appRole=prod|beta（MetaAPIDesign.md），
 // body 里的 app key 始终是 prod key，服务端按角色定位实际资源（beta 即配对 app），CLI 不反查 pairAppKey。
 // 空串即不带，交服务端缺省。
 func WithAppRole(role string) Option {
 	return func(c *Client) { c.appRole = role }
+}
+
+// WithSavedCredentialOrigin 在复用 profile 保存的本地凭据且命令行/环境变量覆写服务端地址时，
+// 限制 Authorization 头仅发往可信源；可信源格式异常时 fail-closed 拒绝外发。
+func WithSavedCredentialOrigin(expectedURL string) Option {
+	return func(c *Client) {
+		origin, err := canonicalOrigin(expectedURL)
+		if err != nil {
+			c.savedCredOrigin = ""
+			c.savedCredOriginErr = fmt.Errorf("invalid trusted credential origin: %w", err)
+			return
+		}
+		c.savedCredOrigin = origin
+		c.savedCredOriginErr = nil
+	}
 }
 
 // New 创建新的 API 客户端，30s 超时
@@ -700,10 +717,18 @@ func (c *Client) requestContext(ctx context.Context, method, target, path string
 		[2]string{"Traceparent", traceparent},
 		[2]string{"X-Log-Id", logID},
 	)
-	if c.dryRun {
+	agent := strings.HasPrefix(path, "/agent/v1/")
+	pluginPackageEndpoint := path == "/agent/v1/plugin" || path == "/agent/v1/plugin/file"
+	if pluginPackageEndpoint {
+		headers = append(headers, [2]string{agentCapabilitiesHeader, PluginPackageV1})
+	}
+	if c.dryRun && !agent {
 		headers = append(headers, [2]string{"X-Dry-Run", "true"})
 	}
 	for k, v := range c.headers {
+		if agent && (strings.EqualFold(k, "X-Dry-Run") || strings.EqualFold(k, agentCapabilitiesHeader) || strings.EqualFold(k, "X-Make-Target")) {
+			continue
+		}
 		headers = append(headers, [2]string{k, v})
 	}
 	headers = append(headers, [2]string{"X-Make-Source", "cli"})
@@ -715,30 +740,57 @@ func (c *Client) requestContext(ctx context.Context, method, target, path string
 	if body != nil {
 		payload = bytes.NewReader(data)
 	}
-	fullURL := c.requestURL(path)
+	// 在构造 HTTP 请求前先校验基址，避免畸形或带敏感参数的基址触发 net/http 原始 URL 回显。
+	if err := ValidateServerURL(c.baseURL); err != nil {
+		return fmt.Errorf("请求失败: invalid server base URL: %w", err)
+	}
+	// Agent 以实际应用键定位，不继承 Meta 的 appRole 查询参数。
+	var fullURL string
+	if agent {
+		fullURL = c.baseURL + path
+	} else {
+		fullURL = c.requestURL(path)
+	}
 	req, err := http.NewRequestWithContext(ctx, method, fullURL, payload)
 	if err != nil {
-		return err
+		return fmt.Errorf("请求失败: %w", SanitizeTransportError(err))
+	}
+	if err := c.validateRequestURL(req.URL); err != nil {
+		return fmt.Errorf("请求失败: %w", err)
 	}
 	for _, h := range headers {
 		req.Header.Set(h[0], h[1])
 	}
-	if c.debug != nil {
-		c.debug.request(debugRequest{Method: method, URL: fullURL, Headers: headers, Body: data})
+	debug := c.debug.forRequest(agent)
+	if debug != nil {
+		debug.request(debugRequest{Method: method, URL: sanitizeURL(req.URL), Headers: headers, Body: data})
 	}
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doHTTP(req)
 	if err != nil {
 		return fmt.Errorf("请求失败: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	raw, err := io.ReadAll(resp.Body)
+	var raw []byte
+	if agent {
+		raw, err = readResponse(resp.Body)
+	} else {
+		raw, err = io.ReadAll(resp.Body)
+	}
 	if err != nil {
 		return fmt.Errorf("读取响应失败: %w", err)
 	}
-	if c.debug != nil {
-		c.debug.response(resp, raw)
+	if debug != nil {
+		debug.response(resp, raw)
+	}
+	if agent {
+		if err := checkAgentResponse(resp.StatusCode, raw, headers); err != nil {
+			return err
+		}
+		if receiver, ok := result.(interface{ setCapabilities([]string) }); ok {
+			receiver.setCapabilities(resp.Header.Values(agentCapabilitiesHeader))
+		}
 	}
 	// 鉴权失败是横切错误：轻量探针先读 code，命中鉴权码即抛 ErrAuthFailed 哨兵，
 	// 让 cmd 层统一翻译成 `makecli login` 引导，无需各方法各自识别。
@@ -748,6 +800,14 @@ func (c *Client) requestContext(ctx context.Context, method, target, path string
 	}
 	if json.Unmarshal(raw, &probe) == nil && probe.Code == authFailedCode {
 		return authFailedErr(probe.Code, probe.Message)
+	}
+	if agent {
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		if err := dec.Decode(result); err != nil {
+			return fmt.Errorf("无效的响应格式: %w", err)
+		}
+		return nil
 	}
 	if err := json.Unmarshal(raw, result); err != nil {
 		return fmt.Errorf("无效的响应格式: %w", err)

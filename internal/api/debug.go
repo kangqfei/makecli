@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 bytes、encoding/json、fmt、io、net/http、os、slices、strings、time，github.com/mattn/go-isatty
- * [OUTPUT]: 对外提供 DebugFormat 枚举（DebugText / DebugJSON）；包内提供 debugSink 类型（敏感调用隐藏正文和凭据头，变量列表清理密钥值）、
+ * [OUTPUT]: 对外提供 DebugFormat 枚举（DebugText / DebugJSON）；包内提供 debugSink 类型（始终隐藏凭据头，敏感调用隐藏正文，变量列表清理密钥值）、
  *           debugRequest 数据结构、newDebugSink 构造（stderr + TTY/NO_COLOR 判色）、humanBytes
  * [POS]: internal/api 的 --debug 渲染层。一份结构化数据、两种渲染：
  *        DebugText 是 curl -v 风格（→ 出站 / ← 入站摘要头按 HTTP 状态着色 + 两格缩进正文，curl 命令可直接复制）；
@@ -94,6 +94,16 @@ func newDebugSink(format DebugFormat) *debugSink {
 	}
 }
 
+// 每次调用隔离计时和待输出头，避免并发请求交叉污染。
+func (d *debugSink) forRequest(hideBody bool) *debugSink {
+	if d == nil {
+		return nil
+	}
+	copy := *d
+	copy.hideBody = hideBody || d.hideBody
+	return &copy
+}
+
 // paint 在启用颜色时包裹 ANSI 序列
 func (d *debugSink) paint(color, s string) string {
 	if !d.color || color == "" {
@@ -104,13 +114,14 @@ func (d *debugSink) paint(color, s string) string {
 
 // request 记录出站起点；文本模式立即渲染摘要头与 curl 命令，JSON 模式暂存等响应一起出
 func (d *debugSink) request(r debugRequest) {
+	r.URL = sanitizeDebugURL(r.URL)
 	if d.hideBody {
-		r.Body = []byte(redactedBody)
-		r.Headers = slices.Clone(r.Headers)
-		for i := range r.Headers {
-			if debugCredentialHeader(r.Headers[i][0]) {
-				r.Headers[i][1] = "[REDACTED]"
-			}
+		r.Body = debugSummary(len(r.Body))
+	}
+	r.Headers = slices.Clone(r.Headers)
+	for i := range r.Headers {
+		if debugCredentialHeader(r.Headers[i][0]) {
+			r.Headers[i][1] = "[REDACTED]"
 		}
 	}
 	d.start = time.Now()
@@ -133,7 +144,7 @@ func (d *debugSink) response(resp *http.Response, raw []byte) {
 	size := len(raw)
 	switch {
 	case d.hideBody:
-		raw = []byte(redactedBody)
+		raw = debugSummary(size)
 	case d.redactVariables:
 		raw = redactVariableList(raw)
 	}
@@ -221,7 +232,7 @@ func (d *debugSink) writeJSON(resp *http.Response, raw []byte, dur time.Duration
 	e.Response.Headers = make(map[string]string, len(resp.Header))
 	for k, v := range resp.Header {
 		name := strings.ToLower(k)
-		if d.hideBody && debugCredentialHeader(name) {
+		if debugCredentialHeader(name) {
 			e.Response.Headers[name] = "[REDACTED]"
 		} else {
 			e.Response.Headers[name] = strings.Join(v, ", ")
@@ -237,9 +248,11 @@ func (d *debugSink) writeJSON(resp *http.Response, raw []byte, dur time.Duration
 
 // ---------------------------------- 工具 ----------------------------------
 
+func debugSummary(size int) []byte { return fmt.Appendf(nil, `{"redacted":true,"bytes":%d}`, size) }
+
 func debugCredentialHeader(name string) bool {
 	switch strings.ToLower(name) {
-	case "authorization", "proxy-authorization", "cookie", "set-cookie":
+	case "authorization", "proxy-authorization", "cookie", "set-cookie", "x-console-user-token", "x-make-principal", "x-make-principal-signature":
 		return true
 	default:
 		return false
@@ -250,7 +263,11 @@ func debugCredentialHeader(name string) bool {
 func curlOf(r debugRequest) string {
 	parts := []string{fmt.Sprintf("curl -X %s '%s'", r.Method, r.URL)}
 	for _, h := range r.Headers {
-		parts = append(parts, fmt.Sprintf("-H '%s: %s'", h[0], h[1]))
+		value := h[1]
+		if debugCredentialHeader(h[0]) {
+			value = "[REDACTED]"
+		}
+		parts = append(parts, fmt.Sprintf("-H '%s: %s'", h[0], value))
 	}
 	for _, f := range r.Form {
 		parts = append(parts, fmt.Sprintf("-F '%s=%s'", f[0], f[1]))

@@ -65,7 +65,7 @@ func TestResourceAppKeyHeaders(t *testing.T) {
 			return appHeaderResult(c.CreateAgent(CreateAgentRequest{Key: "agent", AppKey: app}))
 		}},
 		{"get agent", func(c *Client) error { return appHeaderResult(c.GetAgent("agent", app)) }},
-		{"delete agent", func(c *Client) error { return c.DeleteAgent("agent", app) }},
+		{"delete agent", func(c *Client) error { return c.DeleteAgent("agent", app, "") }},
 		{"agent status", func(c *Client) error { return appHeaderResult(c.SetAgentStatus("agent", app, "enabled")) }},
 		{"promote", func(c *Client) error { return appHeaderResult(c.PromoteApp(app)) }},
 		{"promote status", func(c *Client) error { return appHeaderResult(c.GetPromoteStatus(app, "promote_1")) }},

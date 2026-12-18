@@ -106,7 +106,9 @@ func runConfigureVerify(output string) (*verifyResult, error) {
 		return nil, err
 	}
 	cp := cfg[Profile]
-	result.MetaServerURL = cp.MetaServerURL
+	if cp.MetaServerURL != "" {
+		result.MetaServerURL = api.SanitizeURLString(cp.MetaServerURL)
+	}
 	result.TenantID = cp.XTenantID
 	result.OperatorID = cp.OperatorID
 
@@ -147,6 +149,8 @@ func runConfigureVerify(output string) (*verifyResult, error) {
 		return nil, err
 	}
 	server := metaServerURL(cp, c)
+	expectedServer := firstNonEmpty(cp.MetaServerURL, c.MetaServerURL)
+	overridden := MetaServerURL != "" || os.Getenv(EnvMetaServerURL) != ""
 	headers := map[string]string{}
 	if result.TenantID != "" {
 		headers["X-Tenant-ID"] = result.TenantID
@@ -155,7 +159,7 @@ func runConfigureVerify(output string) (*verifyResult, error) {
 		headers["X-Operator-ID"] = result.OperatorID
 	}
 
-	client := api.New(withGateway(server), token, debugOption(), api.WithHeaders(headers))
+	client := buildProfileClient(server, expectedServer, token, source, overridden, headers)
 	_, _, err = client.ListApps(1, 1, "")
 	if err != nil {
 		result.Message = fmt.Sprintf("token invalid (%s)", err)

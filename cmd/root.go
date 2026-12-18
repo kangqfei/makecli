@@ -2,7 +2,7 @@
  * [INPUT]: 依赖 github.com/spf13/cobra、github.com/spf13/pflag、fmt、os、strings、internal/config（ContextNames/DefaultContext）、internal/notifier
  * [OUTPUT]: 对外提供 Execute 函数、rootCmd 根命令、全局变量 Profile / AccessToken / MetaServerURL / Context / DebugMode；包内 commandName 解析器（Execute 前解析顶级命令名喂给 notifier.Start）、installUsageTemplate（支持 Cobra 命令分组的 usageTemplate + 模板函数装配，根 help 尾附 skills 安装引导）
  * [POS]: cmd 模块的入口，挂载 version / configure / context / doctor / login / whoami / app / logs / entity / relation / record / event / apply / diff / update / skills / schema / integration / preflight 子命令；定义全局 --profile / --access-token / --meta-server-url / --context / --debug PersistentFlag；后端 URL 兜底交给 config.Context preset；错误呈现经 reportExecuteError 单一出口（SilenceErrors，见 errors.go）
- *        installGroupValidation 统一拒绝未知子命令，保留无参帮助及已有默认动作
+ *        installGroupValidation 统一拒绝未知子命令。apply/diff 的更新检查在本地清单安全检查后启动。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 
@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/qfeius/makecli/internal/config"
 	"github.com/qfeius/makecli/internal/notifier"
@@ -125,7 +126,16 @@ func Execute(version, buildDate string) error {
 	rootCmd.AddCommand(newDoctorCmd(version, buildDate))
 	rootCmd.AddCommand(newLoginCmd())
 	rootCmd.AddCommand(newWhoamiCmd())
-	rootCmd.AddCommand(newApplyCmd())
+	var n *notifier.Notifier
+	var notifyOnce sync.Once
+	startNotifier := func(name string) {
+		notifyOnce.Do(func() { n = notifier.Start(name) })
+	}
+	manifests := manifestOptions{afterValidation: startNotifier}
+	prevAgentAfter := agentAfterValidation
+	agentAfterValidation = startNotifier
+	defer func() { agentAfterValidation = prevAgentAfter }()
+	rootCmd.AddCommand(manifests.applyCmd())
 	rootCmd.AddCommand(newAppCmd())
 	rootCmd.AddCommand(newLogsCmd())
 	rootCmd.AddCommand(newEntityCmd())
@@ -134,17 +144,19 @@ func Execute(version, buildDate string) error {
 	rootCmd.AddCommand(newEventCmd())
 	rootCmd.AddCommand(newUpdateCmd())
 	rootCmd.AddCommand(newSkillsCmd())
-	rootCmd.AddCommand(newDiffCmd())
+	rootCmd.AddCommand(manifests.diffCmd())
 	rootCmd.AddCommand(newPreflightCmd())
 	rootCmd.AddCommand(newSchemaCmd())
 	rootCmd.AddCommand(newIntegrationCmd())
 	rootCmd.InitDefaultCompletionCmd(os.Args[1:]...)
 	installGroupValidation(rootCmd)
-	n := notifier.Start(commandName(rootCmd, os.Args[1:]))
+	if name := commandName(rootCmd, os.Args[1:]); name != "apply" && name != "diff" && name != "agent" {
+		startNotifier(name)
+	}
 	err := rootCmd.Execute()
 	reportExecuteError(os.Stderr, err)
 	// 对齐 gh：升级提示只在命令成功后、所有输出之后出现；失败时不提示，也不为后台刷新多等。
-	if err == nil {
+	if err == nil && n != nil {
 		n.Finish()
 	}
 	return err
