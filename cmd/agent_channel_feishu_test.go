@@ -6,10 +6,12 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/qfeius/makecli/internal/api"
 	"github.com/qfeius/makecli/internal/secureinput"
+	"github.com/qfeius/makecli/internal/skillcontent"
 )
 
 const (
@@ -210,7 +212,7 @@ func TestAgentChannelFeishuRegisterPollStateMachineAndSync(t *testing.T) {
 		t.Fatalf("resume failed: out=%s err=%v", resumeOut, err)
 	}
 
-	// 4. M-08: Existing binding blocks default create; --replace succeeds and populates replacingAppId; upgrade_scopes omits policy fields.
+	// 4. M-08 / Major #2 CLI half: Existing binding blocks default create; --replace inherits existing partial/continuous policies when omitted; upgrade_scopes omits policy fields.
 	_, err = runWave(t, func(w waveRequest) any {
 		if w.action != "GetResource" {
 			t.Fatalf("should fail before CreateResource on existing binding: %+v", w)
@@ -221,11 +223,12 @@ func TestAgentChannelFeishuRegisterPollStateMachineAndSync(t *testing.T) {
 		t.Fatalf("expected existing binding guard error, got: %v", err)
 	}
 
+	partialContinuousAgent := `{"key":"demo","appKey":"shop","name":"Demo","runtimeKey":"run","configVersion":{"id":"rev3","version":3},"plugins":[{"id":"f1","pluginKey":"channel_feishu","enabled":true,"config":{"appId":"cli_123","invocationMode":"message_requester","availabilityScope":{"mode":"partial","memberIds":["1001"],"departmentIds":["0"],"includeSubdepartments":true},"collectionPolicy":{"captureMode":"continuous"}},"bindingStatus":{"state":"active"}}]}`
 	var replaceReq map[string]any
 	_, err = runWave(t, func(w waveRequest) any {
 		switch w.path + "|" + w.action {
 		case "agent/v1/agent|GetResource":
-			return json.RawMessage(boundFeishuAgent)
+			return json.RawMessage(partialContinuousAgent)
 		case "agent/v1/feishu-registration|CreateResource":
 			replaceReq = w.body
 			return map[string]any{"sessionId": "sess_rep", "verificationUrl": "https://open.feishu.cn/qr/rep", "expiresIn": 300, "pollInterval": 2}
@@ -234,8 +237,11 @@ func TestAgentChannelFeishuRegisterPollStateMachineAndSync(t *testing.T) {
 			return nil
 		}
 	}, "channel", "feishu", "register", "demo", "--app", "shop", "--replace", "--no-wait", "--output", "json")
-	if err != nil || replaceReq["replacingAppId"] != "cli_123" {
-		t.Fatalf("expected replacingAppId=cli_123, got req=%+v err=%v", replaceReq, err)
+	if err != nil || replaceReq["replacingAppId"] != "cli_123" || replaceReq["receiveAllGroupMessages"] != true {
+		t.Fatalf("expected --replace to inherit partial/continuous policy, got req=%+v err=%v", replaceReq, err)
+	}
+	if repScope, _ := replaceReq["availabilityScope"].(map[string]any); repScope["mode"] != "partial" {
+		t.Fatalf("expected --replace to inherit partial availabilityScope, got %+v", repScope)
 	}
 
 	var upgradeReq map[string]any
@@ -279,7 +285,29 @@ func TestAgentChannelFeishuRegisterPollStateMachineAndSync(t *testing.T) {
 		})
 	}
 
-	// 6. m-04: Timeout and cancel preserve sessionId and map to ExitCode 124 / 130.
+	// 6. m-04 / T-06: Timeout, cancel, HTTP error, and pending_config next-step output.
+	t.Run("poll completed pending_config prints sync next-step", func(t *testing.T) {
+		out, err := runWave(t, func(w waveRequest) any {
+			return map[string]any{
+				"status": "completed", "appId": "cli_pc", "feishuPublishState": "pending_config",
+				"steps": []map[string]any{{"key": "config", "label": "配置回调", "status": "pending"}},
+			}
+		}, "channel", "feishu", "register", "demo", "--app", "shop", "--session-id", "freg_pc_1", "--output", "table")
+		if err != nil || !strings.Contains(out, "feishu sync demo") {
+			t.Fatalf("expected pending_config sync hint, got out=%s err=%v", out, err)
+		}
+	})
+
+	t.Run("poll transient HTTP error preserves sessionId in commandErrorContext", func(t *testing.T) {
+		_, err := runWave(t, func(w waveRequest) any {
+			return waveResponse(503, map[string]any{"reason": "service_unavailable"}, false)
+		}, "channel", "feishu", "register", "demo", "--app", "shop", "--session-id", "freg_http_503")
+		ctxErr := mergeCommandErrorContext(err)
+		if ctxErr == nil || ctxErr.SessionID != "freg_http_503" || !strings.Contains(ctxErr.RecoveryHint, "--session-id freg_http_503") {
+			t.Fatalf("expected structured sessionId recovery context on poll 503, got ctx=%+v err=%v", ctxErr, err)
+		}
+	})
+
 	t.Run("poll timeout preserves sessionId and exits 124", func(t *testing.T) {
 		feishuSleepFunc = func(_ context.Context, _ time.Duration) error { return context.DeadlineExceeded }
 		defer func() { feishuSleepFunc = func(_ context.Context, _ time.Duration) error { return nil } }()
@@ -502,6 +530,39 @@ func TestAgentChannelFeishuCredentialBoundAndManualBindMatrix(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "malformed channel_feishu binding") {
 			t.Fatalf("expected malformed binding error, got: %v", err)
 		}
+
+		// 3h. Major #4: Whitespace-only values on Feishu required / RequireAny fields return retryable ValidationError without writing.
+		runSecureInputFunc = func(ctx context.Context, _ secureinput.SessionSpec, _ secureinput.SessionReady, onSubmit secureinput.SubmitHandler) (secureinput.SubmitResult, error) {
+			return onSubmit(ctx, map[string]string{
+				"appSecret":         "   ",
+				"encryptKey":        "enc-ok",
+				"verificationToken": "vt-ok",
+			})
+		}
+		_, err = runWave(t, func(w waveRequest) any {
+			if w.action != "GetResource" {
+				t.Fatalf("whitespace-only required field must not send PatchBinding: %+v", w)
+			}
+			return json.RawMessage(unboundFeishuAgent)
+		}, "channel", "feishu", "credential", "demo", "--app", "shop", "--app-id", "cli_ws", "--no-open-browser")
+		var valErr *secureinput.ValidationError
+		if !errors.As(err, &valErr) {
+			t.Fatalf("expected retryable ValidationError for whitespace-only required field, got: %v", err)
+		}
+
+		// Whitespace-only on existing binding credential update must also return retryable ValidationError.
+		runSecureInputFunc = func(ctx context.Context, _ secureinput.SessionSpec, _ secureinput.SessionReady, onSubmit secureinput.SubmitHandler) (secureinput.SubmitResult, error) {
+			return onSubmit(ctx, map[string]string{"appSecret": "   \t  "})
+		}
+		_, err = runWave(t, func(w waveRequest) any {
+			if w.action != "GetResource" {
+				t.Fatalf("whitespace-only update must not send UpdateFeishuCredentials: %+v", w)
+			}
+			return json.RawMessage(boundFeishuAgent)
+		}, "channel", "feishu", "credential", "demo", "--app", "shop", "--no-open-browser")
+		if !errors.As(err, &valErr) {
+			t.Fatalf("expected retryable ValidationError for whitespace-only bound update, got: %v", err)
+		}
 	})
 }
 
@@ -550,19 +611,54 @@ func TestAgentChannelFeishuValidationOffline(t *testing.T) {
 	}
 }
 
-// TestAgentManagementGuideExecutableExamples (T-10) parses and executes the new Feishu & Vault CLI examples
-// from internal/skillcontent/agent-management.md through the real Cobra command tree.
+// splitShellExample splits a simple documented CLI example line (handling double-quoted tokens and $REV/$ID placeholders).
+func splitShellExample(line string) []string {
+	var args []string
+	var cur strings.Builder
+	inQuote := false
+	for _, r := range line {
+		switch {
+		case r == '"':
+			inQuote = !inQuote
+		case r == ' ' && !inQuote:
+			if cur.Len() > 0 {
+				args = append(args, cur.String())
+				cur.Reset()
+			}
+		default:
+			cur.WriteRune(r)
+		}
+	}
+	if cur.Len() > 0 {
+		args = append(args, cur.String())
+	}
+	for i := range args {
+		switch args[i] {
+		case "$REV":
+			args[i] = "rev1"
+		case "$ID":
+			args[i] = "f1"
+		}
+	}
+	return args
+}
+
+// TestAgentManagementGuideExecutableExamples (T-10) extracts EVERY Feishu & Vault CLI example directly from
+// internal/skillcontent/agent-management.md and executes each one through the real Cobra command tree.
 func TestAgentManagementGuideExecutableExamples(t *testing.T) {
 	origRun := runSecureInputFunc
 	origSleep := feishuSleepFunc
 	origBrowser := openBrowserFunc
+	origConfirm := confirmVaultDeleteFunc
 	defer func() {
 		runSecureInputFunc = origRun
 		feishuSleepFunc = origSleep
 		openBrowserFunc = origBrowser
+		confirmVaultDeleteFunc = origConfirm
 	}()
 	feishuSleepFunc = func(_ context.Context, _ time.Duration) error { return nil }
 	openBrowserFunc = func(string) error { return nil }
+	confirmVaultDeleteFunc = func(_, _ string) error { return nil }
 	runSecureInputFunc = func(ctx context.Context, spec secureinput.SessionSpec, _ secureinput.SessionReady, onSubmit secureinput.SubmitHandler) (secureinput.SubmitResult, error) {
 		vals := map[string]string{}
 		for _, f := range spec.Fields {
@@ -571,26 +667,38 @@ func TestAgentManagementGuideExecutableExamples(t *testing.T) {
 		return onSubmit(ctx, vals)
 	}
 
-	connID := "vc2_0123456789abcdef0123456789abcdef"
-	examples := [][]string{
-		{"vault", "list", "--app", "shop_beta_", "--category", "shared"},
-		{"vault", "get", connID, "--app", "shop_beta_"},
-		{"vault", "create", "--app", "shop_beta_", "--name", "GitLab", "--target", "https://git.qtech.cn", "--kind", "secret"},
-		{"vault", "create", "--app", "shop_beta_", "--name", "业务账号", "--target", "https://erp.internal", "--kind", "account_password", "--category", "shared"},
-		{"vault", "replace", connID, "--app", "shop_beta_", "--version", "1"},
-		{"vault", "delete", connID, "--app", "shop_beta_", "--yes"},
-		{"vault", "my-auth", "list"},
-		{"vault", "my-auth", "revoke", connID, "--yes"},
-		{"channel", "feishu", "register", "assistant", "--app", "shop_beta_", "--bot-name", "客服助手", "--availability", "all", "--capture-mode", "trigger_only"},
-		{"channel", "feishu", "register", "assistant", "--app", "shop_beta_", "--availability", "partial", "--department-ids", "0", "--include-subdepartments", "--capture-mode", "continuous"},
-		{"channel", "feishu", "sync", "assistant", "--app", "shop_beta_"},
-		{"channel", "feishu", "config", "assistant", "--app", "shop_beta_", "--capture-mode", "continuous", "--dry-run"},
-		{"channel", "feishu", "credential", "assistant", "--app", "shop_beta_"},
+	r, err := skillcontent.Read(fstest.MapFS{"makecli/SKILL.md": {Data: []byte("# makecli")}}, "makecli/references/agent-management.md")
+	if err != nil {
+		t.Fatalf("read embedded agent-management.md: %v", err)
+	}
+	var examples [][]string
+	for _, line := range strings.Split(string(r.Content), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "makecli agent channel ") && !strings.HasPrefix(line, "makecli agent vault ") {
+			continue
+		}
+		tokens := splitShellExample(line)
+		if len(tokens) < 3 {
+			continue
+		}
+		// Drop leading "makecli agent" and inject "--app shop_beta_" for commands that take --app (all except my-auth).
+		cmdArgs := append([]string{}, tokens[2:]...)
+		if cmdArgs[0] != "vault" || len(cmdArgs) < 2 || cmdArgs[1] != "my-auth" {
+			cmdArgs = append(cmdArgs, "--app", "shop_beta_")
+		}
+		examples = append(examples, cmdArgs)
+	}
+	if len(examples) < 20 {
+		t.Fatalf("expected at least 20 channel/vault examples in agent-management.md, extracted %d", len(examples))
 	}
 
-	for _, args := range examples {
-		t.Run(strings.Join(args[:3], "_"), func(t *testing.T) {
-			isRegister := len(args) >= 3 && args[1] == "feishu" && args[2] == "register"
+	connID := "vc2_0123456789abcdef0123456789abcdef"
+	for idx, args := range examples {
+		name := strings.Join(args[:min(len(args), 3)], "_")
+		t.Run(name, func(t *testing.T) {
+			joined := strings.Join(args, " ")
+			isFreshCreate := strings.Contains(joined, "feishu register") && !strings.Contains(joined, "--replace") && !strings.Contains(joined, "upgrade_scopes")
+			isManualBind := strings.Contains(joined, "feishu credential") && strings.Contains(joined, "--app-id")
 			_, err := runWave(t, func(w waveRequest) any {
 				switch w.path + "|" + w.action {
 				case "meta/v1/app|GetResource":
@@ -606,12 +714,18 @@ func TestAgentManagementGuideExecutableExamples(t *testing.T) {
 				case "secret/v1/vault|Vault.DeleteCredential", "secret/v1/vault|Vault.RevokeMyAuthorization":
 					return map[string]any{}
 				case "agent/v1/agent|GetResource":
-					if isRegister {
+					if isFreshCreate || isManualBind {
 						return json.RawMessage(`{"key":"assistant","appKey":"shop_beta_","name":"Assistant","runtimeKey":"run","configVersion":{"id":"rev1","version":1},"plugins":[]}`)
 					}
-					return json.RawMessage(`{"key":"assistant","appKey":"shop_beta_","name":"Assistant","runtimeKey":"run","configVersion":{"id":"rev1","version":1},"plugins":[{"id":"f1","pluginKey":"channel_feishu","enabled":true,"config":{"appId":"cli_123","invocationMode":"message_requester","availabilityScope":{"mode":"all","memberIds":[],"departmentIds":[],"includeSubdepartments":false},"collectionPolicy":{"captureMode":"trigger_only"}},"bindingStatus":{"state":"active"}}]}`)
+					existingApp := "cli_xxx"
+					if strings.Contains(joined, "--replacing-app-id cli_old123") {
+						existingApp = "cli_old123"
+					}
+					return json.RawMessage(`{"key":"assistant","appKey":"shop_beta_","name":"Assistant","runtimeKey":"run","configVersion":{"id":"rev1","version":1},"plugins":[{"id":"w1","pluginKey":"channel_webchat","enabled":true,"config":{},"bindingStatus":{"state":"active","deploymentReady":true}},{"id":"f1","pluginKey":"channel_feishu","enabled":true,"config":{"appId":"` + existingApp + `","invocationMode":"message_requester","availabilityScope":{"mode":"all","memberIds":[],"departmentIds":[],"includeSubdepartments":false},"collectionPolicy":{"captureMode":"trigger_only"}},"bindingStatus":{"state":"active"}}]}`)
+				case "agent/v1/agent/plugin-binding|GetResource", "agent/v1/agent/plugin-binding|StatusResource":
+					return json.RawMessage(`{"id":"f1","pluginKey":"channel_feishu","enabled":true,"config":{},"bindingStatus":{"state":"active"}}`)
 				case "agent/v1/agent/plugin-binding|UpdateResource":
-					return json.RawMessage(`{"key":"assistant","appKey":"shop_beta_","name":"Assistant","runtimeKey":"run","configVersion":{"id":"rev2","version":2},"plugins":[{"id":"f1","pluginKey":"channel_feishu","enabled":true,"config":{"appId":"cli_123","invocationMode":"message_requester","availabilityScope":{"mode":"all","memberIds":[],"departmentIds":[],"includeSubdepartments":false},"collectionPolicy":{"captureMode":"continuous"}},"bindingStatus":{"state":"active"}}]}`)
+					return json.RawMessage(`{"key":"assistant","appKey":"shop_beta_","name":"Assistant","runtimeKey":"run","configVersion":{"id":"rev2","version":2},"plugins":[{"id":"w1","pluginKey":"channel_webchat","enabled":true,"config":{},"bindingStatus":{"state":"active","deploymentReady":true}},{"id":"f1","pluginKey":"channel_feishu","enabled":true,"config":{"appId":"cli_xxx","invocationMode":"message_requester","availabilityScope":{"mode":"all","memberIds":[],"departmentIds":[],"includeSubdepartments":false},"collectionPolicy":{"captureMode":"continuous"}},"bindingStatus":{"state":"active"}}]}`)
 				case "agent/v1/feishu-registration|CreateResource":
 					return map[string]any{"sessionId": "freg_ex", "verificationUrl": "https://open.feishu.cn/qr/ex", "expiresIn": 300, "pollInterval": 1}
 				case "agent/v1/feishu-registration|StatusResource":
@@ -625,7 +739,7 @@ func TestAgentManagementGuideExecutableExamples(t *testing.T) {
 				}
 			}, args...)
 			if err != nil {
-				t.Fatalf("guide example %v failed: %v", args, err)
+				t.Fatalf("guide example #%d (%v) failed: %v", idx+1, args, err)
 			}
 		})
 	}

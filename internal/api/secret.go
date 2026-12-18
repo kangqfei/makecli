@@ -9,6 +9,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 )
 
@@ -55,4 +56,72 @@ func redactSecretError(err error, value *string) error {
 	message := strings.ReplaceAll(err.Error(), string(encoded[1:len(encoded)-1]), "[REDACTED]")
 	message = strings.ReplaceAll(message, *value, "[REDACTED]")
 	return &redactedSecretError{cause: err, message: message}
+}
+
+func redactSecretsInString(s string, values []string) string {
+	out := s
+	for _, val := range values {
+		if val == "" {
+			continue
+		}
+		encoded, _ := json.Marshal(val)
+		out = strings.ReplaceAll(out, string(encoded[1:len(encoded)-1]), "[REDACTED]")
+		out = strings.ReplaceAll(out, val, "[REDACTED]")
+	}
+	return out
+}
+
+func redactSecretsInAny(v any, values []string) any {
+	switch x := v.(type) {
+	case string:
+		return redactSecretsInString(x, values)
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = redactSecretsInAny(item, values)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, item := range x {
+			out[k] = redactSecretsInAny(item, values)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+// redactAgentSecretError 对携带敏感凭据的 Agent API 错误执行结构化脱敏：
+// 若错误链中含 *AgentError，复制并清理 Message 与 Data 全部字符串字段，确保文本与 --output json 出口均不回显明文。
+func redactAgentSecretError(err error, values ...string) error {
+	if err == nil {
+		return nil
+	}
+	var nonEmpty []string
+	for _, v := range values {
+		if v != "" {
+			nonEmpty = append(nonEmpty, v)
+		}
+	}
+	if len(nonEmpty) == 0 {
+		return err
+	}
+	var ae *AgentError
+	if errors.As(err, &ae) {
+		sanitized := *ae
+		sanitized.Message = redactSecretsInString(ae.Message, nonEmpty)
+		sanitized.Data.Reason = redactSecretsInString(ae.Data.Reason, nonEmpty)
+		sanitized.Data.CurrentRevision = redactSecretsInString(ae.Data.CurrentRevision, nonEmpty)
+		sanitized.Data.RequestID = redactSecretsInString(ae.Data.RequestID, nonEmpty)
+		if ae.Data.Details != nil {
+			sanitized.Data.Details = redactSecretsInAny(ae.Data.Details, nonEmpty)
+		}
+		return &sanitized
+	}
+	for i := range nonEmpty {
+		v := nonEmpty[i]
+		err = redactSecretError(err, &v)
+	}
+	return err
 }

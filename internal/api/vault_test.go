@@ -251,6 +251,38 @@ func TestVaultClientErrorMatrixAndEmptyDataGuard(t *testing.T) {
 			tc.checkError(t, err)
 		})
 	}
+
+	// Empty {} without items must fail for list & my-auth list (m-12), and replace missing version must fail (T-02).
+	t.Run("list rejects empty object without items", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"code":200,"msg":"ok","data":{}}`))
+		}))
+		defer srv.Close()
+		c := New(srv.URL, "tok")
+		if _, err := c.ListVaultCredentials(context.Background(), VaultListRequest{VaultScope: scope, Category: VaultCategoryShared}); err == nil || !strings.Contains(err.Error(), "缺少 items") {
+			t.Fatalf("ListVaultCredentials expected missing items error, got %v", err)
+		}
+		if _, err := c.ListMyVaultAuthorizations(context.Background(), "", nil, ""); err == nil || !strings.Contains(err.Error(), "缺少 items") {
+			t.Fatalf("ListMyVaultAuthorizations expected missing items error, got %v", err)
+		}
+	})
+
+	t.Run("replace rejects receipt missing version field", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"code":200,"msg":"ok","data":{"connectionId":"` + connID + `","category":"shared"}}`))
+		}))
+		defer srv.Close()
+		c := New(srv.URL, "tok")
+		v := "secret-val"
+		if _, err := c.ReplaceVaultCredential(context.Background(), VaultReplaceRequest{
+			VaultScope: scope, Category: VaultCategoryShared, ConnectionID: connID, Version: 1,
+			Credential: &VaultCredentialInput{Value: &v},
+		}); err == nil || !strings.Contains(err.Error(), "版本号未递增") {
+			t.Fatalf("expected missing version error, got %v", err)
+		}
+	})
 }
 
 func TestPatchBindingContextCancellationAndRedaction(t *testing.T) {
@@ -271,8 +303,9 @@ func TestPatchBindingContextCancellationAndRedaction(t *testing.T) {
 		BindingMutation: BindingMutation{BindingTarget: BindingTarget{AppKey: "shop", AgentKey: "demo", PluginKey: "channel_feishu"}},
 		Config:          &cfg,
 	})
-	if err == nil || strings.Contains(err.Error(), "canary-bind-secret-999") {
-		t.Fatalf("expected redacted PatchBindingContext error, got: %v", err)
+	var ae *AgentError
+	if !errors.As(err, &ae) || strings.Contains(err.Error(), "canary-bind-secret-999") || strings.Contains(ae.Message, "canary-bind-secret-999") {
+		t.Fatalf("expected redacted structured AgentError from PatchBindingContext, got err=%v ae=%+v", err, ae)
 	}
 
 	// Cancelled context fails promptly without hanging.

@@ -232,8 +232,12 @@ func Run(ctx context.Context, spec SessionSpec, onReady SessionReady, onSubmit S
 			time.Sleep(gracefulCloseDelay)
 			return out.result, nil
 		}
-		if (errors.Is(out.err, context.Canceled) || errors.Is(out.err, context.DeadlineExceeded)) && runCtx.Err() != nil {
-			return SubmitResult{}, fmt.Errorf("%w: %w", ErrSubmitOutcomeUnknown, sessionTerminateErr(ctx, runCtx))
+		if isAmbiguousSubmitError(out.err) && !errors.Is(out.err, ErrSubmitOutcomeUnknown) {
+			cause := out.err
+			if runCtx.Err() != nil {
+				cause = sessionTerminateErr(ctx, runCtx)
+			}
+			return SubmitResult{}, fmt.Errorf("%w: %w", ErrSubmitOutcomeUnknown, cause)
 		}
 		time.Sleep(gracefulCloseDelay)
 		return out.result, out.err
@@ -263,7 +267,13 @@ func Run(ctx context.Context, spec SessionSpec, onReady SessionReady, onSubmit S
 				time.Sleep(gracefulCloseDelay)
 				return out.result, nil
 			}
-			if errors.Is(out.err, context.Canceled) || errors.Is(out.err, context.DeadlineExceeded) {
+			if errors.Is(out.err, ErrSubmitOutcomeUnknown) {
+				if errors.Is(out.err, termErr) {
+					return SubmitResult{}, out.err
+				}
+				return SubmitResult{}, fmt.Errorf("%w: %w", out.err, termErr)
+			}
+			if isAmbiguousSubmitError(out.err) {
 				return SubmitResult{}, fmt.Errorf("%w: %w", ErrSubmitOutcomeUnknown, termErr)
 			}
 			return SubmitResult{}, out.err
@@ -271,6 +281,18 @@ func Run(ctx context.Context, spec SessionSpec, onReady SessionReady, onSubmit S
 			return SubmitResult{}, fmt.Errorf("%w: %w", ErrSubmitOutcomeUnknown, termErr)
 		}
 	}
+}
+
+func isAmbiguousSubmitError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 func sessionTerminateErr(parentCtx, runCtx context.Context) error {
@@ -442,15 +464,16 @@ func (s *session) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.runCtx.Err() != nil {
-		clearStringMap(values)
-		s.mu.Lock()
-		s.state = stateFailed
+	s.mu.Lock()
+	if s.runCtx.Err() != nil || s.state != stateSubmitting {
+		if s.state == stateSubmitting {
+			s.state = stateFailed
+		}
 		s.mu.Unlock()
+		clearStringMap(values)
 		writeJSONError(w, http.StatusGone, "session_expired", "本次安全录入会话已超时或被中断，未向服务端发送凭据。")
 		return
 	}
-	s.mu.Lock()
 	s.submitStarted = true
 	s.mu.Unlock()
 
@@ -465,6 +488,15 @@ func (s *session) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.state = stateFailed
 		s.mu.Unlock()
+		if isAmbiguousSubmitError(err) {
+			outErr := err
+			if !errors.Is(outErr, ErrSubmitOutcomeUnknown) {
+				outErr = fmt.Errorf("%w: %w", ErrSubmitOutcomeUnknown, err)
+			}
+			writeJSONError(w, http.StatusGatewayTimeout, "submit_outcome_unknown", "提交过程中连接中断或超时，远端是否已写入未知，请返回终端核对当前状态。")
+			s.finish(outcome{err: outErr})
+			return
+		}
 		if s.runCtx.Err() != nil {
 			writeJSONError(w, http.StatusGone, "session_closed", "会话已超时或被中断，请返回终端核对最终状态。")
 		} else {

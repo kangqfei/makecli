@@ -331,6 +331,15 @@ func postJSON(t *testing.T, endpoint, origin, csrf, body string) (int, map[strin
 	return resp.StatusCode, decoded, nil
 }
 
+func waitSignal(t *testing.T, ch <-chan struct{}, desc string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for %s", desc)
+	}
+}
+
 func TestRunConcurrentDoubleSubmitAndCancelDuringSubmit(t *testing.T) {
 	var handlerCalls atomic.Int32
 	entered := make(chan struct{})
@@ -360,7 +369,7 @@ func TestRunConcurrentDoubleSubmitAndCancelDuringSubmit(t *testing.T) {
 		}
 	}()
 
-	<-entered
+	waitSignal(t, entered, "onSubmit entry")
 	// Second concurrent submit must receive 409 submit_in_progress without invoking handler.
 	var err error
 	status2, _, err = postJSON(t, info.URL+"/submit", origin, csrf, `{"values":{"value":"second"}}`)
@@ -415,7 +424,7 @@ func TestRunInFlightCancelAndTimeoutPropagateBaseContext(t *testing.T) {
 		go func() {
 			_, _, _ = postJSON(t, info.URL+"/submit", origin, csrf, `{"values":{"value":"inflight"}}`)
 		}()
-		<-entered
+		waitSignal(t, entered, "onSubmit entry")
 		cancel()
 
 		out := <-doneCh
@@ -440,7 +449,7 @@ func TestRunInFlightCancelAndTimeoutPropagateBaseContext(t *testing.T) {
 		go func() {
 			_, _, _ = postJSON(t, info.URL+"/submit", origin, csrf, `{"values":{"value":"inflight-timeout"}}`)
 		}()
-		<-entered
+		waitSignal(t, entered, "onSubmit entry")
 
 		out := <-doneCh
 		if !errors.Is(out.err, ErrSubmitOutcomeUnknown) || !errors.Is(out.err, ErrTimedOut) {
@@ -463,12 +472,81 @@ func TestRunInFlightCancelAndTimeoutPropagateBaseContext(t *testing.T) {
 		go func() {
 			_, _, _ = postJSON(t, info.URL+"/submit", origin, csrf, `{"values":{"value":"committed"}}`)
 		}()
-		<-entered
+		waitSignal(t, entered, "onSubmit entry")
 		cancel()
 
 		out := <-doneCh
 		if out.err != nil || out.result.Title != "already-committed" {
 			t.Fatalf("expected committed success preserved, got: %+v", out)
+		}
+	})
+
+	t.Run("independent remote HTTP timeout while session is still open maps to ErrSubmitOutcomeUnknown", func(t *testing.T) {
+		info, doneCh := startTestSession(t, context.Background(), baseTestSpec(), func(_ context.Context, _ map[string]string) (SubmitResult, error) {
+			return SubmitResult{}, context.DeadlineExceeded
+		})
+		_, _, csrf := fetchFormAndCSRF(t, info.URL)
+		u, _ := url.Parse(info.URL)
+		origin := "http://" + u.Host
+
+		status, data, err := postJSON(t, info.URL+"/submit", origin, csrf, `{"values":{"value":"slow-remote"}}`)
+		if err != nil || status != http.StatusGatewayTimeout || data["code"] != "submit_outcome_unknown" {
+			t.Fatalf("expected 504 submit_outcome_unknown, got status=%d data=%+v err=%v", status, data, err)
+		}
+		out := <-doneCh
+		if !errors.Is(out.err, ErrSubmitOutcomeUnknown) {
+			t.Fatalf("expected ErrSubmitOutcomeUnknown, got: %v", out.err)
+		}
+	})
+
+	t.Run("browser disconnect while submitting maps to ErrSubmitOutcomeUnknown", func(t *testing.T) {
+		entered := make(chan struct{})
+		info, doneCh := startTestSession(t, context.Background(), baseTestSpec(), func(submitCtx context.Context, _ map[string]string) (SubmitResult, error) {
+			close(entered)
+			<-submitCtx.Done()
+			return SubmitResult{}, submitCtx.Err()
+		})
+		_, _, csrf := fetchFormAndCSRF(t, info.URL)
+		u, _ := url.Parse(info.URL)
+		origin := "http://" + u.Host
+
+		reqCtx, reqCancel := context.WithCancel(context.Background())
+		req, _ := http.NewRequestWithContext(reqCtx, http.MethodPost, info.URL+"/submit", strings.NewReader(`{"values":{"value":"disconnect"}}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", origin)
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("X-CSRF-Token", csrf)
+		go func() {
+			resp, err := http.DefaultClient.Do(req)
+			if err == nil {
+				_ = resp.Body.Close()
+			}
+		}()
+		waitSignal(t, entered, "onSubmit entry")
+		reqCancel()
+
+		out := <-doneCh
+		if !errors.Is(out.err, ErrSubmitOutcomeUnknown) {
+			t.Fatalf("expected ErrSubmitOutcomeUnknown on browser disconnect, got: %v", out.err)
+		}
+	})
+
+	t.Run("definite business error does not wrap ErrSubmitOutcomeUnknown", func(t *testing.T) {
+		bizErr := errors.New("409 version conflict")
+		info, doneCh := startTestSession(t, context.Background(), baseTestSpec(), func(_ context.Context, _ map[string]string) (SubmitResult, error) {
+			return SubmitResult{}, bizErr
+		})
+		_, _, csrf := fetchFormAndCSRF(t, info.URL)
+		u, _ := url.Parse(info.URL)
+		origin := "http://" + u.Host
+
+		status, data, err := postJSON(t, info.URL+"/submit", origin, csrf, `{"values":{"value":"conflict"}}`)
+		if err != nil || status != http.StatusBadRequest || data["code"] != "submit_failed" {
+			t.Fatalf("expected 400 submit_failed, got status=%d data=%+v err=%v", status, data, err)
+		}
+		out := <-doneCh
+		if !errors.Is(out.err, bizErr) || errors.Is(out.err, ErrSubmitOutcomeUnknown) {
+			t.Fatalf("expected plain bizErr without ErrSubmitOutcomeUnknown, got: %v", out.err)
 		}
 	})
 }

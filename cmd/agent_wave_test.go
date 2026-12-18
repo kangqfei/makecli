@@ -45,18 +45,21 @@ func runWaveWithStdin(t *testing.T, stdin io.Reader, reply func(waveRequest) any
 		w := waveRequest{path: strings.TrimPrefix(r.URL.Path, "/api/make/"), action: strings.TrimPrefix(r.Header.Get("X-Make-Target"), "MakeService.")}
 		rawBytes, err := io.ReadAll(r.Body)
 		if err != nil {
-			t.Fatal(err)
+			return nil, fmt.Errorf("read wave request body: %w", err)
 		}
 		w.raw = string(rawBytes)
 		if err := json.Unmarshal(rawBytes, &w.body); err != nil {
-			t.Fatal(err)
+			return nil, fmt.Errorf("decode wave request body: %w", err)
 		}
 		if r.Header.Get("X-Dry-Run") != "" || r.Method != "POST" {
-			t.Fatal("wrong protocol")
+			return nil, fmt.Errorf("wrong protocol: method=%s dryRun=%q", r.Method, r.Header.Get("X-Dry-Run"))
 		}
 		data := reply(w)
 		if resp, ok := data.(*http.Response); ok {
 			return resp, nil
+		}
+		if errVal, ok := data.(error); ok {
+			return nil, errVal
 		}
 		return waveResponse(200, data, true), nil
 	})

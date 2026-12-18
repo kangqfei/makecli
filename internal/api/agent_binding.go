@@ -50,10 +50,14 @@ func (c *Client) PatchBinding(p BindingPatch) (*Agent, error) {
 func (c *Client) PatchBindingContext(ctx context.Context, p BindingPatch) (*Agent, error) {
 	a, err := c.mutateBindingContext(ctx, p.BindingTarget, "UpdateResource", p)
 	if err != nil && p.Config != nil {
+		var secrets []string
 		for _, secretKey := range []string{"appSecret", "encryptKey", "verificationToken", "agentToken"} {
 			if raw, ok := (*p.Config)[secretKey].(string); ok && raw != "" {
-				err = redactSecretError(err, &raw)
+				secrets = append(secrets, raw)
 			}
+		}
+		if len(secrets) > 0 {
+			err = redactAgentSecretError(err, secrets...)
 		}
 	}
 	return a, err

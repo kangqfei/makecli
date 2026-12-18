@@ -29,6 +29,8 @@ type commandErrorContext struct {
 	Stage          string
 	ResourceKey    string
 	RequestID      string
+	SessionID      string
+	RecoveryHint   string
 	PluginKey      string
 	Version        int
 	ManifestDigest string
@@ -69,6 +71,12 @@ func mergeCommandErrorContext(err error) *commandErrorContext {
 		if merged.RequestID == "" {
 			merged.RequestID = ctx.RequestID
 		}
+		if merged.SessionID == "" {
+			merged.SessionID = ctx.SessionID
+		}
+		if merged.RecoveryHint == "" {
+			merged.RecoveryHint = ctx.RecoveryHint
+		}
 		if merged.PluginKey == "" {
 			merged.PluginKey = ctx.PluginKey
 		}
@@ -96,6 +104,8 @@ type jsonAgentError struct {
 	Stage          string `json:"stage,omitempty"`
 	ResourceKey    string `json:"resourceKey,omitempty"`
 	RequestID      string `json:"requestId,omitempty"`
+	SessionID      string `json:"sessionId,omitempty"`
+	RecoveryHint   string `json:"recoveryHint,omitempty"`
 	PluginKey      string `json:"pluginKey,omitempty"`
 	Version        int    `json:"version,omitempty"`
 	ManifestDigest string `json:"manifestDigest,omitempty"`
@@ -134,6 +144,8 @@ func reportExecuteError(w io.Writer, err error) {
 			if ctxErr.RequestID != "" {
 				out.RequestID = ctxErr.RequestID
 			}
+			out.SessionID = ctxErr.SessionID
+			out.RecoveryHint = ctxErr.RecoveryHint
 			out.PluginKey = ctxErr.PluginKey
 			out.Version = ctxErr.Version
 			out.ManifestDigest = ctxErr.ManifestDigest
@@ -159,6 +171,8 @@ func reportExecuteError(w io.Writer, err error) {
 			Stage:          ctxErr.Stage,
 			ResourceKey:    ctxErr.ResourceKey,
 			RequestID:      ctxErr.RequestID,
+			SessionID:      ctxErr.SessionID,
+			RecoveryHint:   ctxErr.RecoveryHint,
 			PluginKey:      ctxErr.PluginKey,
 			Version:        ctxErr.Version,
 			ManifestDigest: ctxErr.ManifestDigest,

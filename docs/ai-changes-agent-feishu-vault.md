@@ -32,6 +32,11 @@
   - `feishu credential` 打开表单前一次性解析首次手动绑定 vs 已有绑定更新：首次启用按后端 `Complete()` 动态标记必填项（`appSecret` / `encryptKey` / `verificationToken`，`fixed_agent_member` 另含 `agentToken`）并前置 `guardRevision`；已有绑定拒绝混传 `--app-id` 或策略参数，存量缺省 `invocationMode` 对齐后端回退 `fixed_agent_member`；表单字段与参数长度严格对齐 OpenAPI（`botName` 120、`botDesc` 300、密钥 512、`agentToken` 2048，成员/部门 ID 严格 `int64`）。
   - `feishu config` 仅改 `--enabled` 时省略 `config` 字段，`--dry-run` 返回脱敏非敏感策略投影（`feishuConfigReport`）。
   - 新增离线 OpenAPI 快照 [console.feishu.openapi.json](file:///Users/edy/Documents/Make/makecli/internal/api/testdata/console.feishu.openapi.json) 与 `TestFeishuContractSchemas` 离线 Schema 校验（备注：后端 `/feishu-registration*` 当前声明 `x-make-audience: console`，待后端正式同步放开 CLI 受众后升级入公共契约套件）。
+- **二轮复审收口加固**：
+  - 飞书凭据与单绑定错误脱敏升级为 `redactAgentSecretError`（克隆并递归脱敏 `*api.AgentError` 的 `Message` 与 `Data`），保证普通文本与 `--output json` 出口均零明文泄露。
+  - `internal/secureinput/session.go` 将提交前上下文检查与 `submitStarted` 合并在同一状态锁内，并将独立远端超时、连接断开（EOF/timeout/canceled）统一归类为 `ErrSubmitOutcomeUnknown`（HTTP `504 submit_outcome_unknown`），避免把结果未知的在途中断误报为普通失败；`page.go` 将“提交中”与“已关闭”UI 状态分离，提交中禁用动态辅助/显隐按钮，终态/超时隐藏加载动画。
+  - 飞书安全输入回调按 `TrimSpace` 规范化值执行必填与 `RequireAny` 校验（纯空白返回可重试 `ValidationError`，保留保险箱对原始空格的支持）；`feishu register --replace` 对未显式传入的策略参数默认继承已有绑定配置；轮询错误经 `commandErrorContext` 保留 `sessionId` 与 `recoveryHint` 到 JSON 错误出口。
+  - 保险箱列表接口拒绝缺少 `items` 键的空对象 `{}`，`vault create` 禁止 `--target-key` 使用工作负载保留前缀 `slot:`，根 `CLAUDE.md` 同步调整缓冲清理表述；测试移除 `waveTransport` 非主 goroutine `t.Fatal` 并自动从 `agent-management.md` 解析执行全部 20+ 条渠道/保险箱示例。
 
 ## 验证范围
 

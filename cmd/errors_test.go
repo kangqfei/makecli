@@ -12,6 +12,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -191,6 +193,58 @@ func TestReportExecuteErrorJSONPreservesCommandContext(t *testing.T) {
 		}
 		if decoded["code"] != float64(409) || decoded["stage"] != "Vault.ReplaceCredential" || decoded["msg"] != "version conflict" {
 			t.Fatalf("unexpected VaultError JSON payload: %+v", decoded)
+		}
+	})
+
+	t.Run("Feishu credential AgentError redacts secret in BOTH text and JSON stderr outputs", func(t *testing.T) {
+		canary := "feishu-json-canary-secret-777"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"code":400,"msg":"bad secret ` + canary + `","data":{"reason":"invalid_credential","details":{"field":"appSecret","code":"` + canary + `"}}}`))
+		}))
+		defer srv.Close()
+
+		c := api.New(srv.URL, "tok")
+		_, err := c.UpdateFeishuCredentials(t.Context(), api.FeishuCredentialsUpdateRequest{
+			AppKey: "shop", AgentKey: "demo", AppSecret: canary,
+		})
+		if err == nil {
+			t.Fatal("expected error from UpdateFeishuCredentials")
+		}
+		var jsonBuf bytes.Buffer
+		reportExecuteError(&jsonBuf, err)
+		if strings.Contains(jsonBuf.String(), canary) {
+			t.Fatalf("JSON error output leaked secret canary: %s", jsonBuf.String())
+		}
+		var decoded map[string]any
+		if uerr := json.Unmarshal(jsonBuf.Bytes(), &decoded); uerr != nil {
+			t.Fatalf("invalid JSON error output: %v\n%s", uerr, jsonBuf.String())
+		}
+		if decoded["code"] != float64(400) {
+			t.Fatalf("lost structured code in JSON error: %+v", decoded)
+		}
+		resolvedOutput = outputTable
+		var textBuf bytes.Buffer
+		reportExecuteError(&textBuf, err)
+		resolvedOutput = outputJSON
+		if strings.Contains(textBuf.String(), canary) {
+			t.Fatalf("text error output leaked secret canary: %s", textBuf.String())
+		}
+	})
+
+	t.Run("Feishu poll AgentError preserves sessionId and recoveryHint in JSON output", func(t *testing.T) {
+		remote := &api.AgentError{HTTPStatus: 503, Code: 503, Message: "upstream busy"}
+		remote.Data.Reason = "service_unavailable"
+		wrapped := wrapFeishuPollError("demo", "shop", "freg_abc123", remote)
+		var buf bytes.Buffer
+		reportExecuteError(&buf, wrapped)
+		var decoded map[string]any
+		if uerr := json.Unmarshal(buf.Bytes(), &decoded); uerr != nil {
+			t.Fatalf("invalid JSON: %v\n%s", uerr, buf.String())
+		}
+		if decoded["sessionId"] != "freg_abc123" || !strings.Contains(fmt.Sprint(decoded["recoveryHint"]), "--session-id freg_abc123") || decoded["code"] != float64(503) {
+			t.Fatalf("missing poll recovery metadata in JSON output: %+v", decoded)
 		}
 	})
 }

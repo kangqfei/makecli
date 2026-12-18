@@ -1018,11 +1018,33 @@ const formPageHTML = `<!DOCTYPE html>
       updateCounter(el);
     }
   }
-  function setBusy(busy) {
-    submitBtn.disabled = busy || closed;
-    cancelBtn.disabled = busy || closed;
-    submitSpinner.classList.toggle("hidden", !busy);
-    for (const el of inputs) { el.disabled = busy || closed; }
+  function setInteractiveDisabled(disabled) {
+    submitBtn.disabled = disabled;
+    cancelBtn.disabled = disabled;
+    for (const el of inputs) { el.disabled = disabled; }
+    for (const btn of form.querySelectorAll("button[data-toggle]")) { btn.disabled = disabled; }
+    for (const el of inputs) {
+      const assist = document.getElementById("assist-" + el.name);
+      if (assist && Array.isArray(assist.children)) {
+        for (const child of assist.children) {
+          if (child.tagName === "BUTTON") { child.disabled = disabled; }
+        }
+      } else if (assist && typeof assist.querySelectorAll === "function") {
+        for (const child of assist.querySelectorAll("button")) { child.disabled = disabled; }
+      }
+    }
+  }
+  function setSubmitting(active) {
+    submitting = active;
+    submitSpinner.classList.toggle("hidden", !active);
+    setInteractiveDisabled(active || closed);
+  }
+  function setClosedState() {
+    closed = true;
+    submitting = false;
+    submitSpinner.classList.add("hidden");
+    submitLabel.textContent = origSubmitText;
+    setInteractiveDisabled(true);
   }
 
   function updateCounter(el) {
@@ -1091,7 +1113,9 @@ const formPageHTML = `<!DOCTYPE html>
           trimBreaksBtn.type = "button";
           trimBreaksBtn.className = "link-btn";
           trimBreaksBtn.textContent = "去除首尾换行";
+          trimBreaksBtn.disabled = submitting || closed;
           trimBreaksBtn.addEventListener("click", () => {
+            if (submitting || closed) return;
             rawValues.set(el.name, noEdgeBreaks);
             syncFieldUI(el);
             el.focus();
@@ -1102,7 +1126,9 @@ const formPageHTML = `<!DOCTYPE html>
             trimAllBtn.type = "button";
             trimAllBtn.className = "link-btn";
             trimAllBtn.textContent = "去除首尾空白";
+            trimAllBtn.disabled = submitting || closed;
             trimAllBtn.addEventListener("click", () => {
+              if (submitting || closed) return;
               rawValues.set(el.name, trimmed);
               syncFieldUI(el);
               el.focus();
@@ -1114,7 +1140,9 @@ const formPageHTML = `<!DOCTYPE html>
         clrBtn.type = "button";
         clrBtn.className = "link-btn";
         clrBtn.textContent = "清空";
+        clrBtn.disabled = submitting || closed;
         clrBtn.addEventListener("click", () => {
+          if (submitting || closed) return;
           rawValues.set(el.name, "");
           syncFieldUI(el);
           el.focus();
@@ -1128,7 +1156,9 @@ const formPageHTML = `<!DOCTYPE html>
         trimBtn.type = "button";
         trimBtn.className = "link-btn";
         trimBtn.textContent = "去除首尾空白";
+        trimBtn.disabled = submitting || closed;
         trimBtn.addEventListener("click", () => {
+          if (submitting || closed) return;
           rawValues.set(el.name, trimmed);
           syncFieldUI(el);
           el.focus();
@@ -1173,6 +1203,7 @@ const formPageHTML = `<!DOCTYPE html>
   for (const btn of form.querySelectorAll("button[data-toggle]")) {
     btn.addEventListener("mousedown", (ev) => ev.preventDefault());
     btn.addEventListener("click", () => {
+      if (submitting || closed) return;
       const name = btn.dataset.toggle;
       const target = document.getElementById("f-" + name);
       if (!target || target.readOnly) return;
@@ -1234,9 +1265,8 @@ const formPageHTML = `<!DOCTYPE html>
     countdownBadge.classList.toggle("urgent", rem <= 60);
     if (rem === 0 && !closed) {
       clearInterval(timer);
-      closed = true;
       clearInputs();
-      setBusy(true);
+      setClosedState();
       showError("本次安全录入会话已超时关闭，请返回终端核对状态或重新发起命令。");
     }
   }
@@ -1254,7 +1284,7 @@ const formPageHTML = `<!DOCTYPE html>
   cancelBtn.addEventListener("click", async () => {
     if (closed || submitting) return;
     clearError();
-    setBusy(true);
+    setInteractiveDisabled(true);
     try {
       const resp = await fetch(cancelURL, {
         method: "POST",
@@ -1269,22 +1299,21 @@ const formPageHTML = `<!DOCTYPE html>
       }
       if (resp.status === 409 || data.code === "submit_in_progress") {
         showError(data.message || "提交正在处理中，无法取消，请等待完成并以终端最终结果为准。");
-        setBusy(submitting);
+        setInteractiveDisabled(submitting || closed);
         return;
       }
       if (resp.status === 410 || data.code === "session_closed" || data.code === "session_expired") {
         clearInterval(timer);
-        closed = true;
         clearInputs();
-        setBusy(true);
+        setClosedState();
         showError(data.message || "会话已结束，无法确认取消状态，请返回终端查看最终结果。");
         return;
       }
       showError(data.message || "取消请求未被会话确认，请返回终端核对最终结果。");
-      setBusy(false);
+      setInteractiveDisabled(submitting || closed);
     } catch (_) {
       showError("无法连接本机 CLI 会话，取消结果未知（会话可能已提交、取消或超时），请返回终端确认最终状态。");
-      setBusy(false);
+      setInteractiveDisabled(submitting || closed);
     }
   });
 
@@ -1315,8 +1344,7 @@ const formPageHTML = `<!DOCTYPE html>
       showError("请至少填写一个需要更新的凭据字段。");
       return;
     }
-    submitting = true;
-    setBusy(true);
+    setSubmitting(true);
     submitLabel.textContent = "正在加密提交...";
     try {
       const resp = await fetch(submitURL, {
@@ -1327,7 +1355,7 @@ const formPageHTML = `<!DOCTYPE html>
       const data = await resp.json().catch(() => ({}));
       if (resp.ok && data.ok) {
         clearInterval(timer);
-        submitting = false;
+        setSubmitting(false);
         const r = data.result || {};
         showResult(
           r.title || "凭据已安全保存",
@@ -1337,24 +1365,20 @@ const formPageHTML = `<!DOCTYPE html>
         );
         return;
       }
-      submitting = false;
-      if (resp.status === 410 || data.code === "submit_failed" || data.code === "session_expired" || data.code === "session_closed" || data.code === "max_attempts_exceeded") {
+      if (resp.status === 410 || resp.status === 504 || data.code === "submit_failed" || data.code === "submit_outcome_unknown" || data.code === "session_expired" || data.code === "session_closed" || data.code === "max_attempts_exceeded") {
         clearInterval(timer);
-        closed = true;
         clearInputs();
+        setClosedState();
         showError(data.message || "会话已结束，请返回终端查看脱敏错误信息。");
-        submitLabel.textContent = origSubmitText;
-        setBusy(true);
         return;
       }
       showError(data.message || "提交未通过校验，请检查后重试。");
       submitLabel.textContent = origSubmitText;
-      setBusy(false);
+      setSubmitting(false);
     } catch (_) {
-      submitting = false;
       showError("无法连接本机 CLI 会话（可能已超时或被终端中止），请返回终端确认最终状态。");
       submitLabel.textContent = origSubmitText;
-      setBusy(false);
+      setSubmitting(false);
     }
   });
 

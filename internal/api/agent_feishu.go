@@ -153,13 +153,7 @@ type FeishuCredentialsUpdateResponse struct {
 }
 
 func redactSecretsFromErr(err error, values ...string) error {
-	for i := range values {
-		if values[i] != "" {
-			v := values[i]
-			err = redactSecretError(err, &v)
-		}
-	}
-	return err
+	return redactAgentSecretError(err, values...)
 }
 
 // StartFeishuRegistration 发起飞书扫码一键创建或补权限会话。

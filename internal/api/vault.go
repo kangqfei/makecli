@@ -213,16 +213,25 @@ func redactVaultCredError(err error, cred *VaultCredentialInput) error {
 	return err
 }
 
+type rawVaultListResult struct {
+	Items     *[]VaultCredentialMetadata `json:"items"`
+	NextAfter string                     `json:"nextAfter,omitempty"`
+}
+
 // ListVaultCredentials 查询应用保险箱中的凭据元数据列表。
 func (c *Client) ListVaultCredentials(ctx context.Context, req VaultListRequest) (*VaultListResult, error) {
-	res, err := vaultDo[VaultListResult](ctx, c, req.AppKey, vaultTargetList, req, true)
+	res, err := vaultDo[rawVaultListResult](ctx, c, req.AppKey, vaultTargetList, req, true)
 	if err != nil {
 		return nil, err
 	}
 	if res.Items == nil {
-		res.Items = []VaultCredentialMetadata{}
+		return nil, fmt.Errorf("保险箱列表响应缺少 items")
 	}
-	return res, nil
+	items := *res.Items
+	if items == nil {
+		items = []VaultCredentialMetadata{}
+	}
+	return &VaultListResult{Items: items, NextAfter: res.NextAfter}, nil
 }
 
 // GetVaultCredential 查询单条保险箱凭据的元数据（永不返回明文）。
@@ -299,14 +308,18 @@ func (c *Client) ListMyVaultAuthorizations(ctx context.Context, providerID strin
 		Limit:      limit,
 		After:      after,
 	}
-	res, err := vaultDo[VaultListResult](ctx, c, "", vaultTargetListMyAuth, body, true)
+	res, err := vaultDo[rawVaultListResult](ctx, c, "", vaultTargetListMyAuth, body, true)
 	if err != nil {
 		return nil, err
 	}
 	if res.Items == nil {
-		res.Items = []VaultCredentialMetadata{}
+		return nil, fmt.Errorf("保险箱列表响应缺少 items")
 	}
-	return res, nil
+	items := *res.Items
+	if items == nil {
+		items = []VaultCredentialMetadata{}
+	}
+	return &VaultListResult{Items: items, NextAfter: res.NextAfter}, nil
 }
 
 // RevokeMyVaultAuthorization 撤销当前登录用户的一条个人账号授权。

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -130,15 +131,16 @@ func TestFeishuRegistrationFlowAndRedaction(t *testing.T) {
 		t.Fatalf("SyncFeishuProvision failed: res=%+v err=%v", prov, err)
 	}
 
-	// Secret redaction check on error.
+	// Secret redaction check on error (both Error() string AND inner *AgentError structured fields!).
 	_, err = c.UpdateFeishuCredentials(ctx, FeishuCredentialsUpdateRequest{
 		AppKey: "demo_beta_", AgentKey: "bot1", AppSecret: "trigger-echo-error-secret",
 	})
-	if err == nil {
-		t.Fatalf("expected error on bad credential")
+	var ae *AgentError
+	if !errors.As(err, &ae) {
+		t.Fatalf("expected structured AgentError on bad credential, got: %v", err)
 	}
-	if strings.Contains(err.Error(), "trigger-echo-error-secret") {
-		t.Fatalf("secret leaked in error message: %v", err)
+	if strings.Contains(err.Error(), "trigger-echo-error-secret") || strings.Contains(ae.Message, "trigger-echo-error-secret") {
+		t.Fatalf("secret leaked in error or AgentError.Message: err=%v msg=%q", err, ae.Message)
 	}
 
 	// Successful credential update.

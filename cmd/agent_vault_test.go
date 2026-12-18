@@ -18,6 +18,10 @@ import (
 	"github.com/qfeius/makecli/internal/secureinput"
 )
 
+type failingReader struct{}
+
+func (failingReader) Read([]byte) (int, error) { return 0, errors.New("broken pipe") }
+
 func vaultMetaHandler(key string) map[string]any {
 	if key == "shop_beta_" {
 		return map[string]any{
@@ -102,8 +106,7 @@ func TestAgentVaultLifecycleViaSecureInputAndMetaScope(t *testing.T) {
 		case "secret/v1/vault|Vault.RevokeMyAuthorization":
 			return map[string]any{}
 		default:
-			t.Fatalf("unexpected request: %+v", w)
-			return nil
+			return errors.New("unexpected loopback wave request: " + w.path + "|" + w.action)
 		}
 	}
 
@@ -398,9 +401,12 @@ func TestAgentVaultStdinMatrixAndBoundaries(t *testing.T) {
 		}{
 			{"single line with trailing LF", " my-token \n", " my-token ", false},
 			{"single line with trailing CRLF", "my-token\r\n", "my-token", false},
+			{"pure spaces preserved", "   ", "   ", false},
 			{"multiline PEM key", "line1\nline2\n", "line1\nline2", false},
 			{"exact 8191 bytes", strings.Repeat("a", 8191), strings.Repeat("a", 8191), false},
 			{"exact 8192 bytes", strings.Repeat("b", 8192) + "\n", strings.Repeat("b", 8192), false},
+			{"multibyte UTF-8 8190 bytes passes", strings.Repeat("中", 2730), strings.Repeat("中", 2730), false},
+			{"multibyte UTF-8 8193 bytes rejected", strings.Repeat("中", 2731), "", true},
 			{"8193 bytes rejected", strings.Repeat("c", 8193), "", true},
 			{"empty stdin rejected", "", "", true},
 			{"only newline rejected", "\r\n", "", true},
@@ -485,6 +491,15 @@ func TestAgentVaultStdinMatrixAndBoundaries(t *testing.T) {
 		}, "vault", "replace", connID, "--app", "shop_beta_", "--input", "stdin", "--username", "ignored")
 		if err == nil || !strings.Contains(err.Error(), "--username") {
 			t.Fatalf("expected --username conflict error on secret replace, got: %v", err)
+		}
+	})
+
+	t.Run("stdin read error fails cleanly", func(t *testing.T) {
+		_, err := runWaveWithStdin(t, failingReader{}, func(w waveRequest) any {
+			return vaultMetaHandler("shop_beta_")
+		}, "vault", "create", "--app", "shop_beta_", "--name", "Broken", "--target", "https://git.qtech.cn", "--kind", "secret", "--input", "stdin")
+		if err == nil || !strings.Contains(err.Error(), "broken pipe") {
+			t.Fatalf("expected stdin read error, got: %v", err)
 		}
 	})
 }
@@ -587,6 +602,56 @@ func TestAgentVaultPaginationTargetingAndMalformedRole(t *testing.T) {
 			t.Fatalf("expected project default Beta scope, got %+v", listScope)
 		}
 	})
+
+	// T-07: Explicit Prod app targeting sets ProdWarning=true and sends prod physical appID; personal lifecycle & 503->retry delete.
+	t.Run("explicit prod create sets ProdWarning and personal scope + 503->retry delete", func(t *testing.T) {
+		origRun := runSecureInputFunc
+		defer func() { runSecureInputFunc = origRun }()
+		var prodSpec secureinput.SessionSpec
+		runSecureInputFunc = func(ctx context.Context, spec secureinput.SessionSpec, _ secureinput.SessionReady, onSubmit secureinput.SubmitHandler) (secureinput.SubmitResult, error) {
+			prodSpec = spec
+			return onSubmit(ctx, map[string]string{"value": "personal-tok"})
+		}
+		var createScope map[string]any
+		delAttempt := 0
+		handler := func(w waveRequest) any {
+			switch w.path + "|" + w.action {
+			case "meta/v1/app|GetResource":
+				return vaultMetaHandler("shop")
+			case "secret/v1/vault|Vault.CreateCredential":
+				createScope = w.body
+				return map[string]any{
+					"connectionId": id1, "category": "personal", "scopeType": "USER_PERSONAL",
+					"lifecycle": "manual", "referenceName": "MyProdKey", "target": "https://prod.example", "kind": "secret", "version": 1,
+				}
+			case "secret/v1/vault|Vault.DeleteCredential":
+				delAttempt++
+				if delAttempt == 1 {
+					return waveResponse(503, nil, false)
+				}
+				return map[string]any{}
+			default:
+				return errors.New("unexpected: " + w.path + "|" + w.action)
+			}
+		}
+		_, err := runWave(t, handler, "vault", "create", "--app", "shop", "--category", "personal",
+			"--name", "MyProdKey", "--target", "https://prod.example", "--kind", "secret", "--no-open-browser", "--output", "json")
+		if err != nil {
+			t.Fatalf("explicit prod personal create failed: %v", err)
+		}
+		if !prodSpec.ProdWarning || createScope["appId"] != "6428" || createScope["appRole"] != "prod" {
+			t.Fatalf("expected ProdWarning and prod appID=6428, got prodWarning=%v scope=%+v", prodSpec.ProdWarning, createScope)
+		}
+		// 503 on first delete, then retry succeeds with --yes.
+		_, err = runWave(t, handler, "vault", "delete", id1, "--app", "shop", "--category", "personal", "--yes")
+		var ve *api.VaultError
+		if !errors.As(err, &ve) || ve.Code != 503 {
+			t.Fatalf("expected 503 VaultError on first delete, got: %v", err)
+		}
+		if _, err := runWave(t, handler, "vault", "delete", id1, "--app", "shop", "--category", "personal", "--yes"); err != nil {
+			t.Fatalf("retry delete after 503 failed: %v", err)
+		}
+	})
 }
 
 func TestAgentVaultNoRevealAndOfflineValidation(t *testing.T) {
@@ -618,6 +683,7 @@ func TestAgentVaultNoRevealAndOfflineValidation(t *testing.T) {
 		{"vault", "create", "--app", "shop_beta_", "--name", "ok", "--target", "https://user:pass@git.qtech.cn"},
 		{"vault", "create", "--app", "shop_beta_", "--name", "ok", "--target", "https://git.qtech.cn", "--category", "shared", "--scope-type", "USER_PERSONAL"},
 		{"vault", "create", "--app", "shop_beta_", "--name", "ok", "--target", "https://git.qtech.cn", "--kind", "secret", "--input", "stdin", "--username", "nope"},
+		{"vault", "create", "--app", "shop_beta_", "--name", "ok", "--target", "https://git.qtech.cn", "--target-key", "slot:manual"},
 		{"vault", "replace", "vc2_0123456789abcdef0123456789abcdef", "--app", "shop_beta_", "--version", "0"},
 		{"vault", "replace", "vc2_0123456789abcdef0123456789abcdef", "--app", "shop_beta_", "--version", "-3"},
 		{"vault", "get", "bad_id", "--app", "shop_beta_"},
@@ -651,8 +717,7 @@ func TestAgentVaultRealLoopbackSecurePage(t *testing.T) {
 				"referenceName": "RealPage", "target": "https://git.qtech.cn", "kind": w.body["kind"], "version": 1,
 			}
 		default:
-			t.Fatalf("unexpected request: %+v", w)
-			return nil
+			return errors.New("unexpected loopback wave request: " + w.path + "|" + w.action)
 		}
 	}
 

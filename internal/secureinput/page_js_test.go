@@ -298,7 +298,7 @@ function runScenario(fetchImpl) {
     assert.strictEqual(env.byId["result-title"].textContent, "已取消本次安全录入");
   }
 
-  // 6. m-15: Absolute deadline countdown handles background tab sleep accurately.
+  // 6. m-15: Absolute deadline countdown handles background tab sleep accurately AND hides spinner when closed.
   {
     const env = runScenario(async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }));
     assert.strictEqual(env.byId["countdown-text"].textContent, "02:00");
@@ -308,7 +308,36 @@ function runScenario(fetchImpl) {
     env.advanceMs(35000);
     assert.strictEqual(env.byId["countdown-text"].textContent, "00:00");
     assert.strictEqual(env.byId["submit-btn"].disabled, true);
+    assert.strictEqual(env.byId["submit-spinner"].classList.contains("hidden"), true, "timeout closed state must hide spinner");
     assert.ok(env.byId["err-text"].textContent.includes("已超时关闭"));
+  }
+
+  // 7. Submitting disables dynamic assist buttons & eye toggle; 504 submit_outcome_unknown closes without spinner.
+  {
+    let resolveFetch;
+    const env = runScenario(() => new Promise(res => { resolveFetch = res; }));
+    env.userInput.value = " svc ";
+    await env.userInput.dispatch("input");
+    env.passInput.value = "pw123";
+    await env.passInput.dispatch("input");
+    const trimBtn = env.byId["assist-username"].children.find(c => c.tagName === "BUTTON");
+    assert.ok(trimBtn, "expected assist trim button");
+
+    const submitPromise = env.form.dispatch("submit");
+    assert.strictEqual(trimBtn.disabled, true, "assist button must be disabled while submitting");
+    assert.strictEqual(env.eyeBtn.disabled, true, "eye button must be disabled while submitting");
+    assert.strictEqual(env.byId["submit-spinner"].classList.contains("hidden"), false, "spinner shown while submitting");
+    await trimBtn.dispatch("click");
+    assert.strictEqual(env.userInput.value, " svc ", "assist click during submit must not mutate value");
+
+    resolveFetch({
+      ok: false, status: 504,
+      json: async () => ({ ok: false, code: "submit_outcome_unknown", message: "提交过程中连接中断或超时" })
+    });
+    await submitPromise;
+    assert.strictEqual(env.byId["submit-btn"].disabled, true);
+    assert.strictEqual(env.byId["submit-spinner"].classList.contains("hidden"), true, "terminal 504 must hide spinner");
+    assert.ok(env.byId["err-text"].textContent.includes("连接中断或超时"));
   }
 
   console.log("ALL_PAGE_JS_TESTS_PASSED");

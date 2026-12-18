@@ -215,15 +215,84 @@ func effectiveFeishuInvocationMode(b *api.AgentPlugin) string {
 }
 
 func wrapFeishuPollError(agentKey, appKey, sessionID string, err error) error {
-	resume := fmt.Sprintf("resume with: makecli agent channel feishu register %s --app %s --session-id %s", agentKey, appKey, sessionID)
+	resume := fmt.Sprintf("makecli agent channel feishu register %s --app %s --session-id %s", agentKey, appKey, sessionID)
+	var cause error
+	var msg string
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
-		return fmt.Errorf("%w: feishu registration timed out (sessionId=%s; %s)", errWaitTimeout, sessionID, resume)
+		cause = fmt.Errorf("%w: %w", errWaitTimeout, err)
+		msg = fmt.Sprintf("feishu registration timed out (sessionId=%s; resume with: %s)", sessionID, resume)
 	case errors.Is(err, context.Canceled):
-		return fmt.Errorf("%w: feishu registration interrupted (sessionId=%s; %s)", errLogsInterrupted, sessionID, resume)
+		cause = fmt.Errorf("%w: %w", errLogsInterrupted, err)
+		msg = fmt.Sprintf("feishu registration interrupted (sessionId=%s; resume with: %s)", sessionID, resume)
 	default:
-		return fmt.Errorf("feishu registration poll failed (sessionId=%s; %s): %w", sessionID, resume, err)
+		cause = err
+		msg = fmt.Sprintf("feishu registration poll failed (sessionId=%s; resume with: %s)", sessionID, resume)
 	}
+	return &commandErrorContext{
+		Stage:        "feishu_registration_poll",
+		ResourceKey:  agentKey,
+		SessionID:    sessionID,
+		RecoveryHint: resume,
+		Message:      msg,
+		Err:          cause,
+	}
+}
+
+func inheritFeishuReplacePolicies(cmd *cobra.Command, existing *api.AgentPlugin, invocationMode string, scope *api.ChannelAvailabilityScope, receiveAll bool) (string, *api.ChannelAvailabilityScope, bool) {
+	if existing == nil || existing.Config == nil {
+		return invocationMode, scope, receiveAll
+	}
+	f := cmd.Flags()
+	effInv := invocationMode
+	if !f.Changed("invocation-mode") {
+		effInv = effectiveFeishuInvocationMode(existing)
+	}
+	effScope := scope
+	if !f.Changed("availability") && !f.Changed("member-ids") && !f.Changed("department-ids") && !f.Changed("include-subdepartments") {
+		if rawScope, ok := existing.Config["availabilityScope"].(map[string]any); ok {
+			if extracted := extractAvailabilityScope(rawScope); extracted != nil {
+				effScope = extracted
+			}
+		}
+	}
+	effReceiveAll := receiveAll
+	if !f.Changed("capture-mode") {
+		if policy, ok := existing.Config["collectionPolicy"].(map[string]any); ok {
+			if cm, ok := policy["captureMode"].(string); ok {
+				effReceiveAll = cm == "continuous"
+			}
+		}
+	}
+	return effInv, effScope, effReceiveAll
+}
+
+func validateFeishuNormalizedValues(values map[string]string, requiredFields []string, requireAny bool) (map[string]string, error) {
+	labels := map[string]string{
+		"appSecret":         "App Secret",
+		"encryptKey":        "Encrypt Key",
+		"verificationToken": "Verification Token",
+		"agentToken":        "Agent Token",
+	}
+	normalized := make(map[string]string, len(values))
+	nonEmpty := 0
+	for k, v := range values {
+		trimmed := strings.TrimSpace(v)
+		if trimmed != "" {
+			normalized[k] = trimmed
+			nonEmpty++
+		}
+	}
+	for _, req := range requiredFields {
+		if normalized[req] == "" {
+			label := firstNonEmpty(labels[req], req)
+			return nil, &secureinput.ValidationError{Message: fmt.Sprintf("请填写有效的「%s」（不能仅为空白字符）", label)}
+		}
+	}
+	if requireAny && nonEmpty == 0 {
+		return nil, &secureinput.ValidationError{Message: "请至少填写一个非空白的凭据字段"}
+	}
+	return normalized, nil
 }
 
 // ---------------------------------- register ----------------------------------
@@ -424,10 +493,13 @@ By default prints the authorization link, opens the browser, and polls until com
 				}
 			} else {
 				resolvedReplacing := strings.TrimSpace(replacingAppID)
+				effInvocation := invocationMode
+				effScope := preparedScope
+				effReceiveAll := receiveAll
 				if existing != nil {
 					if !replaceExisting && resolvedReplacing == "" {
 						hintApp := firstNonEmpty(existingAppID, "<existingAppId>")
-						return fmt.Errorf("agent %q already has a channel_feishu binding (appId=%s); use `--mode upgrade_scopes` to add permissions, `feishu config` to update policies, `feishu credential` to rotate secrets, or pass `--replace --replacing-app-id %s` to explicitly replace it (replacement overwrites existing Feishu policies)", agentKey, hintApp, hintApp)
+						return fmt.Errorf("agent %q already has a channel_feishu binding (appId=%s); use `--mode upgrade_scopes` to add permissions, `feishu config` to update policies, `feishu credential` to rotate secrets, or pass `--replace --replacing-app-id %s` to explicitly replace it", agentKey, hintApp, hintApp)
 					}
 					if resolvedReplacing != "" && existingAppID != "" && resolvedReplacing != existingAppID {
 						return fmt.Errorf("--replacing-app-id %q does not match existing channel_feishu appId %q", resolvedReplacing, existingAppID)
@@ -435,12 +507,22 @@ By default prints the authorization link, opens the browser, and polls until com
 					if resolvedReplacing == "" {
 						resolvedReplacing = existingAppID
 					}
-					fmt.Fprintf(os.Stderr, "即将替换已有飞书应用绑定（appId=%s，binding=%s），新策略参数将覆盖原有飞书群聊配置。\n",
-						firstNonEmpty(resolvedReplacing, "-"), existing.ID)
+					// 未显式传入的策略参数默认继承原绑定配置，避免 --replace 意外把 partial 扩成 all 或覆盖捕获模式。
+					effInvocation, effScope, effReceiveAll = inheritFeishuReplacePolicies(cmd, existing, effInvocation, effScope, effReceiveAll)
+					effCapture := "trigger_only"
+					if effReceiveAll {
+						effCapture = "continuous"
+					}
+					effAvail := "all"
+					if effScope != nil && effScope.Mode != "" {
+						effAvail = effScope.Mode
+					}
+					fmt.Fprintf(os.Stderr, "即将替换已有飞书应用绑定（appId=%s，binding=%s），生效策略：invocation=%s, availability=%s, capture=%s。\n",
+						firstNonEmpty(resolvedReplacing, "-"), existing.ID, effInvocation, effAvail, effCapture)
 				} else if replaceExisting || resolvedReplacing != "" {
 					return fmt.Errorf("--replace / --replacing-app-id requires an existing channel_feishu binding")
 				}
-				if invocationMode == "fixed_agent_member" && !withAgentToken {
+				if effInvocation == "fixed_agent_member" && !withAgentToken {
 					hasExistingToken := existing != nil && existing.SecretFields["/agentToken"].Configured
 					if !hasExistingToken {
 						return fmt.Errorf("--invocation-mode fixed_agent_member requires --with-agent-token to collect Agent Token via the secure input page")
@@ -452,16 +534,20 @@ By default prints the authorization link, opens the browser, and polls until com
 					Mode:                    api.FeishuRegistrationModeCreate,
 					BotName:                 strings.TrimSpace(botName),
 					BotDesc:                 strings.TrimSpace(botDesc),
-					InvocationMode:          invocationMode,
-					AvailabilityScope:       preparedScope,
-					ReceiveAllGroupMessages: &receiveAll,
+					InvocationMode:          effInvocation,
+					AvailabilityScope:       effScope,
+					ReceiveAllGroupMessages: &effReceiveAll,
 					ReplacingAppID:          resolvedReplacing,
 				}
 			}
 
 			var started *api.FeishuRegistrationStartResponse
 			if withAgentToken {
-				started, err = startFeishuRegistrationWithSecureToken(interrupted, client, ep, startReq, timeout, noOpenBrowser)
+				remTimeout := timeout
+				if dl, ok := ctx.Deadline(); ok {
+					remTimeout = max(time.Until(dl), time.Second)
+				}
+				started, err = startFeishuRegistrationWithSecureToken(ctx, client, ep, startReq, remTimeout, noOpenBrowser)
 				if err != nil {
 					return err
 				}
@@ -574,8 +660,12 @@ func startFeishuRegistrationWithSecureToken(parentCtx context.Context, client *a
 		Timeout:     timeout,
 	}
 	_, err := runSecureInputFunc(parentCtx, spec, secureReadyPrinter(noOpenBrowser), func(submitCtx context.Context, values map[string]string) (secureinput.SubmitResult, error) {
+		norm, valErr := validateFeishuNormalizedValues(values, []string{"agentToken"}, false)
+		if valErr != nil {
+			return secureinput.SubmitResult{}, valErr
+		}
 		submitReq := req
-		submitReq.AgentToken = values["agentToken"]
+		submitReq.AgentToken = norm["agentToken"]
 		res, callErr := client.StartFeishuRegistration(submitCtx, submitReq)
 		if callErr != nil {
 			return secureinput.SubmitResult{}, callErr
@@ -1023,7 +1113,12 @@ When --app-id is supplied for an unbound agent, creates the initial channel_feis
 				RequireAny:  !enabled,
 			}
 			var savedAgent *api.Agent
+			requiredBindFields := feishuRequiredBindFields(enabled, invocationMode)
 			_, err = runLocalSecureInput(spec, noOpenBrowser, func(submitCtx context.Context, values map[string]string) (secureinput.SubmitResult, error) {
+				norm, valErr := validateFeishuNormalizedValues(values, requiredBindFields, !enabled)
+				if valErr != nil {
+					return secureinput.SubmitResult{}, valErr
+				}
 				cfg := map[string]any{
 					"appId":             appID,
 					"invocationMode":    invocationMode,
@@ -1031,7 +1126,7 @@ When --app-id is supplied for an unbound agent, creates the initial channel_feis
 					"collectionPolicy":  map[string]any{"captureMode": captureMode},
 				}
 				for _, k := range []string{"appSecret", "encryptKey", "verificationToken", "agentToken"} {
-					if v := strings.TrimSpace(values[k]); v != "" {
+					if v := norm[k]; v != "" {
 						cfg[k] = v
 					}
 				}
@@ -1133,14 +1228,18 @@ When --app-id is supplied for an unbound agent, creates the initial channel_feis
 
 		var updRes *api.FeishuCredentialsUpdateResponse
 		_, err = runLocalSecureInput(spec, noOpenBrowser, func(submitCtx context.Context, values map[string]string) (secureinput.SubmitResult, error) {
+			norm, valErr := validateFeishuNormalizedValues(values, nil, true)
+			if valErr != nil {
+				return secureinput.SubmitResult{}, valErr
+			}
 			req := api.FeishuCredentialsUpdateRequest{
 				AppKey:            s.app,
 				AgentKey:          agentKey,
 				BindingID:         existing.ID,
-				AppSecret:         strings.TrimSpace(values["appSecret"]),
-				EncryptKey:        strings.TrimSpace(values["encryptKey"]),
-				VerificationToken: strings.TrimSpace(values["verificationToken"]),
-				AgentToken:        strings.TrimSpace(values["agentToken"]),
+				AppSecret:         norm["appSecret"],
+				EncryptKey:        norm["encryptKey"],
+				VerificationToken: norm["verificationToken"],
+				AgentToken:        norm["agentToken"],
 				SyncToFeishu:      &syncToFeishu,
 			}
 			res, callErr := client.UpdateFeishuCredentials(submitCtx, req)

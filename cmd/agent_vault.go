@@ -357,6 +357,9 @@ func newAgentVaultCreateCmd() *cobra.Command {
 		if err := validateVaultMetadataText("--target", target, vaultMaxTargetChars); err != nil {
 			return err
 		}
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(targetKey)), "slot:") {
+			return fmt.Errorf("--target-key must not start with reserved prefix \"slot:\"")
+		}
 		if inputMode != "web" && inputMode != "stdin" {
 			return fmt.Errorf("--input must be web or stdin")
 		}
