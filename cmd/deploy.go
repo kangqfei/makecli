@@ -1,8 +1,8 @@
 /**
- * [INPUT]: app.yaml、本地 Git 仓库、Meta 与仓库客户端、构建任务和部署总览 API、Cobra、context。
+ * [INPUT]: app.yaml、本地 Git 仓库、Meta 与仓库客户端、构建任务、部署总览与配置应用 API、Cobra、context。
  * [OUTPUT]: newDeployCmd、betaRepoURL、appKeyFromDSL、assertAppRegistered、envURLFor、shortSha 与等待退出码哨兵。
- * [POS]: 固定提交 SHA 推到 Beta 仓库 main，成功回执 Pushed。--status 按 HEAD 只读查询。
- *        --wait 在同一截止时间内等待构建成功和 Beta Ready，完整 SHA 与构建编号匹配后打印 Deployed。
+ * [POS]: 固定提交 SHA 推到 Beta 仓库 main，普通部署回执 Pushed 并交给后台提交配置。--status 按 HEAD 只读查询。
+ *        --wait 在同一截止时间内等待构建成功和 Beta Ready，匹配构建后使用实际 Beta 键提交配置，按已保存版本确认生效。
  *        JSON 仅供 --status 使用，进度和回执写入 stderr。单次查询返回构建状态及可选 URL，帮助引导用 app info 核对 Beta。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -75,8 +75,8 @@ func newDeployCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "deploy",
 		Short: "Deploy an app to Make beta environment",
-		Example: `  makecli app deploy                         # 推送代码到 Beta，不等待构建
-  makecli app deploy --wait                  # 推送代码并等待 Beta 就绪（退出码 0 成功 / 2 失败 / 124 超时）
+		Example: `  makecli app deploy                         # 推送到 Beta，后台等待就绪并提交运行配置
+  makecli app deploy --wait                  # 等待 Beta 就绪及运行配置生效（退出码 0 成功 / 2 失败 / 124 超时）
   makecli app deploy --status                # 只查询当前 HEAD 提交的构建任务状态
   makecli app deploy --status --output json  # 以 JSON 输出当前 HEAD 提交的构建任务状态
   makecli app deploy --status --wait         # 等待当前 HEAD 提交在 Beta 就绪，不推送
@@ -114,13 +114,13 @@ func newDeployCmd() *cobra.Command {
 
 	cmd.Flags().BoolVar(&force, "force", false, "force push")
 	cmd.Flags().BoolVar(&status, "status", false, "show build task status for the current HEAD without pushing.\nUse 'makecli app info <appKey>' to verify Beta is Ready for the same commit.")
-	cmd.Flags().BoolVar(&wait, "wait", false, "wait for a successful build and matching Ready deployment on beta")
-	cmd.Flags().DurationVar(&timeout, "timeout", defaultWaitTimeout, "total time to wait for build and beta readiness (requires --wait)")
+	cmd.Flags().BoolVar(&wait, "wait", false, "wait for Beta readiness and runtime configuration to take effect (with --status: check deployment only)")
+	cmd.Flags().DurationVar(&timeout, "timeout", defaultWaitTimeout, "total time to wait for build, Beta readiness and configuration (requires --wait)")
 	cmd.Flags().StringVar(&output, "output", outputAuto, outputFlagUsage+"; json requires --status")
 	return cmd
 }
 
-// runDeploy 编排「纯 push 部署」到 beta：读 app key → 本地 git 门控（fail-fast）→ 注册门控 → 备仓库 → 推 HEAD。
+// runDeploy 编排 Beta 部署与运行配置：读 app key → 本地 git 门控（fail-fast）→ 注册门控 → 备仓库 → 推 HEAD → 提交配置。
 // 本地门控刻意在网络调用之前：脏工作树 / 无仓库 / 无提交都不该先白跑一趟仓库准备，
 // 提示用户先 commit 即可，零网络往返。
 func runDeploy(force bool, waitTimeout time.Duration) error {
@@ -159,8 +159,17 @@ func runDeploy(force bool, waitTimeout time.Duration) error {
 
 	fmt.Printf("Pushed '%s' to %s\n", appKey, envBeta)
 	if waitTimeout > 0 {
-		return waitAndRenderBuild(appKey, sha, waitTimeout, outputTable)
+		err := waitAndRenderBuild(appKey, sha, waitTimeout, outputTable, applyAndWait)
+		if errors.Is(err, errWaitTimeout) {
+			return fmt.Errorf("%w。请在同一环境重新执行 makecli app deploy --wait 以应用并确认配置", err)
+		}
+		return err
 	}
+	path, err := scheduleDeployConfiguration(appKey, sha)
+	if err != nil {
+		return fmt.Errorf("代码已推送，启动后台配置任务失败: %w", err)
+	}
+	fmt.Printf("Background configuration log: %s\n", path)
 	return nil
 }
 
@@ -218,7 +227,7 @@ func runDeployStatus(wait bool, timeout time.Duration, output string) error {
 	sha := head.Hash().String()
 
 	if wait {
-		return waitAndRenderBuild(appKey, sha, timeout, output)
+		return waitAndRenderBuild(appKey, sha, timeout, output, readOnlyDeploy)
 	}
 	client, err := newClientFromProfile()
 	if err != nil {
@@ -257,8 +266,16 @@ func envURLFor(client *api.Client, appKey, env string) string {
 	return ""
 }
 
-// waitAndRenderBuild 共享一个截止时间。构建失败保留任务详情，成功则继续确认 Beta。
-func waitAndRenderBuild(appKey, sha string, timeout time.Duration, output string) error {
+type deployMode int
+
+const (
+	readOnlyDeploy deployMode = iota
+	submitConfiguration
+	applyAndWait
+)
+
+// 构建、Beta 就绪和运行配置共用截止时间。--status 只观察代码部署。
+func waitAndRenderBuild(appKey, sha string, timeout time.Duration, output string, mode deployMode) error {
 	client, err := newClientFromProfile()
 	if err != nil {
 		return err
@@ -274,20 +291,53 @@ func waitAndRenderBuild(appKey, sha string, timeout time.Duration, output string
 	if err != nil {
 		return err
 	}
-	var url string
-	if task.Succeeded() {
-		_, _ = fmt.Fprintf(progress, "Waiting for beta to be ready (build #%d) ...\n", task.ID)
-		url, err = waitForBeta(ctx, client, appKey, task)
+	if !task.Succeeded() {
+		if mode != submitConfiguration {
+			_, _ = fmt.Fprintln(progress)
+			if err := renderBuildResult(task, "", output); err != nil {
+				return err
+			}
+		}
+		return fmt.Errorf("%w（构建状态: %s）", errBuildFailed, task.Status)
+	}
+
+	_, _ = fmt.Fprintf(progress, "Waiting for beta to be ready (build #%d) ...\n", task.ID)
+	// 公开变量 CRUD 能按角色转换主应用键，内部配置解析直接使用传入的实际应用键。
+	targetKey := appKey
+	if mode != readOnlyDeploy {
+		app, err := client.GetAppContext(ctx, appKey)
+		if ctx.Err() != nil {
+			return deployTimeout(sha, "定位 Beta 配置")
+		}
+		if err != nil {
+			return fmt.Errorf("定位 Beta 配置失败: %w", err)
+		}
+		targetKey, err = app.KeyForEnv(envBeta)
 		if err != nil {
 			return err
 		}
+		if app.Key != appKey || targetKey == "" || (task.AppKey != targetKey && task.AppKey != appKey) {
+			return errors.New("构建与目标 Beta 配置应用不匹配")
+		}
 	}
-	_, _ = fmt.Fprintln(progress)
-	if err := renderBuildResult(task, url, output); err != nil {
+	overview, err := waitForBeta(ctx, client, targetKey, task)
+	if err != nil {
 		return err
 	}
-	if !task.Succeeded() {
-		return fmt.Errorf("%w（构建状态: %s）", errBuildFailed, task.Status)
+	if mode != readOnlyDeploy {
+		_, _ = fmt.Fprintf(progress, "Applying beta runtime configuration for %s (build #%d) ...\n", targetKey, task.ID)
+		if err := applyDeployConfiguration(ctx, client, targetKey, overview, mode); err != nil {
+			return fmt.Errorf("代码已部署到 Beta，但未确认运行配置生效: %w", err)
+		}
+		if mode == submitConfiguration {
+			_, _ = fmt.Fprintln(progress, "Beta runtime configuration submitted")
+			return nil
+		}
+		_, _ = fmt.Fprintln(progress, "Beta runtime configuration applied")
+	}
+	_, _ = fmt.Fprintln(progress)
+	if err := renderBuildResult(task, overview.Env(envBeta).URL, output); err != nil {
+		return err
 	}
 	_, _ = fmt.Fprintf(progress, "Deployed '%s' to %s\n", appKey, envBeta)
 	return nil
@@ -328,30 +378,95 @@ func waitForBuild(ctx context.Context, client *api.Client, sha string, progress 
 }
 
 // waitForBeta 只接受本次构建。旧版本的 Ready 和 Failed 都不能决定本次结果。
-func waitForBeta(ctx context.Context, client *api.Client, appKey string, task *api.BuildTask) (string, error) {
+func waitForBeta(ctx context.Context, client *api.Client, appKey string, task *api.BuildTask) (*api.DeploymentOverview, error) {
 	id := strconv.FormatInt(task.ID, 10)
 	label := "等待 Beta 就绪 #" + id
 	for {
 		overview, err := client.GetDeploymentOverviewContext(ctx, appKey)
 		if ctx.Err() != nil {
-			return "", deployTimeout(task.CommitSha, label)
+			return nil, deployTimeout(task.CommitSha, label)
 		}
 		if err != nil && !errors.Is(err, api.ErrNotFound) {
-			return "", fmt.Errorf("查询 Beta 部署失败: %w", err)
+			return nil, fmt.Errorf("查询 Beta 部署失败: %w", err)
 		}
 		if err == nil {
 			beta := overview.Env(envBeta)
 			if beta != nil && beta.CommitSha == task.CommitSha && beta.BuildTaskID == id {
 				switch beta.Status {
 				case "Ready":
-					return beta.URL, nil
+					return overview, nil
 				case "Failed":
-					return "", fmt.Errorf("%w（Beta #%s，Failed）", errBuildFailed, id)
+					return nil, fmt.Errorf("%w（Beta #%s，Failed）", errBuildFailed, id)
 				}
 			}
 		}
 		if err := waitDeployPoll(ctx, task.CommitSha, label); err != nil {
-			return "", err
+			return nil, err
+		}
+	}
+}
+
+// 固定保存版本。即使配置接口返回 Ready，也必须验证该版本已生效。
+func applyDeployConfiguration(ctx context.Context, client *api.Client, appKey string, overview *api.DeploymentOverview, mode deployMode) error {
+	version, err := client.BetaRuntimeConfigurationVersion(ctx, appKey)
+	if ctx.Err() != nil {
+		return fmt.Errorf("%w（读取 Beta 配置版本）", errWaitTimeout)
+	}
+	if err != nil {
+		return fmt.Errorf("读取已保存配置失败: %w", err)
+	}
+	status, err := client.ApplyBetaConfiguration(ctx, appKey, overview)
+	if ctx.Err() != nil {
+		return fmt.Errorf("%w（提交 Beta 配置）", errWaitTimeout)
+	}
+	if err != nil {
+		return fmt.Errorf("提交配置失败: %w", err)
+	}
+	switch status {
+	case "Ready", "Pending":
+		if mode == submitConfiguration {
+			return nil
+		}
+		return waitForConfiguration(ctx, client, overview, version)
+	case "Failed":
+		return fmt.Errorf("%w（配置应用失败）", errBuildFailed)
+	default:
+		return fmt.Errorf("无法识别配置应用回执状态 %q", status)
+	}
+}
+
+// 只接受提交前读到的保存版本。部署内部的目标与生效版本相同也可能是错误的空批次。
+func waitForConfiguration(ctx context.Context, client *api.Client, target *api.DeploymentOverview, version string) error {
+	expected := target.Env(envBeta)
+	for {
+		current, err := client.GetDeploymentOverviewContext(ctx, target.AppKey)
+		if ctx.Err() != nil {
+			return fmt.Errorf("%w（等待 Beta 配置生效）", errWaitTimeout)
+		}
+		if err != nil {
+			return fmt.Errorf("查询配置状态失败: %w", err)
+		}
+		beta := current.Env(envBeta)
+		if current.TenantID != target.TenantID || current.AppKey != target.AppKey || beta == nil ||
+			beta.DeploymentID != expected.DeploymentID || beta.BuildTaskID != expected.BuildTaskID || beta.CommitSha != expected.CommitSha {
+			return errors.New("等待配置生效时 Beta 部署已变更")
+		}
+		if beta.ConfigurationStatus == "Failed" || beta.Status == "Failed" {
+			return fmt.Errorf("%w（Beta 配置应用失败）", errBuildFailed)
+		}
+		stale := beta.ConfigurationStatus == "Applied" && beta.ConfigurationVersion == expected.AppliedConfigurationVersion &&
+			beta.ConfigurationAppliedAt == expected.ConfigurationAppliedAt
+		if beta.ConfigurationVersion != version && !stale {
+			return errors.New("部署返回的配置版本与已保存的 Beta 配置不一致，请检查应用键或并发变更")
+		}
+		if beta.Status == "Ready" && beta.ConfigurationStatus == "Applied" &&
+			beta.ConfigurationVersion == version && beta.AppliedConfigurationVersion == version {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%w（等待 Beta 配置生效）", errWaitTimeout)
+		case <-time.After(buildPollInterval):
 		}
 	}
 }
@@ -366,7 +481,7 @@ func waitDeployPoll(ctx context.Context, sha, label string) error {
 }
 
 func deployTimeout(sha, label string) error {
-	return fmt.Errorf("%w（%s，%s），可稍后通过 makecli app deploy --status --wait 继续等待", errWaitTimeout, shortSha(sha), label)
+	return fmt.Errorf("%w（%s，%s），可通过 makecli app deploy --status --wait 只读查询代码部署进度", errWaitTimeout, shortSha(sha), label)
 }
 
 // buildStatusView 是构建状态的呈现视图：BuildTask 全字段平铺 + 成功后补充的环境访问 URL。

@@ -479,13 +479,26 @@ makecli app secret add OPENAI_API_KEY --appRole prod
 printf '%s' "$OPENAI_API_KEY" | makecli app secret add OPENAI_API_KEY --from-stdin
 ```
 
-固定写入 runtime，`--appRole beta|prod` 默认 `beta`，角色原样传给 API；后端 context 仍使用 `--context production`。同名同类型配置更新，拒绝跨类型覆盖。保存后在下一次部署生效。密钥输入显示掩码，交互提示写入 stderr，支持 `--output auto|table|json`；debug 隐藏密钥写入的请求及响应正文，列表请求正常展示筛选与分页，响应仅移除密钥值。`--from-stdin` 允许空值、保留空格和内部换行，仅去除一个末尾 LF 或 CRLF，值最多 32 KiB。
+固定写入 runtime，`--appRole beta|prod` 默认 `beta`，角色原样传给 API；后端 context 仍使用 `--context production`。同名同类型配置更新，拒绝跨类型覆盖。保存后需要应用配置才能生效。密钥输入显示掩码，交互提示写入 stderr，支持 `--output auto|table|json`；debug 隐藏密钥写入的请求及响应正文，列表请求正常展示筛选与分页，响应仅移除密钥值。`--from-stdin` 允许空值、保留空格和内部换行，仅去除一个末尾 LF 或 CRLF，值最多 32 KiB。
 
-`variable put <KEY> <VALUE>` 只更新已存在的普通变量，保留原有说明，支持空字符串；变量不存在、读取失败或类型为密钥时返回错误，不创建变量。更新在下一次部署生效。
+`variable put <KEY> <VALUE>` 只更新已存在的普通变量，保留原有说明，支持空字符串；变量不存在、读取失败或类型为密钥时返回错误，不创建变量。更新后需应用配置。
 
-`secret put <KEY>` 只更新已存在的密钥，保留说明；输入方式与 `secret add` 一致，支持掩码输入和 `--from-stdin`，不接受值参数。`secret list` 仅列出密钥元数据，支持 `--page`、`--size` 和 `--output`，表格值显示 `(encrypted)`、JSON 省略 value。`secret delete` 只删除密钥，输入 key 确认或使用 `--yes/-y`；非交互环境必须显式使用 `--yes`。更新与删除均在下次部署生效，不改写 app.yaml 的 requiredSecrets 声明。
+`secret put <KEY>` 只更新已存在的密钥，保留说明；输入方式与 `secret add` 一致，支持掩码输入和 `--from-stdin`，不接受值参数。`secret list` 仅列出密钥元数据，支持 `--page`、`--size` 和 `--output`，表格值显示 `(encrypted)`、JSON 省略 value。`secret delete` 只删除密钥，输入 key 确认或使用 `--yes/-y`；非交互环境必须显式使用 `--yes`。更新与删除均需应用配置才能生效，不改写 app.yaml 的 requiredSecrets 声明。
 
 `variable list` 固定查询 runtime，列出普通变量及密钥元数据，密钥值显示 `(encrypted)`；`--page` 默认 1，`--size` 默认 20（1–100），JSON 包含 `data` 与 `pagination`。`variable delete` 仅删除普通变量，默认输入 key 确认，`--yes/-y` 跳过；非交互环境必须显式使用 `--yes`。删除不会触发部署或改写 app.yaml；若变量仍在 `properties.vars` 中，后续 apply 会重新创建它。
+
+#### 将配置应用到 Beta
+
+在应用项目中执行 `makecli app deploy` 会应用 Beta 环境当前保存的全部运行时变量和密钥，包括其他人保存的更改和删除。只改配置时可以直接部署同一提交。生产环境配置不受影响。部署账号需要有读取 Beta 配置列表和应用配置的权限。
+
+```bash
+makecli app variable add LOG_LEVEL debug
+makecli app deploy --wait --timeout 8m
+```
+
+- 普通部署推送完成并启动本机后台任务后立即返回，输出临时日志路径。后台任务最多用 5 分钟等待对应构建和 Beta 就绪并提交配置，提交后退出。前台成功仅表示推送和任务启动成功。
+- `--wait` 在前台等待配置生效，确认运行版本与提交配置前读取的保存版本一致。构建、Beta 就绪和配置共用 `--timeout`，默认 5 分钟。CI 或短生命周期容器建议使用此模式，以免本机退出时终止后台任务。
+- `--status` 和 `--status --wait` 只查询代码部署，不提交配置。若超时或提交失败，可在相同项目和后端重新执行 `app deploy --wait`。已生效且未变化的配置由部署服务幂等处理。
 
 ---
 

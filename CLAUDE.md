@@ -1,5 +1,5 @@
 # makecli - qfeius 的命令行工具
-Go 1.25.8 + github.com/spf13/cobra + github.com/go-git/go-git/v5（app init/create/deploy 纯 Go 操作 git，不 shell-out，二进制自包含；deploy 是「纯 push 已提交状态」，提交时机交还用户）+ charm.land/huh/v2（app delete 删除确认交互表单；go directive 因其要求顶到 1.25.8，需 ≥1.25.8 工具链构建）
+Go 1.25.8 + github.com/spf13/cobra + github.com/go-git/go-git/v5（app init/create/deploy 纯 Go 操作 git，不 shell-out，二进制自包含；deploy 只推送已提交状态，Beta 就绪后应用运行配置，提交时机交还用户）+ charm.land/huh/v2（app delete 删除确认交互表单；go directive 因其要求顶到 1.25.8，需 ≥1.25.8 工具链构建）
 
 <directory>
 

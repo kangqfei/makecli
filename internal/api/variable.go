@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 client.go 的 Client.do / Client.post / checkGetResult / authFailedErr / metaVersion、secret.go 的密钥脱敏，encoding/json、fmt
- * [OUTPUT]: 对外提供 Variable / VariableProperties 类型及 Client.GetVariable / ListVariables / CreateVariable / UpdateVariable / DeleteVariable；包内 getVariable 按类型查询
+ * [OUTPUT]: 对外提供 Variable / VariableProperties 类型及 Client.BetaRuntimeConfigurationVersion / GetVariable / ListVariables / CreateVariable / UpdateVariable / DeleteVariable；包内 getVariable 按类型查询
  * [POS]: 已知 appKey 时通过 ForApp 副本携带 X-Make-App-Key；internal/api 的配置 CRUD-L，appRole 由服务端解析实际 AppKey；Get/List 保留真实身份并校验 key/scope，列表按 properties.scope 筛选
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -8,8 +8,10 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 )
 
 const variablePath = "/secret/v1/variable"
@@ -83,15 +85,7 @@ func (c *Client) ListVariables(appKey, scope string, page, size int) ([]Variable
 
 func (c *Client) listVariables(appKey, scope, resourceType string, page, size int) ([]Variable, int, error) {
 	c = c.ForApp(appKey)
-	filter := "properties.scope == '" + scope + "'"
-	if resourceType != "" {
-		filter += " && type == '" + resourceType + "'"
-	}
-	body := map[string]any{
-		"appKey":     appKey,
-		"filter":     expression(filter),
-		"pagination": map[string]int{"page": page, "size": size},
-	}
+	body := variableListBody(appKey, scope, resourceType, page, size)
 	var result struct {
 		Code       int             `json:"code"`
 		Message    string          `json:"msg"`
@@ -176,4 +170,52 @@ func (c *Client) writeVariable(target string, variable Variable) error {
 		return redactSecretError(err, variable.Properties.Value)
 	}
 	return c.post(target, variablePath, body)
+}
+
+// variableListBody 保持部署校验与变量列表使用同一筛选规则。
+func variableListBody(appKey, scope, resourceType string, page, size int) map[string]any {
+	filter := "properties.scope == '" + scope + "'"
+	if resourceType != "" {
+		filter += " && type == '" + resourceType + "'"
+	}
+	return map[string]any{
+		"appKey":     appKey,
+		"filter":     expression(filter),
+		"pagination": map[string]int{"page": page, "size": size},
+	}
+}
+
+// BetaRuntimeConfigurationVersion 对照 Secret Service 的完整 runtime 列表。只解码身份及版本，调试时隐藏响应正文。
+func (c *Client) BetaRuntimeConfigurationVersion(ctx context.Context, betaKey string) (string, error) {
+	scoped := c.ForApp(betaKey).secretClient()
+	scoped.appRole = RoleBeta
+	body := variableListBody(betaKey, "runtime", "", 1, 100)
+	var result struct {
+		Code       int    `json:"code"`
+		Version    string `json:"configurationVersion"`
+		Pagination struct {
+			Total *int `json:"total"`
+		} `json:"pagination"`
+		Data []struct {
+			AppKey     string `json:"appKey"`
+			Properties struct {
+				Scope string `json:"scope"`
+			} `json:"properties"`
+		} `json:"data"`
+	}
+	if err := scoped.requestContext(ctx, http.MethodPost, "MakeService.ListResources", variablePath, body, &result); err != nil {
+		return "", err
+	}
+	if result.Code != http.StatusOK {
+		return "", fmt.Errorf("查询 Beta 配置版本失败 [%d]", result.Code)
+	}
+	if result.Version == "" || result.Data == nil || result.Pagination.Total == nil || len(result.Data) != *result.Pagination.Total {
+		return "", fmt.Errorf("保存的 Beta 配置版本或列表不完整")
+	}
+	for _, item := range result.Data {
+		if item.AppKey != betaKey || item.Properties.Scope != "runtime" {
+			return "", fmt.Errorf("保存的配置与目标 Beta 应用或作用域不匹配")
+		}
+	}
+	return result.Version, nil
 }

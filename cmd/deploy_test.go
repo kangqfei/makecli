@@ -1,6 +1,6 @@
 /**
- * [INPUT]: deploy.go、临时 Git 仓库与本地裸仓库、httptest 构建与部署总览快照。
- * [OUTPUT]: 覆盖帮助中的构建与就绪说明、推送门控、SHA 固定、Pushed 与 Deployed 时序、构建及 Beta 等待、失败退出码和 JSON 输出。
+ * [INPUT]: deploy.go、临时 Git 仓库与本地裸仓库、httptest 构建、部署总览与配置版本与配置应用接口。
+ * [OUTPUT]: 覆盖帮助中的构建与就绪说明、推送门控、SHA 固定、Pushed 与 Deployed 时序、构建、Beta 及配置生效等待、失败退出码和 JSON 输出。
  * [POS]: cmd/deploy.go 的命令与回归测试。pushCurrentHead 同时供 clone_test.go 准备本地仓库。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -36,6 +37,14 @@ type pushCall struct {
 
 func (p *pushCall) install(t *testing.T) {
 	t.Helper()
+	oldSchedule := scheduleDeployConfiguration
+	scheduleDeployConfiguration = func(appKey, sha string) (string, error) {
+		if !p.called || p.err != nil || sha != headSha(t) || appKey == "" {
+			t.Fatalf("background work scheduled without a matching push")
+		}
+		return "test.log", nil
+	}
+	t.Cleanup(func() { scheduleDeployConfiguration = oldSchedule })
 	old := gitPushFunc
 	gitPushFunc = func(_ *git.Repository, _, cloneURL, token string, force bool) error {
 		p.called = true
@@ -416,7 +425,10 @@ func TestDeployTargetsBeta(t *testing.T) {
 		t.Errorf("deploy target = %q, want the beta pair app repo", p.cloneURL)
 	}
 	if !strings.Contains(out, "Pushed 'myapp' to beta") || strings.Contains(out, "Deployed") {
-		t.Errorf("output should only confirm the push, got: %q", out)
+		t.Errorf("output should confirm the push without claiming readiness, got: %q", out)
+	}
+	if !strings.Contains(out, "Background configuration log:") {
+		t.Errorf("bare deploy must schedule runtime configuration: %q", out)
 	}
 }
 
@@ -725,6 +737,15 @@ func newBuildSeqMeta(t *testing.T, seq ...map[string]any) (*httptest.Server, *in
 
 func newDeploySeqMeta(t *testing.T, overview http.HandlerFunc, seq ...map[string]any) (*httptest.Server, *int) {
 	t.Helper()
+	return newDeployServer(t, overview, nil, seq...)
+}
+
+func readyConfiguration(w http.ResponseWriter, _ *http.Request) {
+	_, _ = fmt.Fprint(w, `{"code":200,"data":{"status":"Ready","deploymentID":"beta-id","buildTaskId":"654"}}`)
+}
+
+func newDeployServer(t *testing.T, overview, apply http.HandlerFunc, seq ...map[string]any) (*httptest.Server, *int) {
+	t.Helper()
 	calls := new(int)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -733,6 +754,26 @@ func newDeploySeqMeta(t *testing.T, overview http.HandlerFunc, seq ...map[string
 			i := min(*calls, len(seq)-1)
 			*calls++
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "msg": "success", "data": seq[i]})
+		case r.URL.Path == "/api/make/secret/v1/variable":
+			var req struct {
+				AppKey     string             `json:"appKey"`
+				Pagination struct{ Size int } `json:"pagination"`
+			}
+			if apply == nil || json.NewDecoder(r.Body).Decode(&req) != nil || req.AppKey != "myapp_beta_" || req.Pagination.Size != 100 ||
+				r.Header.Get("X-Make-Target") != "MakeService.ListResources" || r.URL.Query().Get("appRole") != "beta" {
+				t.Error("expected a complete configuration snapshot for the physical Beta app")
+			}
+			_, _ = fmt.Fprint(w, `{"code":200,"configurationVersion":"new","data":[{"appKey":"myapp_beta_","key":"TEST_VARIABLE","type":"Make.Variable","properties":{"scope":"runtime"}}],"pagination":{"total":1}}`)
+		case r.URL.Path == "/api/make/deployment/v1/deployment/configuration/apply":
+			if apply == nil {
+				t.Error("unexpected runtime configuration mutation")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if r.Header.Get("X-Make-App-Key") != "myapp_beta_" {
+				t.Error("application must use actual Beta key")
+			}
+			apply(w, r)
 		case strings.Contains(r.URL.Path, "/deployment/v1/deployment/overview"):
 			if overview != nil {
 				overview(w, r)
@@ -741,8 +782,8 @@ func newDeploySeqMeta(t *testing.T, overview http.HandlerFunc, seq ...map[string
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"code": 200, "msg": "success",
 				"data": map[string]any{
-					"appKey":     "myapp",
-					"preview":    map[string]any{"status": "Ready", "url": previewURLFixture, "commitSha": seq[len(seq)-1]["commitSha"], "buildTaskID": "654"},
+					"appKey": r.Header.Get("X-Make-App-Key"), "tenantID": "90",
+					"preview":    map[string]any{"configurationStatus": "Applied", "configurationVersion": "new", "appliedConfigurationVersion": "new", "deploymentID": "beta-id", "status": "Ready", "url": previewURLFixture, "commitSha": seq[len(seq)-1]["commitSha"], "buildTaskID": "654"},
 					"production": map[string]any{"status": "Ready", "url": productionURLFixture},
 				},
 			})
@@ -1050,19 +1091,19 @@ func TestDeployWaitAfterPush(t *testing.T) {
 		{Status: "Ready", CommitSha: sha[:7], BuildTaskID: "654"},
 		{Status: "Ready", CommitSha: sha, BuildTaskID: "653"},
 		{Status: "Pending", CommitSha: sha, BuildTaskID: "654"},
-		{Status: "Ready", CommitSha: sha, BuildTaskID: "654", URL: previewURLFixture},
+		{Status: "Ready", CommitSha: sha, BuildTaskID: "654", DeploymentID: "beta-id", URL: previewURLFixture, ConfigurationStatus: "Applied", ConfigurationVersion: "new", AppliedConfigurationVersion: "new"},
 	}
 	reads := 0
-	srv, calls := newDeploySeqMeta(t, func(w http.ResponseWriter, _ *http.Request) {
+	srv, calls := newDeployServer(t, func(w http.ResponseWriter, _ *http.Request) {
 		reads++
 		if reads == 1 {
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 404})
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "data": map[string]any{
-			"preview": frames[min(reads-2, len(frames)-1)], "production": frames[len(frames)-1],
+			"tenantID": "90", "appKey": "myapp_beta_", "preview": frames[min(reads-2, len(frames)-1)], "production": frames[len(frames)-1],
 		}})
-	}, map[string]any{}, taskSnap(sha, "PENDING", ""), taskSnap(sha, "SUCCESS", "DEPLOY"))
+	}, readyConfiguration, map[string]any{}, taskSnap(sha, "PENDING", ""), taskSnap(sha, "SUCCESS", "DEPLOY"))
 	stubMetaServer(t, srv.URL)
 	cmd := newDeployCmd()
 	cmd.SetArgs([]string{"--wait", "--timeout", "2s"})
@@ -1071,7 +1112,7 @@ func TestDeployWaitAfterPush(t *testing.T) {
 			t.Errorf("deploy --wait: %v", err)
 		}
 	})
-	if !p.called || *calls != 3 || reads != 5 {
+	if !p.called || *calls != 3 || reads != 6 {
 		t.Errorf("push=%t, build queries=%d, overview queries=%d", p.called, *calls, reads)
 	}
 	if strings.Count(out, "Deployed") != 1 {
@@ -1089,7 +1130,7 @@ func TestDeployWaitAfterPush(t *testing.T) {
 func TestDeployWaitTracksPushedCommit(t *testing.T) {
 	setupDeployEnv(t)
 	sha := headSha(t)
-	srv, _ := newBuildSeqMeta(t, taskSnap(sha, "SUCCESS", "DEPLOY"))
+	srv, _ := newDeployServer(t, nil, readyConfiguration, taskSnap(sha, "SUCCESS", "DEPLOY"))
 	stubMetaServer(t, srv.URL)
 	push := gitPushFunc
 	gitPushFunc = func(repo *git.Repository, pushedSHA, url, token string, force bool) error {
@@ -1177,6 +1218,9 @@ func TestDeployWaitNoPrematureReceipt(t *testing.T) {
 			out := captureStdout(t, func() { err = cmd.Execute() })
 			if err != nil && tc.build == "SUCCESS" && (strings.Contains(err.Error(), "构建未成功") || strings.Contains(err.Error(), "等待构建超时")) {
 				t.Errorf("successful build reported as a build error: %v", err)
+			}
+			if tc.exit == 124 && !strings.Contains(err.Error(), "app deploy --wait") {
+				t.Errorf("timeout must explain how to retry configuration submission: %v", err)
 			}
 			if ExitCode(err) != tc.exit || !strings.Contains(out, "Pushed") || strings.Contains(out, "Deployed") || strings.Contains(out, "URL:") {
 				t.Errorf("want exit %d and only push receipt, got %v, output %q", tc.exit, err, out)
@@ -1356,5 +1400,134 @@ func TestDeployTargetsHostingApp(t *testing.T) {
 				t.Errorf("repository appKey = %q, want %q", repoKey, tt.wantRepoKey)
 			}
 		})
+	}
+}
+
+func TestDeployRuntimeConfiguration(t *testing.T) {
+	type snapshot map[string]string
+	stale := snapshot{"configurationStatus": "Applied", "configurationVersion": "old", "appliedConfigurationVersion": "old"}
+	applied := snapshot{"configurationStatus": "Applied", "configurationVersion": "new", "appliedConfigurationVersion": "new"}
+	applying := snapshot{"configurationStatus": "Applying", "configurationVersion": "new", "appliedConfigurationVersion": "old"}
+	empty := snapshot{"configurationStatus": "Applied", "configurationVersion": "empty", "appliedConfigurationVersion": "empty"}
+	for _, tc := range []struct {
+		name                                             string
+		statusOnly, noTenant, noDeploymentID, slowSubmit bool
+		receipt                                          string
+		frames                                           []snapshot
+		exit                                             int
+	}{
+		{name: "apply and wait", frames: []snapshot{applying, {"configurationStatus": "Applied", "configurationVersion": "new", "appliedConfigurationVersion": "old"}, applied}},
+		{name: "status only", statusOnly: true},
+		{name: "no deployment ID", noDeploymentID: true, exit: 1},
+		{name: "no tenant", noTenant: true, exit: 1},
+		{name: "API rejected", receipt: `{"code":403,"msg":"denied"}`, exit: 1},
+		{name: "wrong receipt", receipt: `{"code":200,"data":{"status":"Ready","deploymentID":"prod-id","buildTaskId":"654"}}`, exit: 1},
+		{name: "configuration failed", frames: []snapshot{{"configurationStatus": "Failed"}}, exit: 2},
+		{name: "replaced build", frames: []snapshot{{"buildTaskID": "655"}}, exit: 1},
+		{name: "stuck applying", frames: []snapshot{applying}, exit: 124},
+		{name: "slow submit", slowSubmit: true, exit: 124},
+		{name: "replaced batch", frames: []snapshot{applying, {"configurationVersion": "other"}}, exit: 1},
+		{name: "stale snapshot", frames: []snapshot{stale, applied}},
+		{name: "empty batch after Pending", frames: []snapshot{empty}, exit: 1},
+		{name: "empty batch after Ready", receipt: `{"code":200,"data":{"status":"Ready","deploymentID":"beta-id","buildTaskId":"654"}}`, frames: []snapshot{empty}, exit: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupDeployEnv(t)
+			stubPollInterval(t)
+			sha := headSha(t)
+			reads, writes := 0, 0
+			overview := func(w http.ResponseWriter, _ *http.Request) {
+				reads++
+				beta := snapshot{"status": "Ready", "commitSha": sha, "buildTaskID": "654", "deploymentID": "beta-id"}
+				switch {
+				case writes == 0:
+					maps.Copy(beta, stale)
+				case len(tc.frames) > 0:
+					maps.Copy(beta, tc.frames[min(reads-2, len(tc.frames)-1)])
+				default:
+					t.Error("unexpected poll after submission")
+				}
+				data := map[string]any{"tenantID": "90", "appKey": "myapp_beta_", "preview": beta, "production": snapshot{"deploymentID": "prod-id"}}
+				if tc.noDeploymentID {
+					delete(beta, "deploymentID")
+				}
+				if tc.noTenant {
+					delete(data, "tenantID")
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "data": data})
+			}
+			apply := func(w http.ResponseWriter, r *http.Request) {
+				writes++
+				if reads != 1 || r.Method != "POST" || r.URL.RawQuery != "appRole=beta" ||
+					r.Header.Get("X-Make-Target") != "MakeService.UpdateResource" ||
+					r.Header.Get("X-Make-App-Key") != "myapp_beta_" || r.Header.Get("X-Make-Source") != "cli" {
+					t.Errorf("invalid apply request after %d reads: %s %s", reads, r.Method, r.URL)
+				}
+				var body map[string]string
+				want := map[string]string{"tenantID": "90", "appKey": "myapp_beta_", "deploymentID": "beta-id"}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !maps.Equal(body, want) {
+					t.Errorf("unexpected apply body %v, err %v", body, err)
+				}
+				if tc.slowSubmit {
+					select {
+					case <-r.Context().Done():
+					case <-time.After(time.Second):
+						t.Error("submit exceeded timeout")
+					}
+					return
+				}
+				if tc.receipt != "" {
+					_, _ = fmt.Fprint(w, tc.receipt)
+					return
+				}
+				_, _ = fmt.Fprint(w, `{"code":200,"data":{"status":"Pending","deploymentID":"beta-id","buildTaskId":"654"}}`)
+			}
+			srv, _ := newDeployServer(t, overview, apply, taskSnap(sha, "SUCCESS", "DEPLOY"))
+			stubMetaServer(t, srv.URL)
+			var err error
+			out := captureStdout(t, func() {
+				if tc.statusOnly {
+					err = runDeployStatus(true, time.Second, outputTable)
+				} else {
+					err = runDeploy(false, 250*time.Millisecond)
+				}
+			})
+			wantWrites := 1
+			if tc.statusOnly || tc.noTenant || tc.noDeploymentID {
+				wantWrites = 0
+			}
+			if writes != wantWrites || ExitCode(err) != tc.exit || (tc.exit == 0 && (reads != len(tc.frames)+1 || !strings.Contains(out, "Deployed"))) {
+				t.Fatalf("writes=%d reads=%d err=%v output=%q", writes, reads, err, out)
+			}
+			if tc.exit != 0 && (strings.Contains(out, "Deployed") || !strings.Contains(err.Error(), "配置")) {
+				t.Fatalf("premature success or missing configuration error: %q %v", out, err)
+			}
+		})
+	}
+}
+
+func TestDeployUnchangedCommitAppliesConfiguration(t *testing.T) {
+	setupDeployEnv(t)
+	sha := headSha(t)
+	remote := newBareRemote(t)
+	repo, err := openRepo()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pushHead(repo, sha, remote, "", false); err != nil {
+		t.Fatal(err)
+	}
+	gitPushFunc = func(r *git.Repository, commit, _, _ string, force bool) error {
+		return pushHead(r, commit, remote, "", force)
+	}
+	writes := 0
+	srv, _ := newDeployServer(t, nil, func(w http.ResponseWriter, r *http.Request) {
+		writes++
+		readyConfiguration(w, r)
+	}, taskSnap(sha, "SUCCESS", "DEPLOY"))
+	stubMetaServer(t, srv.URL)
+	out := captureStdout(t, func() { err = runDeploy(false, time.Second) })
+	if err != nil || writes != 1 || !strings.Contains(out, "Deployed") {
+		t.Fatalf("unchanged commit: writes=%d err=%v output=%q", writes, err, out)
 	}
 }

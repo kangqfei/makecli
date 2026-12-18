@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 variable.go、Client、debugSink 与错误哨兵，bytes、encoding/json、errors、httptest、http、strings、testing
- * [OUTPUT]: 验证变量 CRUD-L 的角色解析 AppKey、类型/scope/分页、空值、错误分类、损坏回执拒绝与 debug 密钥值脱敏
+ * [OUTPUT]: 验证 Beta 运行配置版本及变量 CRUD-L 的角色解析 AppKey、类型/scope/分页、空值、错误分类、损坏回执拒绝与 debug 密钥值脱敏
  * [POS]: internal/api 的变量协议测试，全部请求发往本地 httptest 服务
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -271,5 +271,30 @@ func TestVariableWriteErrors(t *testing.T) {
 	}
 	if err := client.CreateVariable(Variable{}); err == nil {
 		t.Fatal("expected transport error")
+	}
+}
+
+func TestBetaRuntimeConfigurationVersion(t *testing.T) {
+	for _, tc := range []struct{ name, payload, want string }{
+		{"empty after deletion", `{"code":200,"configurationVersion":"empty","data":[],"pagination":{"total":0}}`, "empty"},
+		{"incomplete list", `{"code":200,"configurationVersion":"part","data":[],"pagination":{"total":3}}`, ""},
+		{"wrong app", `{"code":200,"configurationVersion":"wrong","data":[{"appKey":"prod","properties":{"scope":"runtime"}}],"pagination":{"total":1}}`, ""},
+		{"missing version", `{"code":200,"data":[],"pagination":{"total":0}}`, ""},
+		{"missing data", `{"code":200,"configurationVersion":"empty","pagination":{"total":0}}`, ""},
+		{"access denied", `{"code":403,"msg":"denied"}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("X-Make-App-Key") != "actual_beta_" || r.URL.Query().Get("appRole") != "beta" {
+					t.Error("incorrect app scope")
+				}
+				_, _ = w.Write([]byte(tc.payload))
+			}))
+			defer srv.Close()
+			got, err := New(srv.URL, "token").BetaRuntimeConfigurationVersion(t.Context(), "actual_beta_")
+			if got != tc.want || (err == nil) != (tc.want != "") {
+				t.Fatalf("version=%q err=%v", got, err)
+			}
+		})
 	}
 }
