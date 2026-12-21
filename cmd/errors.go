@@ -12,7 +12,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"regexp"
 	"strings"
+	"unicode"
 
 	"github.com/qfeius/makecli/internal/api"
 	"github.com/qfeius/makecli/internal/config"
@@ -116,20 +119,113 @@ type jsonAgentError struct {
 
 const defaultUnknownOutcomeHint = "远端写入结果未知，请先核对目标环境当前状态后再决定是否重试。"
 
-// recoveryGlobalFlags 为恢复核对命令补齐非默认 --context / --profile 定位参数，严禁拼入 token 或凭据。
+var ansiEscapePattern = regexp.MustCompile(`\x1b(?:\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[\x40-\x5a\x5c\x5e\x5f])|\x{009b}[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]`)
+
+func stripANSIEscapes(s string) string {
+	if strings.IndexByte(s, 0x1b) < 0 && !strings.Contains(s, "\u009b") {
+		return s
+	}
+	return ansiEscapePattern.ReplaceAllString(s, "")
+}
+
+func needsMultilineSanitize(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 || c == 0x7f || (c < 0x20 && c != '\n') {
+			return true
+		}
+	}
+	return false
+}
+
+// sanitizeTerminalInlineText 移除远端文本中的 ANSI 转义序列、控制字符、Unicode 行分隔符与双向文本控制符，
+// 防止终端控制序列注入或视觉欺骗；保留正常中文与可见字符。
+func sanitizeTerminalInlineText(s string) string {
+	stripped := stripANSIEscapes(s)
+	var b strings.Builder
+	b.Grow(len(stripped))
+	lastSpace := false
+	for _, r := range strings.TrimSpace(stripped) {
+		if unicode.In(r, unicode.Cf) {
+			continue
+		}
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			if !lastSpace {
+				b.WriteByte(' ')
+				lastSpace = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		lastSpace = unicode.IsSpace(r)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// sanitizeTerminalMultilineText 清理面向终端的多行文本中的 ANSI 序列、控制字符、行/段分隔符与双向格式符，
+// 仅保留正常换行与可见文本，防止服务端错误消息向终端注入转义序列。
+func sanitizeTerminalMultilineText(s string) string {
+	if !needsMultilineSanitize(s) {
+		return s
+	}
+	stripped := strings.ReplaceAll(stripANSIEscapes(s), "\r\n", "\n")
+	var b strings.Builder
+	b.Grow(len(stripped))
+	for _, r := range stripped {
+		if r == '\n' {
+			b.WriteRune('\n')
+			continue
+		}
+		if unicode.In(r, unicode.Cf) {
+			continue
+		}
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func isShellSafeRune(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+		r == '.' || r == '_' || r == ':' || r == '@' || r == '/' || r == '-'
+}
+
+// shellQuoteArg 对恢复核对命令中的参数做 POSIX 安全引用；常规安全标识符原样输出，含空格或特殊字符时用单引号包裹。
+func shellQuoteArg(s string) string {
+	clean := sanitizeTerminalInlineText(s)
+	if clean == "" {
+		return "''"
+	}
+	safe := true
+	for _, r := range clean {
+		if !isShellSafeRune(r) {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return clean
+	}
+	return "'" + strings.ReplaceAll(clean, "'", `'\''`) + "'"
+}
+
+// recoveryGlobalFlags 为恢复核对命令补齐目标 --context / --profile 定位参数，严禁拼入 token 或凭据。
 func recoveryGlobalFlags(epContext string) string {
 	var flags []string
-	ctxName := strings.TrimSpace(Context)
+	ctxName := strings.TrimSpace(firstNonEmpty(Context, os.Getenv(EnvContext)))
 	if ctxName == "" {
 		if resolved := strings.TrimSpace(epContext); resolved != "" && resolved != config.DefaultContext {
 			ctxName = resolved
 		}
 	}
 	if ctxName != "" {
-		flags = append(flags, "--context "+ctxName)
+		flags = append(flags, "--context "+shellQuoteArg(ctxName))
 	}
 	if prof := strings.TrimSpace(Profile); prof != "" && prof != "default" {
-		flags = append(flags, "--profile "+prof)
+		flags = append(flags, "--profile "+shellQuoteArg(prof))
 	}
 	if len(flags) == 0 {
 		return ""
@@ -238,15 +334,15 @@ func reportExecuteError(w io.Writer, err error) {
 		applyOutcome(&out)
 		_ = json.NewEncoder(w).Encode(out)
 	case errors.Is(err, api.ErrAuthFailed):
-		_, _ = fmt.Fprintln(w, "error:", authFailedHint(err))
+		_, _ = fmt.Fprintln(w, "error:", sanitizeTerminalMultilineText(authFailedHint(err)))
 	default:
-		_, _ = fmt.Fprintln(w, "error:", err)
+		_, _ = fmt.Fprintln(w, "error:", sanitizeTerminalMultilineText(err.Error()))
 		if outcomeUnknown {
 			hint := defaultUnknownOutcomeHint
 			if ctxErr != nil && ctxErr.RecoveryHint != "" {
 				hint = ctxErr.RecoveryHint
 			}
-			_, _ = fmt.Fprintln(w, "hint:", hint)
+			_, _ = fmt.Fprintln(w, "hint:", sanitizeTerminalMultilineText(hint))
 		}
 	}
 }

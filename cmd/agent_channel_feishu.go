@@ -261,7 +261,7 @@ func wrapFeishuWriteOutcomeError(stage, agentKey, appKey, epContext string, err 
 		if !errors.Is(wrapped, secureinput.ErrSubmitOutcomeUnknown) {
 			wrapped = fmt.Errorf("%w: %w", secureinput.ErrSubmitOutcomeUnknown, err)
 		}
-		cmdHint := fmt.Sprintf("makecli agent channel status %s --app %s --channel feishu%s", agentKey, appKey, recoveryGlobalFlags(epContext))
+		cmdHint := fmt.Sprintf("makecli agent channel status %s --app %s --channel feishu%s", shellQuoteArg(agentKey), shellQuoteArg(appKey), recoveryGlobalFlags(epContext))
 		return &commandErrorContext{
 			Stage:        stage,
 			ResourceKey:  agentKey,
@@ -272,20 +272,21 @@ func wrapFeishuWriteOutcomeError(stage, agentKey, appKey, epContext string, err 
 	return err
 }
 
-func wrapFeishuPollError(agentKey, appKey, sessionID string, err error) error {
-	resume := fmt.Sprintf("makecli agent channel feishu register %s --app %s --session-id %s", agentKey, appKey, sessionID)
+func wrapFeishuPollError(agentKey, appKey, sessionID, epContext string, err error) error {
+	cleanSession := sanitizeTerminalInlineText(sessionID)
+	resume := fmt.Sprintf("makecli agent channel feishu register %s --app %s --session-id %s%s", shellQuoteArg(agentKey), shellQuoteArg(appKey), shellQuoteArg(sessionID), recoveryGlobalFlags(epContext))
 	var cause error
 	var msg string
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		cause = fmt.Errorf("%w: %w", errWaitTimeout, err)
-		msg = fmt.Sprintf("feishu registration timed out (sessionId=%s; resume with: %s)", sessionID, resume)
+		msg = fmt.Sprintf("feishu registration timed out (sessionId=%s; resume with: %s)", cleanSession, resume)
 	case errors.Is(err, context.Canceled):
 		cause = fmt.Errorf("%w: %w", errLogsInterrupted, err)
-		msg = fmt.Sprintf("feishu registration interrupted (sessionId=%s; resume with: %s)", sessionID, resume)
+		msg = fmt.Sprintf("feishu registration interrupted (sessionId=%s; resume with: %s)", cleanSession, resume)
 	default:
 		cause = err
-		msg = fmt.Sprintf("feishu registration poll failed (sessionId=%s; resume with: %s)", sessionID, resume)
+		msg = fmt.Sprintf("feishu registration poll failed (sessionId=%s; resume with: %s)", cleanSession, resume)
 	}
 	return &commandErrorContext{
 		Stage:        "feishu_registration_poll",
@@ -295,6 +296,13 @@ func wrapFeishuPollError(agentKey, appKey, sessionID string, err error) error {
 		Message:      msg,
 		Err:          cause,
 	}
+}
+
+func formatFeishuLaunchTip(expectedOrgName string) string {
+	if org := sanitizeTerminalInlineText(expectedOrgName); org != "" {
+		return fmt.Sprintf("  提示: 建议直接用手机飞书（已切换到「%s」）扫码；若在电脑浏览器打开，请确认浏览器中的 open.feishu.cn 与桌面飞书客户端均已切换到同一正式企业，避免在错误企业误建应用。", org)
+	}
+	return "  提示: 建议直接用手机飞书扫码；若在电脑浏览器打开，请确认浏览器中的 open.feishu.cn 与桌面飞书客户端均已切换到目标正式企业，避免在错误企业误建应用。"
 }
 
 func inheritFeishuReplacePolicies(cmd *cobra.Command, existing *api.AgentPlugin, invocationMode string, scope *api.ChannelAvailabilityScope, receiveAll bool) (string, *api.ChannelAvailabilityScope, bool) {
@@ -639,13 +647,14 @@ By default prints the authorization link, opens the browser, and polls until com
 			if launchURLErr != nil {
 				displayLaunchURL = safeDisplayFeishuURL(rawLaunchURL)
 			}
-			fmt.Fprintf(os.Stderr, "\n请在飞书/浏览器中打开以下链接并扫码确认授权（会话 %s，有效期 %ds）：\n\n  %s\n", started.SessionID, started.ExpiresIn, displayLaunchURL)
+			fmt.Fprintf(os.Stderr, "\n请在飞书/浏览器中打开以下链接并扫码确认授权（会话 %s，有效期 %ds）：\n\n  %s\n", sanitizeTerminalInlineText(started.SessionID), started.ExpiresIn, sanitizeTerminalInlineText(displayLaunchURL))
 			if started.PrecheckEnabled && started.ExpectedOrgName != "" {
-				fmt.Fprintf(os.Stderr, "  期望企业（预检已启用）: %s\n", started.ExpectedOrgName)
+				fmt.Fprintf(os.Stderr, "  期望企业（预检已启用）: %s\n", sanitizeTerminalInlineText(started.ExpectedOrgName))
 			}
 			if started.UserCode != "" {
-				fmt.Fprintf(os.Stderr, "  确认码: %s\n", started.UserCode)
+				fmt.Fprintf(os.Stderr, "  确认码: %s\n", sanitizeTerminalInlineText(started.UserCode))
 			}
+			fmt.Fprintln(os.Stderr, formatFeishuLaunchTip(started.ExpectedOrgName))
 			fmt.Fprintln(os.Stderr)
 			if !noOpenBrowser {
 				if launchURLErr != nil {
@@ -667,7 +676,7 @@ By default prints the authorization link, opens the browser, and polls until com
 				SessionID: sessionID,
 			})
 			if err != nil {
-				return wrapFeishuPollError(agentKey, s.app, sessionID, err)
+				return wrapFeishuPollError(agentKey, s.app, sessionID, ep.context, err)
 			}
 			switch res.Status {
 			case api.FeishuRegistrationStatusWaiting:
@@ -675,7 +684,7 @@ By default prints the authorization link, opens the browser, and polls until com
 					switch res.PrecheckStatus {
 					case api.FeishuPrecheckStatusMismatch:
 						fmt.Fprintf(os.Stderr, "企业归属预检不匹配（当前扫码组织：%s，期望组织：%s，累计不匹配 %d 次），请切换飞书账号到目标企业后重新扫码...\n",
-							firstNonEmpty(res.PrecheckMismatchOrg, "-"), firstNonEmpty(res.ExpectedOrgName, "-"), max(res.PrecheckMismatchCount, 1))
+							firstNonEmpty(sanitizeTerminalInlineText(res.PrecheckMismatchOrg), "-"), firstNonEmpty(sanitizeTerminalInlineText(res.ExpectedOrgName), "-"), max(res.PrecheckMismatchCount, 1))
 					case api.FeishuPrecheckStatusVerified:
 						fmt.Fprintln(os.Stderr, "企业归属预检已通过，请在飞书中确认授权...")
 					}
@@ -688,25 +697,26 @@ By default prints the authorization link, opens the browser, and polls until com
 					wait = time.Duration(res.PollInterval) * time.Second
 				}
 				if err := feishuSleepFunc(ctx, wait); err != nil {
-					return wrapFeishuPollError(agentKey, s.app, sessionID, err)
+					return wrapFeishuPollError(agentKey, s.app, sessionID, ep.context, err)
 				}
 			case api.FeishuRegistrationStatusCompleted:
 				if s.json() {
 					return writeJSON(res)
 				}
-				return renderFeishuPollResult(res, agentKey, s.app)
+				return renderFeishuPollResult(res, agentKey, s.app, ep.context)
 			case api.FeishuRegistrationStatusExpired:
-				return fmt.Errorf("feishu registration session expired (%s): %s", sessionID, firstNonEmpty(res.Message, "please re-run register"))
+				return fmt.Errorf("feishu registration session expired (%s): %s", sanitizeTerminalInlineText(sessionID), firstNonEmpty(sanitizeTerminalInlineText(res.Message), "please re-run register"))
 			case api.FeishuRegistrationStatusDenied:
-				return fmt.Errorf("feishu registration denied by user: %s", firstNonEmpty(res.Message, "authorization rejected"))
+				return fmt.Errorf("feishu registration denied by user: %s", firstNonEmpty(sanitizeTerminalInlineText(res.Message), "authorization rejected"))
 			case api.FeishuRegistrationStatusTenantMismatch:
 				if res.ErrorCode == "app_id_mismatch" {
 					return fmt.Errorf("feishu app mismatch during upgrade_scopes (appId=%s): %s",
-						firstNonEmpty(res.AppID, "-"), firstNonEmpty(res.Message, "authorized Feishu app does not match the target binding"))
+						firstNonEmpty(sanitizeTerminalInlineText(res.AppID), "-"), firstNonEmpty(sanitizeTerminalInlineText(res.Message), "authorized Feishu app does not match the target binding"))
 				}
-				return fmt.Errorf("feishu tenant mismatch (expected=%s actual=%s): %s", res.ExpectedOrgName, res.ActualOrgName, firstNonEmpty(res.Message, "scan with the matching Feishu organization"))
+				return fmt.Errorf("feishu tenant mismatch (expected=%s actual=%s): %s",
+					sanitizeTerminalInlineText(res.ExpectedOrgName), sanitizeTerminalInlineText(res.ActualOrgName), firstNonEmpty(sanitizeTerminalInlineText(res.Message), "scan with the matching Feishu organization"))
 			default:
-				return fmt.Errorf("unexpected feishu registration status %q: %s", res.Status, res.Message)
+				return fmt.Errorf("unexpected feishu registration status %q: %s", sanitizeTerminalInlineText(res.Status), sanitizeTerminalInlineText(res.Message))
 			}
 		}
 	}
@@ -889,24 +899,24 @@ func renderFeishuConfigReport(r feishuConfigReport) error {
 	table.Header("FIELD", "VALUE")
 	availStr := "-"
 	if r.AvailabilityScope != nil {
-		availStr = r.AvailabilityScope.Mode
+		availStr = sanitizeTerminalInlineText(r.AvailabilityScope.Mode)
 		if r.AvailabilityScope.Mode == "partial" {
 			availStr = fmt.Sprintf("partial (members=%d, depts=%d, sub=%v)",
 				len(r.AvailabilityScope.MemberIDs), len(r.AvailabilityScope.DepartmentIDs), r.AvailabilityScope.IncludeSubdepartments)
 		}
 	}
 	rows := [][]string{
-		{"Channel", r.Channel},
-		{"Binding ID", firstNonEmpty(r.BindingID, "-")},
-		{"Feishu App ID", firstNonEmpty(r.AppID, "-")},
+		{"Channel", sanitizeTerminalInlineText(r.Channel)},
+		{"Binding ID", firstNonEmpty(sanitizeTerminalInlineText(r.BindingID), "-")},
+		{"Feishu App ID", firstNonEmpty(sanitizeTerminalInlineText(r.AppID), "-")},
 		{"Enabled", fmt.Sprint(r.Enabled)},
-		{"State", firstNonEmpty(r.State, "-")},
-		{"Invocation Mode", firstNonEmpty(r.InvocationMode, "-")},
-		{"Capture Mode", firstNonEmpty(r.CaptureMode, "-")},
-		{"Availability", availStr},
-		{"Publish State", firstNonEmpty(r.PublishState, "-")},
-		{"Missing", firstNonEmpty(strings.Join(r.Missing, ", "), "-")},
-		{"Config Version", firstNonEmpty(r.ConfigVersionID, "-")},
+		{"State", firstNonEmpty(sanitizeTerminalInlineText(r.State), "-")},
+		{"Invocation Mode", firstNonEmpty(sanitizeTerminalInlineText(r.InvocationMode), "-")},
+		{"Capture Mode", firstNonEmpty(sanitizeTerminalInlineText(r.CaptureMode), "-")},
+		{"Availability", firstNonEmpty(availStr, "-")},
+		{"Publish State", firstNonEmpty(sanitizeTerminalInlineText(r.PublishState), "-")},
+		{"Missing", firstNonEmpty(sanitizeTerminalInlineText(strings.Join(r.Missing, ", ")), "-")},
+		{"Config Version", firstNonEmpty(sanitizeTerminalInlineText(r.ConfigVersionID), "-")},
 	}
 	if r.DryRun {
 		rows = append(rows, []string{"Dry Run", "true (validated only, not saved)"})
@@ -1242,8 +1252,8 @@ When --app-id is supplied for an unbound agent, creates the initial channel_feis
 				return err
 			}
 			if rep.State != "active" && len(rep.Missing) > 0 {
-				fmt.Printf("\nBinding saved with missing fields (%s). Complete credentials via `makecli agent channel feishu credential %s --app %s` before enabling.\n",
-					strings.Join(rep.Missing, ", "), agentKey, s.app)
+				fmt.Printf("\nBinding saved with missing fields (%s). Complete credentials via `makecli agent channel feishu credential %s --app %s%s` before enabling.\n",
+					sanitizeTerminalInlineText(strings.Join(rep.Missing, ", ")), shellQuoteArg(agentKey), shellQuoteArg(s.app), recoveryGlobalFlags(ep.context))
 			}
 			return nil
 		}
@@ -1454,21 +1464,21 @@ func renderFeishuStart(r *api.FeishuRegistrationStartResponse) error {
 	table.Header("FIELD", "VALUE")
 	safe := safeStartForOutput(r)
 	rows := [][]string{
-		{"Session ID", safe.SessionID},
-		{"Launch URL", safe.LaunchURL()},
-		{"Verification URL", safe.VerificationURL},
+		{"Session ID", sanitizeTerminalInlineText(safe.SessionID)},
+		{"Launch URL", sanitizeTerminalInlineText(safe.LaunchURL())},
+		{"Verification URL", sanitizeTerminalInlineText(safe.VerificationURL)},
 	}
 	if safe.QrVerificationURL != "" {
-		rows = append(rows, []string{"QR Verification URL", safe.QrVerificationURL})
+		rows = append(rows, []string{"QR Verification URL", sanitizeTerminalInlineText(safe.QrVerificationURL)})
 	}
 	if r.PrecheckEnabled {
 		rows = append(rows, []string{"Precheck Enabled", "true"})
 	}
-	if r.ExpectedOrgName != "" {
-		rows = append(rows, []string{"Expected Org", r.ExpectedOrgName})
+	if org := sanitizeTerminalInlineText(r.ExpectedOrgName); org != "" {
+		rows = append(rows, []string{"Expected Org", org})
 	}
 	rows = append(rows,
-		[]string{"User Code", firstNonEmpty(r.UserCode, "-")},
+		[]string{"User Code", firstNonEmpty(sanitizeTerminalInlineText(r.UserCode), "-")},
 		[]string{"Expires In (s)", fmt.Sprint(r.ExpiresIn)},
 		[]string{"Poll Interval (s)", fmt.Sprint(r.PollInterval)},
 	)
@@ -1478,15 +1488,15 @@ func renderFeishuStart(r *api.FeishuRegistrationStartResponse) error {
 	return table.Render()
 }
 
-func renderFeishuPollResult(r *api.FeishuRegistrationPollResponse, agentKey, appKey string) error {
+func renderFeishuPollResult(r *api.FeishuRegistrationPollResponse, agentKey, appKey, epContext string) error {
 	table := tablewriter.NewTable(os.Stdout)
 	table.Header("FIELD", "VALUE")
 	rows := [][]string{
-		{"Status", r.Status},
-		{"Feishu App ID", firstNonEmpty(r.AppID, "-")},
-		{"Publish State", firstNonEmpty(r.FeishuPublishState, "-")},
-		{"Unaudit Version", firstNonEmpty(r.UnauditVersionID, "-")},
-		{"Message", firstNonEmpty(r.Message, "-")},
+		{"Status", sanitizeTerminalInlineText(r.Status)},
+		{"Feishu App ID", firstNonEmpty(sanitizeTerminalInlineText(r.AppID), "-")},
+		{"Publish State", firstNonEmpty(sanitizeTerminalInlineText(r.FeishuPublishState), "-")},
+		{"Unaudit Version", firstNonEmpty(sanitizeTerminalInlineText(r.UnauditVersionID), "-")},
+		{"Message", firstNonEmpty(sanitizeTerminalInlineText(r.Message), "-")},
 	}
 	if err := table.Bulk(rows); err != nil {
 		return err
@@ -1498,7 +1508,7 @@ func renderFeishuPollResult(r *api.FeishuRegistrationPollResponse, agentKey, app
 		return err
 	}
 	if r.FeishuPublishState == "pending_approval" || r.FeishuPublishState == "pending_config" {
-		fmt.Printf("\nNext step: run `makecli agent channel feishu sync %s --app %s` after approval/config readiness.\n", agentKey, appKey)
+		fmt.Printf("\nNext step: run `makecli agent channel feishu sync %s --app %s%s` after approval/config readiness.\n", shellQuoteArg(agentKey), shellQuoteArg(appKey), recoveryGlobalFlags(epContext))
 	}
 	return nil
 }
@@ -1511,13 +1521,13 @@ func renderFeishuSyncResult(r *api.FeishuProvisionSyncResponse) error {
 		canAuto = fmt.Sprint(*r.CanAutoSyncConfig)
 	}
 	rows := [][]string{
-		{"Publish State", firstNonEmpty(r.FeishuPublishState, "-")},
-		{"Unaudit Version", firstNonEmpty(r.UnauditVersionID, "-")},
+		{"Publish State", firstNonEmpty(sanitizeTerminalInlineText(r.FeishuPublishState), "-")},
+		{"Unaudit Version", firstNonEmpty(sanitizeTerminalInlineText(r.UnauditVersionID), "-")},
 		{"Can Auto Sync", canAuto},
-		{"Message", firstNonEmpty(r.Message, "-")},
+		{"Message", firstNonEmpty(sanitizeTerminalInlineText(r.Message), "-")},
 	}
 	if r.BindingStatus != nil {
-		rows = append(rows, []string{"Binding State", firstNonEmpty(r.BindingStatus.State, "-")})
+		rows = append(rows, []string{"Binding State", firstNonEmpty(sanitizeTerminalInlineText(r.BindingStatus.State), "-")})
 	}
 	if err := table.Bulk(rows); err != nil {
 		return err
@@ -1536,7 +1546,12 @@ func renderFeishuSteps(steps []api.FeishuProvisionStep) error {
 	table := tablewriter.NewTable(os.Stdout)
 	table.Header("STEP", "LABEL", "STATUS", "DETAIL")
 	for _, st := range steps {
-		if err := table.Append([]string{st.Key, st.Label, st.Status, firstNonEmpty(st.Detail, "-")}); err != nil {
+		if err := table.Append([]string{
+			sanitizeTerminalInlineText(st.Key),
+			sanitizeTerminalInlineText(st.Label),
+			sanitizeTerminalInlineText(st.Status),
+			firstNonEmpty(sanitizeTerminalInlineText(st.Detail), "-"),
+		}); err != nil {
 			return err
 		}
 	}
@@ -1548,9 +1563,9 @@ func renderFeishuCredentialResult(r *api.FeishuCredentialsUpdateResponse) error 
 	table.Header("FIELD", "VALUE")
 	rows := [][]string{
 		{"Synced To Feishu", fmt.Sprint(r.SyncedToFeishu)},
-		{"Publish State", firstNonEmpty(r.FeishuPublishState, "-")},
-		{"Unaudit Version", firstNonEmpty(r.UnauditVersionID, "-")},
-		{"Sync Warning", firstNonEmpty(r.SyncWarning, "-")},
+		{"Publish State", firstNonEmpty(sanitizeTerminalInlineText(r.FeishuPublishState), "-")},
+		{"Unaudit Version", firstNonEmpty(sanitizeTerminalInlineText(r.UnauditVersionID), "-")},
+		{"Sync Warning", firstNonEmpty(sanitizeTerminalInlineText(r.SyncWarning), "-")},
 	}
 	if err := table.Bulk(rows); err != nil {
 		return err

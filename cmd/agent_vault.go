@@ -173,9 +173,9 @@ func vaultRecoveryCommand(appKey, category, connID, epContext string) string {
 	}
 	suffix := recoveryGlobalFlags(epContext)
 	if strings.TrimSpace(connID) != "" {
-		return fmt.Sprintf("makecli agent vault get %s --app %s --category %s%s", connID, appKey, cat, suffix)
+		return fmt.Sprintf("makecli agent vault get %s --app %s --category %s%s", shellQuoteArg(connID), shellQuoteArg(appKey), shellQuoteArg(cat), suffix)
 	}
-	return fmt.Sprintf("makecli agent vault list --app %s --category %s --all%s", appKey, cat, suffix)
+	return fmt.Sprintf("makecli agent vault list --app %s --category %s --all%s", shellQuoteArg(appKey), shellQuoteArg(cat), suffix)
 }
 
 func wrapVaultWriteOutcomeError(stage, appKey, category, connID, epContext string, err error) error {
