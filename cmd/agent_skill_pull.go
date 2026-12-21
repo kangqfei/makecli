@@ -131,7 +131,7 @@ func validatePullOutputPrecheck(out string, force bool) error {
 	return nil
 }
 
-func installSkill(out string, force bool, pkg *api.PluginPackage, fetch func(string) (*api.PluginFile, error)) (retErr error) {
+func checkSkillManifest(pkg *api.PluginPackage) error {
 	if pkg == nil || !digestPattern.MatchString(pkg.ManifestDigest) {
 		return fmt.Errorf("missing or invalid Skill package manifest digest")
 	}
@@ -155,6 +155,13 @@ func installSkill(out string, force bool, pkg *api.PluginPackage, fetch func(str
 		return fmt.Errorf("skill manifest digest mismatch (expected %s, computed %s)", pkg.ManifestDigest, got)
 	}
 
+	return nil
+}
+
+func installSkill(out string, force bool, pkg *api.PluginPackage, fetch func(string) (*api.PluginFile, error)) (retErr error) {
+	if err := checkSkillManifest(pkg); err != nil {
+		return err
+	}
 	rawDest, err := validatePullOutputPath(out)
 	if err != nil {
 		return err

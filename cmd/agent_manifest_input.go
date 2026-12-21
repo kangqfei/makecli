@@ -453,10 +453,12 @@ func manifestInput(source, path string) (*os.Root, string, error) {
 func parseSkillManifest(m ResourceManifest, lockFile string) (skillManifest, error) {
 	var props struct {
 		Path      string  `json:"path"`
+		URL       string  `json:"url"`
+		Pin       string  `json:"expectedManifestDigest"`
 		PluginKey *string `json:"pluginKey"`
 	}
 	s := skillManifest{manifestIdentity: manifestIdentity{m.AppKey, m.Key}}
-	if err := decodeManifestObject(m.Properties, &props, "path", "pluginKey"); err != nil {
+	if err := decodeManifestObject(m.Properties, &props, "path", "url", "expectedManifestDigest", "pluginKey"); err != nil {
 		return s, err
 	}
 	if props.PluginKey != nil {
@@ -465,8 +467,21 @@ func parseSkillManifest(m ResourceManifest, lockFile string) (skillManifest, err
 		}
 		s.pluginKey = *props.PluginKey
 	}
-	if strings.TrimSpace(props.Path) == "" {
-		return s, fmt.Errorf("properties.path is required")
+	_, pathSet := m.Properties["path"]
+	_, urlSet := m.Properties["url"]
+	if pathSet == urlSet || pathSet && strings.TrimSpace(props.Path) == "" || urlSet && strings.TrimSpace(props.URL) == "" {
+		return s, fmt.Errorf("provide exactly one non-empty properties.path or properties.url")
+	}
+	if _, ok := m.Properties["expectedManifestDigest"]; ok && !digestPattern.MatchString(props.Pin) {
+		return s, fmt.Errorf("invalid properties.expectedManifestDigest")
+	}
+	if urlSet {
+		src, err := resolveSkillInput(props.URL, "github")
+		if err != nil {
+			return s, err
+		}
+		s.source = api.PluginSource{Kind: "github", URL: src.URL, ExpectedManifestDigest: props.Pin}
+		return s, nil
 	}
 	root, path, err := manifestInput(m.SourcePath, props.Path)
 	if err != nil {
@@ -474,6 +489,7 @@ func parseSkillManifest(m ResourceManifest, lockFile string) (skillManifest, err
 	}
 	defer func() { _ = root.Close() }()
 	s.source, _, err = skillSourceAt(root, path, lockFile)
+	s.source.ExpectedManifestDigest = props.Pin
 	return s, err
 }
 

@@ -2,6 +2,7 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -27,6 +28,10 @@ const (
 )
 
 type AgentDiff struct {
+	CandidateDigest string `json:"candidateDigest,omitempty"`
+	RemoteDigest    string `json:"remoteDigest,omitempty"`
+	RemoteVersion   int    `json:"remoteVersion,omitempty"`
+	*SkillFileChanges
 	Key    string `json:"key"`
 	AppKey string `json:"appKey,omitempty"`
 	Status string `json:"status"`
@@ -213,7 +218,7 @@ func hasTenantHint(meta *api.App) bool {
 }
 
 // 比较只累加结果，预检仅执行契约支持的 dryRun。真实应用前先完成全部远端目标解析与去重，再依次发布 Skill 并解析绑定。
-func (b *agentBatch) reconcile(c *api.Client, endpoint clientEndpoint, result *DiffResult, dryRun bool) error {
+func (b *agentBatch) reconcile(ctx context.Context, c *api.Client, endpoint clientEndpoint, result *DiffResult, dryRun bool) error {
 	mode := manifestApply
 	if result != nil {
 		mode = manifestDiff
@@ -325,7 +330,7 @@ func (b *agentBatch) reconcile(c *api.Client, endpoint clientEndpoint, result *D
 
 	for i := range b.skills {
 		s := &b.skills[i]
-		d, err := reconcileSkill(c, b.lock, skillTargets[i], s, mode)
+		d, err := reconcileSkill(ctx, c, b.lock, skillTargets[i], s, mode)
 		if err != nil {
 			return &commandErrorContext{
 				ResourceKey: s.key,

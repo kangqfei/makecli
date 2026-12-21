@@ -3,6 +3,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
@@ -223,7 +225,13 @@ func TestAgentPublicContracts(t *testing.T) {
 				if !result.Accepts(PluginPackageV1) || result.Accepts("plugin") {
 					t.Fatal("capability echo")
 				}
+				write.Source = PluginSource{Kind: "github", URL: "https://github.com/org/repo/tree/main/demo"}
+				_, err = c.WriteSkill(write)
+				check(err)
 				write.Key, write.ExpectedVersion, write.DryRun = "skill", 1, false
+				write.Source.ExpectedManifestDigest = digest
+				_, err = c.WriteSkill(write)
+				check(err)
 				write.Source = PluginSource{Kind: "markdown_upload", FileName: "SKILL.md", Content: "demo", ExpectedManifestDigest: digest}
 				_, err = c.WriteSkill(write)
 				check(err)
@@ -516,4 +524,34 @@ func TestStrictErrorEnvelopeOptionalFieldsAndLengths(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestGitHubWriteSkillTimeout(t *testing.T) {
+	c := New("https://example.invalid/api/make", "test")
+	var want time.Duration
+	c.httpClient.Transport = agentTransport(func(r *http.Request) (*http.Response, error) {
+		deadline, ok := r.Context().Deadline()
+		if !ok || time.Until(deadline) > want || time.Until(deadline) < want-time.Second {
+			t.Fatalf("incorrect deadline %v, expected %v", time.Until(deadline), want)
+		}
+		return testResponse(200, `{"code":200,"msg":"ok","data":{}}`), nil
+	})
+	for _, kind := range []string{"github", "zip_upload", "markdown_upload"} {
+		want = 30 * time.Second
+		if kind == "github" {
+			want = 45 * time.Second
+		}
+		if _, err := c.WriteSkill(PluginWrite{Source: PluginSource{Kind: kind}}); err != nil {
+			t.Fatal(err)
+		}
+		if c.httpClient.Timeout != 30*time.Second {
+			t.Fatal("shared timeout mutated")
+		}
+	}
+	want = 5 * time.Second
+	ctx, cancel := context.WithTimeout(t.Context(), want)
+	defer cancel()
+	if _, err := c.WriteSkillContext(ctx, PluginWrite{Source: PluginSource{Kind: "github"}}); err != nil {
+		t.Fatal(err)
+	}
 }

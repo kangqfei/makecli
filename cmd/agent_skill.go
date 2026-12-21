@@ -2,7 +2,9 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,6 +16,7 @@ import (
 	"github.com/mattn/go-isatty"
 	"github.com/olekukonko/tablewriter"
 	"github.com/qfeius/makecli/internal/api"
+	"github.com/qfeius/makecli/internal/skillgithub"
 	"github.com/spf13/cobra"
 )
 
@@ -40,14 +43,7 @@ func newAgentSkillCmd() *cobra.Command {
 		notifyAgentValidated()
 		return nil
 	}})
-	group.AddCommand(&cobra.Command{Use: "validate <dir>", Short: "Check local package format, paths and upload limits", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
-		source, files, err := skillSource(args[0])
-		if err != nil {
-			return err
-		}
-		notifyAgentValidated()
-		return writeJSON(map[string]any{"files": files, "count": len(files), "sourceKind": source.Kind, "base64Length": len(source.Archive)})
-	}})
+	group.AddCommand(skillValidateCommand(skillgithub.Fetch))
 	var s agentScope
 	status := &cobra.Command{Use: "status <requestId>", Short: "Read a published Skill receipt", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		c, err := newClientFromProfile()
@@ -75,17 +71,23 @@ func newAgentSkillCmd() *cobra.Command {
 
 type skillPush struct {
 	agentScope
-	key, id        string
-	version        int
-	dry, yes       bool
-	prepared       bool
-	preparedSource api.PluginSource
-	preparedFiles  []string
+	key, id   string
+	version   int
+	dry, yes  bool
+	mode, pin string
+	source    api.PluginSource
 }
 
 func skillPushCommand() *cobra.Command {
 	var o skillPush
-	cmd := &cobra.Command{Use: "push <path>", Short: "Preview then publish a directory or replace SKILL.md", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error { return o.run(args[0]) }}
+	cmd := &cobra.Command{Use: "push <path|url>", Short: "Preview or publish a local Skill or public GitHub directory",
+		Long: "GitHub tree, blob and raw SKILL.md links replace the entire package, including attachments. A local .md only replaces SKILL.md. Validate a URL first for a pinnedUrl, or preview directly on Make.",
+		Example: `  makecli agent skill validate "$URL"
+  makecli agent skill push "$PINNED_URL" --app "$APP" --dry-run --output json
+  # Review candidate.package.manifestDigest, file changes and warnings first.
+  makecli agent skill push "$PINNED_URL" --app "$APP" --expected-manifest-digest "$DIGEST" --yes
+  makecli agent skill status "$REQUEST_ID" --app "$APP"`,
+		Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error { return o.run(cmd.Context()) }}
 	o.flagsWithPrecheck(cmd, func(cmd *cobra.Command, args []string) error {
 		if o.key != "" && !validPluginKey(o.key) {
 			return fmt.Errorf("invalid --key %q", o.key)
@@ -93,14 +95,27 @@ func skillPushCommand() *cobra.Command {
 		if err := validatePluginVersionFlag(cmd, "expected-version", o.version); err != nil {
 			return err
 		}
-		src, files, err := skillSource(args[0])
+		if cmd.Flags().Changed("expected-manifest-digest") && !digestPattern.MatchString(o.pin) {
+			return fmt.Errorf("--expected-manifest-digest requires 64 lowercase hexadecimal characters")
+		}
+		src, err := resolveSkillInput(args[0], o.mode)
 		if err != nil {
 			return err
 		}
-		o.preparedSource, o.preparedFiles, o.prepared = src, files, true
+		if src.URL != "" {
+			o.source = api.PluginSource{Kind: "github", URL: src.URL}
+		} else {
+			o.source, _, err = localSkillInput(args[0], o.mode)
+			if err != nil {
+				return err
+			}
+		}
+		o.source.ExpectedManifestDigest = o.pin
 		return nil
 	})
 	f := cmd.Flags()
+	f.StringVar(&o.mode, "source", "auto", skillSourceHelp)
+	f.StringVar(&o.pin, "expected-manifest-digest", "", "require the reviewed candidate.package.manifestDigest")
 	f.StringVar(&o.key, "key", "", "update this Skill instead of creating one")
 	f.IntVar(&o.version, "expected-version", 0, "required current version for updates")
 	cmd.MarkFlagsRequiredTogether("key", "expected-version")
@@ -112,18 +127,8 @@ func skillPushCommand() *cobra.Command {
 
 var digestPattern = regexp.MustCompile("^[0-9a-f]{64}$")
 
-func (o *skillPush) run(path string) error {
-	var source api.PluginSource
-	var files []string
-	if o.prepared {
-		source, files = o.preparedSource, o.preparedFiles
-	} else {
-		var err error
-		source, files, err = skillSource(path)
-		if err != nil {
-			return err
-		}
-	}
+func (o *skillPush) run(ctx context.Context) error {
+	source := o.source
 	if source.Kind == "markdown_upload" {
 		fmt.Fprintln(os.Stderr, "Markdown upload replaces only SKILL.md. Other package files are preserved.")
 	}
@@ -135,47 +140,50 @@ func (o *skillPush) run(path string) error {
 	if o.dry && o.id != "" {
 		req.RequestID = o.id
 	}
-	preview, err := previewSkill(c, req)
+	preview, err := previewSkill(ctx, c, req)
 	if err != nil {
 		return err
 	}
-	if !o.dry {
-		if err := json.NewEncoder(os.Stderr).Encode(preview); err != nil {
-			return err
-		}
-	}
-	if skillConflict(preview) {
-		if o.dry {
-			if o.json() {
-				if err := writeJSON(preview); err != nil {
-					return err
-				}
-			} else if err := renderSkillWriteResult(preview); err != nil {
-				return err
-			}
-		}
-		return fmt.Errorf("skill conflict: inspect existingKey and existingVersion, use --key and --expected-version for an intentional update")
-	}
-	if preview.Status != "ready" || preview.Candidate == nil || !digestPattern.MatchString(preview.Candidate.Package.ManifestDigest) {
-		return fmt.Errorf("missing ready candidate or invalid manifest digest")
-	}
-	if o.key != "" && source.Kind == "zip_upload" {
+	review := skillReview{PluginWriteResult: preview, ReplaceAllFiles: source.Kind != "markdown_upload"}
+	if !skillConflict(preview) && o.key != "" {
 		old, err := c.GetPlugin(o.app, o.key, o.version, "files")
 		if err != nil {
 			return err
 		}
-		if old.Type != "skill" || old.Package == nil || old.Package.Files == nil {
-			return fmt.Errorf("missing current Skill file manifest")
+		if !old.Accepts(api.PluginPackageV1) || old.Type != "skill" {
+			return fmt.Errorf("missing current Skill file manifest or plugin-package-v1")
 		}
-		if err := json.NewEncoder(os.Stderr).Encode(packageChanges(old.Package.Files, files)); err != nil {
+		if err := checkSkillManifest(old.Package); err != nil {
+			return fmt.Errorf("invalid current Skill file manifest: %w", err)
+		}
+		if err := checkSkillManifest(&preview.Candidate.Package); err != nil {
+			return fmt.Errorf("invalid candidate Skill file manifest: %w", err)
+		}
+		review.SkillFileChanges = packageChanges(old.Package.Files, preview.Candidate.Package.Files)
+	}
+	switch {
+	case !o.dry:
+		if err := json.NewEncoder(os.Stderr).Encode(review); err != nil {
 			return err
 		}
+	case o.json():
+		if err := writeJSON(review); err != nil {
+			return err
+		}
+	default:
+		if err := renderSkillWriteResult(preview); err != nil {
+			return err
+		}
+		fmt.Printf("Replace all files: %t\n", review.ReplaceAllFiles)
+		if review.SkillFileChanges != nil {
+			fmt.Printf("Added: %q\nModified: %q\nRemoved: %q\n", review.AddedFiles, review.ModifiedFiles, review.RemovedFiles)
+		}
+	}
+	if skillConflict(preview) {
+		return fmt.Errorf("skill conflict: inspect existingKey and existingVersion, use --key and --expected-version for an intentional update")
 	}
 	if o.dry {
-		if o.json() {
-			return writeJSON(preview)
-		}
-		return renderSkillWriteResult(preview)
+		return nil
 	}
 	if !o.yes {
 		if !isatty.IsTerminal(os.Stdin.Fd()) {
@@ -193,12 +201,13 @@ func (o *skillPush) run(path string) error {
 	req.RequestID = agentRequestID(o.id)
 	req.DryRun = false
 	fmt.Fprintf(os.Stderr, "Publishing requestId=%s\n", req.RequestID)
-	receipt, err := publishSkill(c, req)
+	receipt, err := publishSkill(ctx, c, req)
 	if err != nil {
 		return err
 	}
 	if o.json() {
-		return writeJSON(receipt)
+		review.PluginWriteResult = receipt
+		return writeJSON(review)
 	}
 	return renderSkillWriteResult(receipt)
 }
@@ -207,9 +216,14 @@ func skillConflict(preview *api.PluginWriteResult) bool {
 	return preview.Status == "conflict" || len(preview.Conflict) > 0 && string(preview.Conflict) != "null"
 }
 
-func previewSkill(c *api.Client, req api.PluginWrite) (*api.PluginWriteResult, error) {
-	preview, err := c.WriteSkill(req)
+func previewSkill(ctx context.Context, c *api.Client, req api.PluginWrite) (*api.PluginWriteResult, error) {
+	preview, err := c.WriteSkillContext(ctx, req)
 	if err != nil {
+		var remote *api.AgentError
+		if req.Source.Kind == "github" && errors.As(err, &remote) && remote.Data.Reason == "github_skill_subdir_required" {
+			const hint = "run makecli agent skill validate <url> and select one candidates[].pinnedUrl"
+			return nil, &commandErrorContext{Stage: "skill_preview", Message: hint, RecoveryHint: hint, Err: err}
+		}
 		return nil, err
 	}
 	if !preview.Accepts(api.PluginPackageV1) {
@@ -218,11 +232,19 @@ func previewSkill(c *api.Client, req api.PluginWrite) (*api.PluginWriteResult, e
 	if !preview.DryRun || preview.RequestID != req.RequestID || preview.SourceKind != req.Source.Kind {
 		return nil, fmt.Errorf("invalid Skill preview receipt")
 	}
+	if !skillConflict(preview) {
+		if preview.Status != "ready" || preview.Candidate == nil || !digestPattern.MatchString(preview.Candidate.Package.ManifestDigest) {
+			return nil, fmt.Errorf("missing ready candidate or invalid manifest digest")
+		}
+		if pin := req.Source.ExpectedManifestDigest; pin != "" && pin != preview.Candidate.Package.ManifestDigest {
+			return nil, fmt.Errorf("skill_preview_changed: reviewed manifest digest differs; preview and review the Skill again")
+		}
+	}
 	return preview, nil
 }
 
-func publishSkill(c *api.Client, req api.PluginWrite) (*api.PluginWriteResult, error) {
-	saved, err := c.WriteSkill(req)
+func publishSkill(ctx context.Context, c *api.Client, req api.PluginWrite) (*api.PluginWriteResult, error) {
+	saved, err := c.WriteSkillContext(ctx, req)
 	if err != nil {
 		return nil, &commandErrorContext{
 			Stage:          "skill_publish",
@@ -230,6 +252,7 @@ func publishSkill(c *api.Client, req api.PluginWrite) (*api.PluginWriteResult, e
 			RequestID:      req.RequestID,
 			ManifestDigest: req.Source.ExpectedManifestDigest,
 			Message:        fmt.Sprintf("publication requestId=%s", req.RequestID),
+			RecoveryHint:   fmt.Sprintf("check makecli agent skill status %s --app %s before retrying", req.RequestID, req.AppKey),
 			Err:            err,
 		}
 	}
@@ -278,24 +301,39 @@ func publishedSkill(r *api.PluginWriteResult, req *api.PluginWrite) bool {
 		p.Package != nil && p.Package.ManifestDigest == req.Source.ExpectedManifestDigest
 }
 
-func packageChanges(old []api.FileEntry, files []string) map[string][]string {
-	existing := map[string]bool{}
+type skillReview struct {
+	*api.PluginWriteResult
+	ReplaceAllFiles bool `json:"replaceAllFiles"`
+	*SkillFileChanges
+}
+
+type SkillFileChanges struct {
+	AddedFiles    []string `json:"addedFiles"`
+	ModifiedFiles []string `json:"modifiedFiles"`
+	RemovedFiles  []string `json:"removedFiles"`
+}
+
+func packageChanges(old, files []api.FileEntry) *SkillFileChanges {
+	existing := map[string]api.FileEntry{}
 	for _, f := range old {
-		existing[f.Path] = true
+		existing[f.Path] = f
 	}
-	added, removed := []string{}, []string{}
-	for _, name := range files {
-		if !existing[name] {
-			added = append(added, name)
+	changes := &SkillFileChanges{[]string{}, []string{}, []string{}}
+	for _, f := range files {
+		if prev, ok := existing[f.Path]; !ok {
+			changes.AddedFiles = append(changes.AddedFiles, f.Path)
+		} else if prev != f {
+			changes.ModifiedFiles = append(changes.ModifiedFiles, f.Path)
 		}
-		delete(existing, name)
+		delete(existing, f.Path)
 	}
 	for name := range existing {
-		removed = append(removed, name)
+		changes.RemovedFiles = append(changes.RemovedFiles, name)
 	}
-	slices.Sort(added)
-	slices.Sort(removed)
-	return map[string][]string{"addedFiles": added, "removedFiles": removed}
+	slices.Sort(changes.AddedFiles)
+	slices.Sort(changes.ModifiedFiles)
+	slices.Sort(changes.RemovedFiles)
+	return changes
 }
 
 func skillDeleteCommand() *cobra.Command {

@@ -2,6 +2,7 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +11,7 @@ import (
 	"github.com/qfeius/makecli/internal/api"
 )
 
-func reconcileSkill(c *api.Client, lock *skillLock, target *manifestTarget, s *skillManifest, mode manifestMode) (AgentSkillDiff, error) {
+func reconcileSkill(ctx context.Context, c *api.Client, lock *skillLock, target *manifestTarget, s *skillManifest, mode manifestMode) (AgentSkillDiff, error) {
 	d := AgentSkillDiff{Key: s.key, Status: diffAdded}
 	key := firstNonEmpty(s.pluginKey, target.skills[s.key])
 	req := api.PluginWrite{AppKey: target.beta, Key: key, Source: s.source, DryRun: true, RequestID: agentRequestID("")}
@@ -38,7 +39,7 @@ func reconcileSkill(c *api.Client, lock *skillLock, target *manifestTarget, s *s
 		d.Status = diffChanged
 	}
 
-	preview, err := previewSkill(c, req)
+	preview, err := previewSkill(ctx, c, req)
 	if err != nil {
 		return d, err
 	}
@@ -51,14 +52,33 @@ func reconcileSkill(c *api.Client, lock *skillLock, target *manifestTarget, s *s
 		}
 		return d, fmt.Errorf("skill conflict: verify properties.pluginKey and remote version")
 	}
-	if preview.Status != "ready" || preview.Candidate == nil || !digestPattern.MatchString(preview.Candidate.Package.ManifestDigest) {
-		return d, fmt.Errorf("missing ready candidate or invalid manifest digest")
-	}
 	candidate := &preview.Candidate.Package
+	d.CandidateDigest = candidate.ManifestDigest
+	if remote != nil {
+		d.RemoteDigest, d.RemoteVersion = remote.ManifestDigest, req.ExpectedVersion
+		if s.source.Kind == "github" {
+			if err := checkSkillManifest(remote); err != nil {
+				return d, fmt.Errorf("invalid current Skill file manifest: %w", err)
+			}
+			if err := checkSkillManifest(candidate); err != nil {
+				return d, fmt.Errorf("invalid candidate Skill file manifest: %w", err)
+			}
+		}
+	}
 	if remote != nil && candidate.ManifestDigest == remote.ManifestDigest {
 		d.Status = diffUnchanged
 	}
-	d.Detail = skillChangeSummary(remote, candidate, preview.Warnings)
+	if candidate.Files != nil && (remote == nil || remote.Files != nil) {
+		var old []api.FileEntry
+		if remote != nil {
+			old = remote.Files
+		}
+		d.SkillFileChanges = packageChanges(old, candidate.Files)
+	}
+	d.Detail = skillChangeSummary(d.SkillFileChanges, preview.Warnings)
+	if s.source.Kind == "github" {
+		d.Detail += "; GitHub full package, candidateDigest=" + d.CandidateDigest
+	}
 	target.skills[s.key] = key
 	if key != "" {
 		target.verifiedSkills[s.key] = true
@@ -77,7 +97,7 @@ func reconcileSkill(c *api.Client, lock *skillLock, target *manifestTarget, s *s
 		req.Source.ExpectedManifestDigest = candidate.ManifestDigest
 		req.RequestID, req.DryRun = agentRequestID(""), false
 		publishedReqID = req.RequestID
-		receipt, err := publishSkill(c, req)
+		receipt, err := publishSkill(ctx, c, req)
 		if err != nil {
 			return d, err
 		}
@@ -105,7 +125,7 @@ func reconcileSkill(c *api.Client, lock *skillLock, target *manifestTarget, s *s
 	return d, nil
 }
 
-func skillChangeSummary(remote, candidate *api.PluginPackage, warnings []json.RawMessage) string {
+func skillChangeSummary(changes *SkillFileChanges, warnings []json.RawMessage) string {
 	security := 0
 	for _, raw := range warnings {
 		var warning struct {
@@ -115,23 +135,8 @@ func skillChangeSummary(remote, candidate *api.PluginPackage, warnings []json.Ra
 			security++
 		}
 	}
-	if candidate.Files == nil || remote != nil && remote.Files == nil {
+	if changes == nil {
 		return fmt.Sprintf("file list unavailable, security warnings=%d", security)
 	}
-	old := make(map[string]api.FileEntry)
-	if remote != nil {
-		for _, file := range remote.Files {
-			old[file.Path] = file
-		}
-	}
-	added, modified := 0, 0
-	for _, file := range candidate.Files {
-		if prev, ok := old[file.Path]; !ok {
-			added++
-		} else if file != prev {
-			modified++
-		}
-		delete(old, file.Path)
-	}
-	return fmt.Sprintf("files added=%d modified=%d removed=%d, security warnings=%d", added, modified, len(old), security)
+	return fmt.Sprintf("files added=%d modified=%d removed=%d, security warnings=%d", len(changes.AddedFiles), len(changes.ModifiedFiles), len(changes.RemovedFiles), security)
 }

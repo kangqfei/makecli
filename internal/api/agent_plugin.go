@@ -2,8 +2,10 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 )
 
 type AgentPluginDefinition struct {
@@ -52,6 +54,7 @@ type PluginFile struct {
 }
 
 type PluginSource struct {
+	URL                    string `json:"url,omitempty"`
 	Kind                   string `json:"kind"`
 	FileName               string `json:"fileName,omitempty"`
 	Content                string `json:"content,omitempty"`
@@ -136,6 +139,17 @@ func (c *Client) GetPluginFile(app, key string, version int, path string) (*Plug
 }
 
 func (c *Client) WriteSkill(req PluginWrite) (*PluginWriteResult, error) {
+	return c.WriteSkillContext(context.Background(), req)
+}
+
+func (c *Client) WriteSkillContext(ctx context.Context, req PluginWrite) (*PluginWriteResult, error) {
+	// GitHub imports can spend 28s fetching before the server finishes scanning.
+	if req.Source.Kind == "github" {
+		scoped, h := *c, *c.httpClient
+		h.Timeout = 45 * time.Second
+		scoped.httpClient = &h
+		c = &scoped
+	}
 	verb := "CreateResource"
 	if req.Key == "" {
 		req.Type = "skill"
@@ -143,7 +157,7 @@ func (c *Client) WriteSkill(req PluginWrite) (*PluginWriteResult, error) {
 		verb = "UpdateResource"
 		req.Type = ""
 	}
-	return agentCall[PluginWriteResult](c, req.AppKey, "plugin", verb, req)
+	return agentCallContext[PluginWriteResult](ctx, c, req.AppKey, "plugin", verb, req)
 }
 
 func (c *Client) SkillStatus(app, id string) (*PluginWriteResult, error) {

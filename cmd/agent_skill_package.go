@@ -271,21 +271,8 @@ func archiveSkill(root *os.Root, lockFile string) (api.PluginSource, []string, e
 		if err != nil {
 			return err
 		}
-		if privateKeyPattern.Match(data) {
-			return fmt.Errorf("private key detected in %q", name)
-		}
-		if utf8.Valid(data) && bytes.IndexByte(data, 0) < 0 {
-			if err := rejectSecretText(fmt.Sprintf("%q", name), string(data)); err != nil {
-				return err
-			}
-		}
-		if err := limits.add(name, len(data)); err != nil {
+		if err := checkSkillFile(&limits, name, data); err != nil {
 			return err
-		}
-		if name == skillEntry {
-			if err := validateMarkdown(data); err != nil {
-				return err
-			}
 		}
 		header := &zip.FileHeader{Name: name, Method: zip.Deflate, Modified: time.Date(1980, 1, 1, 0, 0, 0, 0, time.UTC)}
 		header.SetMode(0600)
@@ -416,4 +403,24 @@ func writeNewFileAt(root *os.Root, name string, data []byte) error {
 		_ = root.Remove(name)
 	}
 	return err
+}
+
+func checkSkillFile(limits *packageLimits, name string, data []byte) error {
+	if privateKeyPattern.Match(data) {
+		return fmt.Errorf("private key detected in %q", name)
+	}
+	if utf8.Valid(data) && bytes.IndexByte(data, 0) < 0 {
+		if err := rejectSecretText(fmt.Sprintf("%q", name), string(data)); err != nil {
+			return err
+		}
+	}
+	if err := limits.add(name, len(data)); err != nil {
+		return err
+	}
+	if name == skillEntry {
+		if err := validateMarkdown(data); err != nil {
+			return err
+		}
+	}
+	return nil
 }

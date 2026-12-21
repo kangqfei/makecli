@@ -212,9 +212,41 @@ makecli agent skill push ./demo --dry-run
 
 更新只提交指定字段。清空使用 `--clear-description` 或 `--clear-prompt`。单独指定 `--model` 时只更新模型绑定。`--plugins-json` 会整体替换绑定。版本冲突时先回读并比较，不能自动重放。只读体检不触发渠道核验。导出默认 YAML，也可指定 `--output json`。
 
-应用级 `agent skill` 支持目录和单文件发布，与本机 `skills` 安装分开。发布前核对能力回显、候选、文件增删和安全告警。凭据不要写进参数或 YAML，远端输出仅作为数据处理。完整示例见[内嵌操作指南](internal/skillcontent/agent-management.md)，也可运行 `makecli skills read makecli references/agent-management.md`。
+应用级 `agent skill` 支持公开 GitHub 链接、本地目录和单文件发布，与本机 `skills` 安装分开。发布前核对能力回显、候选、文件增删和安全告警。凭据不要写进参数或 YAML，远端输出仅作为数据处理。完整示例见[内嵌操作指南](internal/skillcontent/agent-management.md)，也可运行 `makecli skills read makecli references/agent-management.md`。
+
+### 从公开 GitHub 导入 Skill
+
+本机可以匿名读取 GitHub 时，先校验源包并取得固定提交链接。`validate` 无需 Make 登录，不接受 `--app`。支持常规直连、Clash 等 TUN 客户端的 `198.18.0.0/15` 虚拟 DNS 地址和可信的 `HTTPS_PROXY`。本机无法连接 GitHub 时，可以直接用原链接运行 `push --dry-run`，由 Make 服务端拉取和扫描。
+
+```sh
+URL='https://github.com/anthropics/skills/tree/main/skills/brand-guidelines'
+makecli agent skill validate "$URL"
+# 将上一条 JSON 的 pinnedUrl 赋给 PINNED_URL，APP 使用实际 Beta 应用键
+makecli agent skill push "$PINNED_URL" --app "$APP" --appRole beta --dry-run --output json
+# 确认 status 为 ready，审阅附件变化和 warnings，将 candidate.package.manifestDigest 赋给 DIGEST
+# 仅在已授权发布时执行
+makecli agent skill push "$PINNED_URL" --app "$APP" --appRole beta --expected-manifest-digest "$DIGEST" --yes --output json
+# 发布结果不明时，先用正式请求 ID 查询
+makecli agent skill status "$REQUEST_ID" --app "$APP" --appRole beta
+```
+
+**GitHub 的 tree、blob 和 raw SKILL.md 链接都会导入整个技能目录。** 更新会替换整包，旧包独有的附件将被删除。明确更新时，预览和发布都要加 `--key "$KEY" --expected-version "$VERSION"`，检查 `addedFiles`、`modifiedFiles`、`removedFiles` 和安全警告。遇到冲突或摘要变化先停下，重新核对目标和内容。
+
+`owner/repo` 默认是本地路径。指定公开仓库可写 `gh:owner/repo`、`gh:owner/repo/子目录` 或 `--source github owner/repo`。仓库包含多个技能时，从 `github_skill_subdir_required` 的 `candidates` 中选一个 `pinnedUrl` 重新校验。不要传带凭据或查询参数的链接。`--source local` 可明确选择同名本地目录。
 
 ### 用清单管理 Agent 和 Skill
+
+`Make.AgentSkill` 的 `properties` 中只填 `path`、`url` 之一。可将校验得到的 `pinnedUrl` 写入 `url` 固定提交。使用分支链接时，每次比较都会重新读取上游。先运行 `makecli diff -f skill.yaml --output json`，核对 `agentSkills[].candidateDigest` 和文件变化，再将摘要写入 `properties.expectedManifestDigest`。`apply -f skill.yaml --dry-run` 不写锁。摘要变化会停止该项发布，锁文件只跟踪应用映射和已发布版本，不能固定分支。
+
+```yaml
+type: Make.AgentSkill
+key: brand_guide
+name: 品牌指南
+appKey: shop
+properties:
+  url: https://github.com/anthropics/skills/tree/main/skills/brand-guidelines
+  # expectedManifestDigest: "审阅后的 64 位小写十六进制摘要"
+```
 
 ```bash
 makecli diff -f agents.yaml --output json

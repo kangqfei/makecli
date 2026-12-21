@@ -9,6 +9,7 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -45,13 +46,15 @@ func (o manifestOptions) diffCmd() *cobra.Command {
 		Long: `Compare local YAML resource definitions with the app's beta environment on Meta Server.
 Local code is deployed to beta (production is only reached via app promote), so beta is the
 baseline. Agents compare declared fields and bindings only. Skills use a read-only server
-preview and a scoped lock file. No remote resources or lock files are modified.`,
+preview and a scoped lock file. For Make.AgentSkill use properties.path or properties.url
+(public GitHub), and optionally pin properties.expectedManifestDigest to candidateDigest.
+No remote resources or lock files are modified.`,
 		Example: `  makecli diff -f ./dsl/
   makecli diff --file app.yaml --output json`,
 		Args:         cobra.NoArgs,
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return o.runDiff(path, output, maxDepth)
+			return o.runDiff(cmd.Context(), path, output, maxDepth)
 		},
 	}
 
@@ -124,10 +127,10 @@ const (
 // ---------------------------------- 执行函数 ----------------------------------
 
 func runDiff(path, output string, maxDepth int) error {
-	return manifestOptions{}.runDiff(path, output, maxDepth)
+	return manifestOptions{}.runDiff(context.Background(), path, output, maxDepth)
 }
 
-func (o manifestOptions) runDiff(path, output string, maxDepth int) error {
+func (o manifestOptions) runDiff(ctx context.Context, path, output string, maxDepth int) error {
 	output, err := resolveOutputFormat(output)
 	if err != nil {
 		return err
@@ -167,7 +170,7 @@ func (o manifestOptions) runDiff(path, output string, maxDepth int) error {
 		if err != nil {
 			return err
 		}
-		if err := batch.reconcile(agentClient, endpoint, &result, false); err != nil {
+		if err := batch.reconcile(ctx, agentClient, endpoint, &result, false); err != nil {
 			return err
 		}
 	}
