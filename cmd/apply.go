@@ -8,6 +8,7 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -41,13 +42,15 @@ Agent resources target Beta only. Preview new agents, pending Skill bindings, an
 additions depending on a prior removal at the 32-binding limit locally; other existing
 mutations and Skill packages are previewed on the server. App properties.vars are
 saved as Beta runtime variables; requiredSecrets declares secret names in App
-metadata. Saving variables does not trigger a deployment or delete omitted keys.`,
+metadata. Saving variables does not trigger a deployment or delete omitted keys.
+Make.AgentSkill accepts either properties.path or properties.url (public GitHub full
+directory). Set properties.expectedManifestDigest to the reviewed diff candidateDigest.`,
 		Example: `  makecli apply -f app.yaml
   makecli apply -f ./configs/`,
 		Args:         cobra.NoArgs,
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return o.runApply(path, maxDepth)
+			return o.runApply(cmd.Context(), path, maxDepth)
 		},
 	}
 
@@ -62,10 +65,10 @@ metadata. Saving variables does not trigger a deployment or delete omitted keys.
 // ---------------------------------- 执行函数 ----------------------------------
 
 func runAppApply(path string, maxDepth int) error {
-	return manifestOptions{}.runApply(path, maxDepth)
+	return manifestOptions{}.runApply(context.Background(), path, maxDepth)
 }
 
-func (o manifestOptions) runApply(path string, maxDepth int) error {
+func (o manifestOptions) runApply(ctx context.Context, path string, maxDepth int) error {
 	if maxDepth < 0 {
 		return fmt.Errorf("--max-depth 不能为负数（0=递归全部，1=当前目录，2=含子目录）")
 	}
@@ -102,7 +105,7 @@ func (o manifestOptions) runApply(path string, maxDepth int) error {
 		}
 	}
 	if batch != nil {
-		if err := batch.reconcile(client, endpoint, nil, o.dryRun); err != nil {
+		if err := batch.reconcile(ctx, client, endpoint, nil, o.dryRun); err != nil {
 			return err
 		}
 	}

@@ -345,7 +345,8 @@ func TestWavePull(t *testing.T) {
 
 func TestWavePush(t *testing.T) {
 	dir := testSkillDir(t)
-	digest := strings.Repeat("a", 64)
+	files := []api.FileEntry{{Path: skillEntry, Size: 1, MediaType: "text/plain", Digest: strings.Repeat("a", 64)}}
+	digest := computeManifestDigest(files)
 	for _, mode := range []string{"dry", "noecho", "conflict", "create", "update", "unchanged", "md", "wrong-digest", "zero-version", "stale-version"} {
 		t.Run(mode, func(t *testing.T) {
 			args := []string{"skill", "push", dir, "--app", "shop", "--yes", "--request-id", "id"}
@@ -366,10 +367,10 @@ func TestWavePush(t *testing.T) {
 					t.Fatal(w.path)
 				}
 				if w.action == "GetResource" {
-					return json.RawMessage(`{"key":"demo","type":"skill","version":2,"package":{"files":[{"path":"old"}]}}`)
+					return map[string]any{"key": "demo", "type": "skill", "version": 2, "package": map[string]any{"entryPath": skillEntry, "files": files, "manifestDigest": digest}}
 				}
 				id := w.body["requestId"].(string)
-				pkg := map[string]any{"manifestDigest": digest}
+				pkg := map[string]any{"entryPath": skillEntry, "files": files, "manifestDigest": digest}
 				if w.action == "StatusResource" {
 					status++
 				} else {
