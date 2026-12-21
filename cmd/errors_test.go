@@ -263,18 +263,54 @@ func TestReportExecuteErrorJSONPreservesCommandContext(t *testing.T) {
 		}
 	})
 
-	t.Run("Feishu poll AgentError preserves sessionId and recoveryHint in JSON output", func(t *testing.T) {
+	t.Run("Feishu poll AgentError preserves sessionId, context/profile flags, and recoveryHint in JSON output", func(t *testing.T) {
 		remote := &api.AgentError{HTTPStatus: 503, Code: 503, Message: "upstream busy"}
 		remote.Data.Reason = "service_unavailable"
-		wrapped := wrapFeishuPollError("demo", "shop", "freg_abc123", remote)
+		prevCtx, prevProf, prevTok := Context, Profile, AccessToken
+		defer func() { Context, Profile, AccessToken = prevCtx, prevProf, prevTok }()
+
+		Context, Profile, AccessToken = "", "default", "secret-tok-999"
+		wrappedDefault := wrapFeishuPollError("demo", "shop", "freg_abc123", "production", remote)
 		var buf bytes.Buffer
-		reportExecuteError(&buf, wrapped)
+		reportExecuteError(&buf, wrappedDefault)
 		var decoded map[string]any
 		if uerr := json.Unmarshal(buf.Bytes(), &decoded); uerr != nil {
 			t.Fatalf("invalid JSON: %v\n%s", uerr, buf.String())
 		}
-		if decoded["sessionId"] != "freg_abc123" || !strings.Contains(fmt.Sprint(decoded["recoveryHint"]), "--session-id freg_abc123") || decoded["code"] != float64(503) {
-			t.Fatalf("missing poll recovery metadata in JSON output: %+v", decoded)
+		if decoded["sessionId"] != "freg_abc123" || decoded["recoveryHint"] != "makecli agent channel feishu register demo --app shop --session-id freg_abc123" || decoded["code"] != float64(503) {
+			t.Fatalf("unexpected default poll recovery metadata in JSON output: %+v", decoded)
+		}
+
+		// Non-default resolved epContext + custom profile MUST be preserved without leaking tokens.
+		Context, Profile = "", "dev-team"
+		wrappedScoped := wrapFeishuPollError("demo", "shop_beta_", "freg_dev456", "dev", remote)
+		var scopedBuf bytes.Buffer
+		reportExecuteError(&scopedBuf, wrappedScoped)
+		if strings.Contains(scopedBuf.String(), "secret-tok-999") || strings.Contains(scopedBuf.String(), "--access-token") {
+			t.Fatalf("feishu poll JSON leaked token: %s", scopedBuf.String())
+		}
+		var scopedDecoded map[string]any
+		if uerr := json.Unmarshal(scopedBuf.Bytes(), &scopedDecoded); uerr != nil {
+			t.Fatalf("invalid scoped JSON: %v\n%s", uerr, scopedBuf.String())
+		}
+		wantHint := "makecli agent channel feishu register demo --app shop_beta_ --session-id freg_dev456 --context dev --profile dev-team"
+		if scopedDecoded["recoveryHint"] != wantHint {
+			t.Fatalf("scoped poll recoveryHint = %v, want %q", scopedDecoded["recoveryHint"], wantHint)
+		}
+
+		// Env MAKE_CLI_CONTEXT=production overriding a non-default profile MUST be preserved, and space-containing sessionId must be shell-quoted.
+		t.Setenv(EnvContext, "production")
+		Context, Profile = "", "dev-team"
+		wrappedEnvProd := wrapFeishuPollError("demo", "shop beta", "freg A B", "production", remote)
+		var envBuf bytes.Buffer
+		reportExecuteError(&envBuf, wrappedEnvProd)
+		var envDecoded map[string]any
+		if uerr := json.Unmarshal(envBuf.Bytes(), &envDecoded); uerr != nil {
+			t.Fatalf("invalid envProd JSON: %v\n%s", uerr, envBuf.String())
+		}
+		wantEnvHint := "makecli agent channel feishu register demo --app 'shop beta' --session-id 'freg A B' --context production --profile dev-team"
+		if envDecoded["recoveryHint"] != wantEnvHint {
+			t.Fatalf("envProd recoveryHint = %v, want %q", envDecoded["recoveryHint"], wantEnvHint)
 		}
 	})
 
@@ -626,6 +662,91 @@ func TestReportExecuteErrorJSONPreservesCommandContext(t *testing.T) {
 		}
 		if listDecoded["httpStatus"] != float64(504) || listDecoded["outcome"] != nil || listDecoded["recoveryHint"] != nil {
 			t.Fatalf("read-only vault list 504 JSON must NOT include write outcome/recoveryHint: %+v", listDecoded)
+		}
+	})
+}
+
+func TestSanitizeTerminalInlineTextAndShellQuoteArg(t *testing.T) {
+	sanitizeCases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"plain chinese", "  智书企飞团队  ", "智书企飞团队"},
+		{"ansi csi color", "Make\x1b[31m团队\x1b[0m\n", "Make团队"},
+		{"c1 8-bit csi", "Make\u009b31m团队", "Make团队"},
+		{"osc8 hyperlink", "\x1b]8;;https://evil.example\x07click\x1b]8;;\x07", "click"},
+		{"crlf collapsed", "A\n\rB", "A B"},
+		{"unicode line and para sep", "A\u2028B\u2029C", "A B C"},
+		{"bidi override stripped", "A\u202eB\u200fC", "ABC"},
+	}
+	for _, tc := range sanitizeCases {
+		t.Run("sanitize_"+tc.name, func(t *testing.T) {
+			if got := sanitizeTerminalInlineText(tc.in); got != tc.want {
+				t.Fatalf("sanitizeTerminalInlineText(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+
+	quoteCases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"safe identifier", "shop_beta_1:prod", "shop_beta_1:prod"},
+		{"space quoted", "freg A B", "'freg A B'"},
+		{"single quote escaped", "a'b", `'a'\''b'`},
+		{"ansi and space sanitized then quoted", "bad\x1b[31m id\n2", "'bad id 2'"},
+		{"empty", "   ", "''"},
+	}
+	for _, tc := range quoteCases {
+		t.Run("quote_"+tc.name, func(t *testing.T) {
+			if got := shellQuoteArg(tc.in); got != tc.want {
+				t.Fatalf("shellQuoteArg(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+
+	t.Run("reportExecuteError text output strips ANSI and BiDi from remote API errors while keeping JSON intact", func(t *testing.T) {
+		oldOut := resolvedOutput
+		defer func() { resolvedOutput = oldOut }()
+
+		dirtyErr := &api.AgentError{
+			HTTPStatus: 400,
+			Code:       400,
+			Message:    "bad\x1b[31m org\u202e\u2028\x1b]8;;https://evil.example\x07click\x1b]8;;\x07",
+		}
+		resolvedOutput = outputTable
+		var textBuf bytes.Buffer
+		reportExecuteError(&textBuf, dirtyErr)
+		gotText := textBuf.String()
+		for _, bad := range []string{"\x1b", "[31m", "\u202e", "\u2028", "\x07"} {
+			if strings.Contains(gotText, bad) {
+				t.Fatalf("text reportExecuteError leaked %q in %q", bad, gotText)
+			}
+		}
+		if !strings.Contains(gotText, "bad org click") {
+			t.Fatalf("text reportExecuteError lost readable message: %q", gotText)
+		}
+
+		// Auth failed hint keeps legitimate multi-line layout while stripping ANSI/BiDi from remote err.
+		authDirty := fmt.Errorf("%w: token\x1b[31m无效\u202e", api.ErrAuthFailed)
+		var authBuf bytes.Buffer
+		reportExecuteError(&authBuf, authDirty)
+		if strings.ContainsAny(authBuf.String(), "\x1b\u202e") || strings.Contains(authBuf.String(), "[31m") || !strings.Contains(authBuf.String(), "\n    makecli login\n") {
+			t.Fatalf("authFailed text output unexpected: %q", authBuf.String())
+		}
+
+		// JSON mode preserves original structured Message contract.
+		resolvedOutput = outputJSON
+		var jsonBuf bytes.Buffer
+		reportExecuteError(&jsonBuf, dirtyErr)
+		var decoded map[string]any
+		if err := json.Unmarshal(jsonBuf.Bytes(), &decoded); err != nil {
+			t.Fatalf("invalid JSON error: %v", err)
+		}
+		if decoded["msg"] != dirtyErr.Message {
+			t.Fatalf("JSON error msg mutated: got %q want %q", decoded["msg"], dirtyErr.Message)
 		}
 	})
 }

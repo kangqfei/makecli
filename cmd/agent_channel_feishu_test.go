@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -12,7 +15,48 @@ import (
 	"github.com/qfeius/makecli/internal/api"
 	"github.com/qfeius/makecli/internal/secureinput"
 	"github.com/qfeius/makecli/internal/skillcontent"
+	"github.com/spf13/cobra"
 )
+
+func runAgentWithRootFlags(t *testing.T, reply func(waveRequest) any, args ...string) (string, string, error) {
+	t.Helper()
+	agentCreateTestRoot(t, "https://example.invalid")
+	prev := http.DefaultTransport
+	defer func() { http.DefaultTransport = prev }()
+	http.DefaultTransport = waveTransport(func(r *http.Request) (*http.Response, error) {
+		w := waveRequest{path: strings.TrimPrefix(r.URL.Path, "/api/make/"), action: strings.TrimPrefix(r.Header.Get("X-Make-Target"), "MakeService.")}
+		rawBytes, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, fmt.Errorf("read wave request body: %w", err)
+		}
+		w.raw = string(rawBytes)
+		if err := json.Unmarshal(rawBytes, &w.body); err != nil {
+			return nil, fmt.Errorf("decode wave request body: %w", err)
+		}
+		if r.Header.Get("X-Dry-Run") != "" || r.Method != "POST" {
+			return nil, fmt.Errorf("wrong protocol: method=%s dryRun=%q", r.Method, r.Header.Get("X-Dry-Run"))
+		}
+		data := reply(w)
+		if resp, ok := data.(*http.Response); ok {
+			return resp, nil
+		}
+		if errVal, ok := data.(error); ok {
+			return nil, errVal
+		}
+		return waveResponse(200, data, true), nil
+	})
+	root := &cobra.Command{Use: "makecli", SilenceErrors: true, SilenceUsage: true}
+	root.PersistentFlags().StringVar(&Context, "context", "", "test context")
+	root.PersistentFlags().StringVar(&Profile, "profile", "default", "test profile")
+	root.AddCommand(newAgentCmd())
+	root.SetArgs(append([]string{"agent"}, args...))
+	var out string
+	var err error
+	errOut := captureStderr(t, func() {
+		out = captureStdout(t, func() { err = root.Execute() })
+	})
+	return out, errOut, err
+}
 
 const (
 	unboundFeishuAgent = `{"key":"demo","appKey":"shop","name":"Demo","runtimeKey":"run","configVersion":{"id":"rev1","version":1},"plugins":[{"id":"b","pluginKey":"make_model","enabled":true,"config":{"modelKey":"small"}}]}`
@@ -458,48 +502,64 @@ func TestAgentChannelFeishuRegisterPollStateMachineAndSync(t *testing.T) {
 		})
 	}
 
-	// 6. m-04 / T-06: Timeout, cancel, HTTP error, and pending_config next-step output.
-	t.Run("poll completed pending_config prints sync next-step", func(t *testing.T) {
-		out, err := runWave(t, func(w waveRequest) any {
+	// 6. m-04 / T-06: Timeout, cancel, HTTP error, and pending_config next-step output with real CLI --context/--profile flags.
+	t.Run("poll completed pending_config prints sync next-step with context and profile", func(t *testing.T) {
+		out, _, err := runAgentWithRootFlags(t, func(w waveRequest) any {
 			return map[string]any{
 				"status": "completed", "appId": "cli_pc", "feishuPublishState": "pending_config",
 				"steps": []map[string]any{{"key": "config", "label": "配置回调", "status": "pending"}},
 			}
-		}, "channel", "feishu", "register", "demo", "--app", "shop", "--session-id", "freg_pc_1", "--output", "table")
-		if err != nil || !strings.Contains(out, "feishu sync demo") {
-			t.Fatalf("expected pending_config sync hint, got out=%s err=%v", out, err)
+		}, "channel", "feishu", "register", "demo", "--app", "shop", "--session-id", "freg_pc_1", "--context", "dev", "--profile", "dev-team", "--output", "table")
+		if err != nil || !strings.Contains(out, "feishu sync demo --app shop --context dev --profile dev-team") {
+			t.Fatalf("expected pending_config sync hint with context/profile, got out=%s err=%v", out, err)
 		}
 	})
 
-	t.Run("poll transient HTTP error preserves sessionId in commandErrorContext", func(t *testing.T) {
-		_, err := runWave(t, func(w waveRequest) any {
+	t.Run("poll transient HTTP error preserves sessionId, context, and profile in commandErrorContext", func(t *testing.T) {
+		_, _, err := runAgentWithRootFlags(t, func(w waveRequest) any {
 			return waveResponse(503, map[string]any{"reason": "service_unavailable"}, false)
-		}, "channel", "feishu", "register", "demo", "--app", "shop", "--session-id", "freg_http_503")
+		}, "channel", "feishu", "register", "demo", "--app", "shop", "--session-id", "freg_http_503", "--context", "dev", "--profile", "dev-team")
 		ctxErr := mergeCommandErrorContext(err)
-		if ctxErr == nil || ctxErr.SessionID != "freg_http_503" || !strings.Contains(ctxErr.RecoveryHint, "--session-id freg_http_503") {
-			t.Fatalf("expected structured sessionId recovery context on poll 503, got ctx=%+v err=%v", ctxErr, err)
+		wantHint := "makecli agent channel feishu register demo --app shop --session-id freg_http_503 --context dev --profile dev-team"
+		if ctxErr == nil || ctxErr.SessionID != "freg_http_503" || ctxErr.RecoveryHint != wantHint {
+			t.Fatalf("expected structured sessionId recovery context %q on poll 503, got ctx=%+v err=%v", wantHint, ctxErr, err)
 		}
 	})
 
-	t.Run("poll timeout preserves sessionId and exits 124", func(t *testing.T) {
+	t.Run("poll timeout preserves sessionId, context, profile and exits 124", func(t *testing.T) {
 		feishuSleepFunc = func(_ context.Context, _ time.Duration) error { return context.DeadlineExceeded }
 		defer func() { feishuSleepFunc = func(_ context.Context, _ time.Duration) error { return nil } }()
-		_, err := runWave(t, func(w waveRequest) any {
+		_, _, err := runAgentWithRootFlags(t, func(w waveRequest) any {
 			return map[string]any{"status": "waiting", "pollInterval": 1}
-		}, "channel", "feishu", "register", "demo", "--app", "shop", "--session-id", "freg_to_1")
-		if err == nil || !strings.Contains(err.Error(), "freg_to_1") || ExitCode(err) != 124 {
-			t.Fatalf("expected timeout exit 124 with sessionId, got err=%v exit=%d", err, ExitCode(err))
+		}, "channel", "feishu", "register", "demo", "--app", "shop", "--session-id", "freg_to_1", "--context", "dev", "--profile", "dev-team")
+		wantHint := "makecli agent channel feishu register demo --app shop --session-id freg_to_1 --context dev --profile dev-team"
+		if err == nil || !strings.Contains(err.Error(), wantHint) || ExitCode(err) != 124 {
+			t.Fatalf("expected timeout exit 124 with %q, got err=%v exit=%d", wantHint, err, ExitCode(err))
 		}
 	})
 
 	t.Run("poll cancel preserves sessionId and exits 130", func(t *testing.T) {
 		feishuSleepFunc = func(_ context.Context, _ time.Duration) error { return context.Canceled }
 		defer func() { feishuSleepFunc = func(_ context.Context, _ time.Duration) error { return nil } }()
-		_, err := runWave(t, func(w waveRequest) any {
+		_, _, err := runAgentWithRootFlags(t, func(w waveRequest) any {
 			return map[string]any{"status": "waiting", "pollInterval": 1}
-		}, "channel", "feishu", "register", "demo", "--app", "shop", "--session-id", "freg_cancel_1")
-		if err == nil || !strings.Contains(err.Error(), "freg_cancel_1") || ExitCode(err) != 130 {
-			t.Fatalf("expected cancel exit 130 with sessionId, got err=%v exit=%d", err, ExitCode(err))
+		}, "channel", "feishu", "register", "demo", "--app", "shop", "--session-id", "freg_cancel_1", "--context", "dev")
+		if err == nil || !strings.Contains(err.Error(), "freg_cancel_1") || !strings.Contains(err.Error(), "--context dev") || ExitCode(err) != 130 {
+			t.Fatalf("expected cancel exit 130 with sessionId and context, got err=%v exit=%d", err, ExitCode(err))
+		}
+	})
+
+	t.Run("feishu register launch tip reminds desktop browser and formal org alignment and strips ansi and control chars", func(t *testing.T) {
+		tipWithOrg := formatFeishuLaunchTip("Make\x1b[31m团队\u202e\n")
+		if !strings.Contains(tipWithOrg, "手机飞书") || !strings.Contains(tipWithOrg, "open.feishu.cn") || !strings.Contains(tipWithOrg, "正式企业") || !strings.Contains(tipWithOrg, "Make团队") {
+			t.Fatalf("unexpected launch tip with org: %q", tipWithOrg)
+		}
+		if strings.ContainsAny(tipWithOrg, "\x1b\n\r\u202e") || strings.Contains(tipWithOrg, "[31m") {
+			t.Fatalf("launch tip leaked ANSI/BiDi/control chars: %q", tipWithOrg)
+		}
+		tipGeneric := formatFeishuLaunchTip("   ")
+		if !strings.Contains(tipGeneric, "手机飞书") || !strings.Contains(tipGeneric, "open.feishu.cn") || !strings.Contains(tipGeneric, "目标正式企业") {
+			t.Fatalf("unexpected generic launch tip: %q", tipGeneric)
 		}
 	})
 
@@ -676,12 +736,12 @@ func TestAgentChannelFeishuCredentialBoundAndManualBindMatrix(t *testing.T) {
 			t.Fatalf("unexpected manual bind output: %s", out)
 		}
 
-		// 3f. Draft mode (--enabled=false) allows partial fields and reports missing fields cleanly.
+		// 3f. Draft mode (--enabled=false) allows partial fields and reports missing fields with context/profile flags.
 		runSecureInputFunc = func(ctx context.Context, spec secureinput.SessionSpec, _ secureinput.SessionReady, onSubmit secureinput.SubmitHandler) (secureinput.SubmitResult, error) {
 			capturedSpec = spec
 			return onSubmit(ctx, map[string]string{"appSecret": "draft-sec"})
 		}
-		draftOut, err := runWave(t, func(w waveRequest) any {
+		draftOut, _, err := runAgentWithRootFlags(t, func(w waveRequest) any {
 			switch w.path + "|" + w.action {
 			case "agent/v1/agent|GetResource":
 				return json.RawMessage(unboundFeishuAgent)
@@ -691,8 +751,8 @@ func TestAgentChannelFeishuCredentialBoundAndManualBindMatrix(t *testing.T) {
 				t.Fatalf("unexpected request: %+v", w)
 				return nil
 			}
-		}, "channel", "feishu", "credential", "demo", "--app", "shop", "--app-id", "cli_draft", "--enabled=false", "--fields", "appSecret", "--no-open-browser", "--output", "table")
-		if err != nil || !capturedSpec.RequireAny || !strings.Contains(draftOut, "missing fields") {
+		}, "channel", "feishu", "credential", "demo", "--app", "shop", "--app-id", "cli_draft", "--enabled=false", "--fields", "appSecret", "--no-open-browser", "--context", "dev", "--profile", "dev-team", "--output", "table")
+		if err != nil || !capturedSpec.RequireAny || !strings.Contains(draftOut, "missing fields") || !strings.Contains(draftOut, "feishu credential demo --app shop --context dev --profile dev-team") {
 			t.Fatalf("draft manual bind failed: RequireAny=%v out=%s err=%v", capturedSpec.RequireAny, draftOut, err)
 		}
 
@@ -848,9 +908,226 @@ func splitShellExample(line string) []string {
 			args[i] = "rev1"
 		case "$ID":
 			args[i] = "f1"
+		case "$CTX":
+			args[i] = "dev"
+		case "$PROFILE":
+			args[i] = "default"
 		}
 	}
 	return args
+}
+
+func TestAgentChannelFeishuTerminalSanitization(t *testing.T) {
+	origSleep := feishuSleepFunc
+	origBrowser := openBrowserFunc
+	origRun := runSecureInputFunc
+	defer func() {
+		feishuSleepFunc = origSleep
+		openBrowserFunc = origBrowser
+		runSecureInputFunc = origRun
+	}()
+	feishuSleepFunc = func(_ context.Context, _ time.Duration) error { return nil }
+	openBrowserFunc = func(string) error { return nil }
+
+	assertSanitized := func(t *testing.T, label, text string) {
+		t.Helper()
+		for _, bad := range []string{"\x1b", "[31m", "\u2028", "\u2029", "\u202e", "\x07"} {
+			if strings.Contains(text, bad) {
+				t.Fatalf("%s leaked unsafe sequence %q in:\n%s", label, bad, text)
+			}
+		}
+	}
+
+	dirty := "企飞\x1b[31m正式\u202e企业\u2028\x1b]8;;https://evil.example\x07链接\x1b]8;;\x07"
+
+	// 1. --no-wait --output table sanitizes ExpectedOrgName, UserCode, SessionID.
+	noWaitOut, _, err := runAgentWithRootFlags(t, func(w waveRequest) any {
+		switch w.path + "|" + w.action {
+		case "agent/v1/agent|GetResource":
+			return json.RawMessage(unboundFeishuAgent)
+		case "agent/v1/feishu-registration|CreateResource":
+			return map[string]any{
+				"sessionId":         "sess_\x1b[31m1\u202e",
+				"verificationUrl":   "https://open.feishu.cn/qr/1",
+				"qrVerificationUrl": "https://make.example.com/precheck/1",
+				"precheckEnabled":   true,
+				"expectedOrgName":   dirty,
+				"userCode":          "CODE\x1b[31m-9\u2028X",
+				"expiresIn":         300,
+				"pollInterval":      1,
+			}
+		default:
+			return errors.New("unexpected: " + w.path)
+		}
+	}, "channel", "feishu", "register", "demo", "--app", "shop", "--no-wait", "--no-open-browser", "--context", "dev", "--output", "table")
+	if err != nil {
+		t.Fatalf("--no-wait table failed: %v", err)
+	}
+	assertSanitized(t, "--no-wait table", noWaitOut)
+	if !strings.Contains(noWaitOut, "企飞正式企业 链接") || !strings.Contains(noWaitOut, "CODE-9 X") {
+		t.Fatalf("--no-wait table missing sanitized content:\n%s", noWaitOut)
+	}
+
+	// 2. Waiting precheck_mismatch stderr + completed table + steps sanitize all remote fields.
+	polls := 0
+	compOut, compErrOut, err := runAgentWithRootFlags(t, func(w waveRequest) any {
+		switch w.path + "|" + w.action {
+		case "agent/v1/agent|GetResource":
+			return json.RawMessage(unboundFeishuAgent)
+		case "agent/v1/feishu-registration|CreateResource":
+			return map[string]any{
+				"sessionId":       "sess_poll_1",
+				"verificationUrl": "https://open.feishu.cn/qr/2",
+				"precheckEnabled": true,
+				"expectedOrgName": dirty,
+				"userCode":        "UC\x1b[31m-1",
+				"expiresIn":       300,
+				"pollInterval":    1,
+			}
+		case "agent/v1/feishu-registration|StatusResource":
+			polls++
+			if polls == 1 {
+				return map[string]any{
+					"status":                "waiting",
+					"pollInterval":          1,
+					"expectedOrgName":       dirty,
+					"precheckStatus":        "mismatch",
+					"precheckMismatchOrg":   "错误\x1b[31m租户\u202e\u2029",
+					"precheckMismatchCount": 1,
+				}
+			}
+			return map[string]any{
+				"status":             "completed",
+				"appId":              "cli_\x1b[31mclean",
+				"feishuPublishState": "published",
+				"message":            "完成" + dirty,
+				"steps": []map[string]any{
+					{"key": "step\x1b[31m1", "label": "发布\u202e步骤", "status": "done", "detail": "详情" + dirty},
+				},
+			}
+		default:
+			return errors.New("unexpected: " + w.path)
+		}
+	}, "channel", "feishu", "register", "demo", "--app", "shop", "--no-open-browser", "--context", "dev", "--output", "table")
+	if err != nil {
+		t.Fatalf("register wait->completed failed: %v", err)
+	}
+	assertSanitized(t, "precheck stderr", compErrOut)
+	assertSanitized(t, "completed table", compOut)
+	if !strings.Contains(compErrOut, "错误租户") || !strings.Contains(compOut, "发布步骤") {
+		t.Fatalf("missing sanitized text: stderr=%q stdout=%q", compErrOut, compOut)
+	}
+
+	// 3. Terminal poll errors (expired / denied / tenant_mismatch / app_id_mismatch / unexpected) sanitize remote text.
+	for _, tc := range []struct {
+		name string
+		resp map[string]any
+	}{
+		{"expired", map[string]any{"status": "expired", "message": dirty}},
+		{"denied", map[string]any{"status": "denied", "message": dirty}},
+		{"tenant_mismatch", map[string]any{"status": "tenant_mismatch", "expectedOrgName": dirty, "actualOrgName": dirty, "message": dirty}},
+		{"app_id_mismatch", map[string]any{"status": "tenant_mismatch", "errorCode": "app_id_mismatch", "appId": "cli\x1b[31m_x", "message": dirty}},
+		{"unexpected", map[string]any{"status": "weird\x1b[31m_st", "message": dirty}},
+	} {
+		t.Run("error_"+tc.name, func(t *testing.T) {
+			_, _, err := runAgentWithRootFlags(t, func(w waveRequest) any {
+				return tc.resp
+			}, "channel", "feishu", "register", "demo", "--app", "shop", "--session-id", "sess_\x1b[31merr", "--context", "dev")
+			if err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+			assertSanitized(t, "error_"+tc.name, err.Error())
+		})
+	}
+
+	// 4. feishu sync & feishu credential table outputs sanitize remote fields.
+	syncOut, _, err := runAgentWithRootFlags(t, func(w waveRequest) any {
+		return map[string]any{
+			"feishuPublishState": "published",
+			"message":            "同步" + dirty,
+			"bindingStatus":      map[string]any{"state": "active\x1b[31m"},
+			"steps":              []map[string]any{{"key": "k1", "label": dirty, "status": "done", "detail": dirty}},
+		}
+	}, "channel", "feishu", "sync", "demo", "--app", "shop", "--context", "dev", "--output", "table")
+	if err != nil {
+		t.Fatalf("sync table failed: %v", err)
+	}
+	assertSanitized(t, "sync table", syncOut)
+
+	runSecureInputFunc = func(ctx context.Context, _ secureinput.SessionSpec, _ secureinput.SessionReady, onSubmit secureinput.SubmitHandler) (secureinput.SubmitResult, error) {
+		return onSubmit(ctx, map[string]string{"appSecret": "rot-secret"})
+	}
+	credOut, _, err := runAgentWithRootFlags(t, func(w waveRequest) any {
+		switch w.path + "|" + w.action {
+		case "agent/v1/agent|GetResource":
+			return json.RawMessage(boundFeishuAgent)
+		case "agent/v1/feishu-registration/credential|UpdateResource":
+			return map[string]any{"syncedToFeishu": true, "feishuPublishState": "published", "syncWarning": dirty}
+		default:
+			return errors.New("unexpected: " + w.path)
+		}
+	}, "channel", "feishu", "credential", "demo", "--app", "shop", "--no-open-browser", "--context", "dev", "--output", "table")
+	if err != nil {
+		t.Fatalf("credential table failed: %v", err)
+	}
+	assertSanitized(t, "credential table", credOut)
+
+	// 5. feishu config --output table (renderFeishuConfigReport) sanitizes BindingID, AppID, State, Missing, ConfigVersionID, PublishState.
+	cfgTableOut, _, err := runAgentWithRootFlags(t, func(w waveRequest) any {
+		switch w.path + "|" + w.action {
+		case "agent/v1/agent|GetResource":
+			return json.RawMessage(boundFeishuAgent)
+		case "agent/v1/agent/plugin-binding|UpdateResource":
+			return map[string]any{
+				"key": "demo", "appKey": "shop", "name": "Demo", "runtimeKey": "run",
+				"configVersion": map[string]any{"id": "rev\x1b[31m2\u202e", "version": 2},
+				"plugins": []map[string]any{{
+					"id": "f1", "pluginKey": "channel_feishu", "enabled": true,
+					"config": map[string]any{
+						"appId":             "cli_\x1b[31mcfg",
+						"invocationMode":    "message_requester\u202e",
+						"availabilityScope": map[string]any{"mode": "all\x1b[31m", "memberIds": []string{}, "departmentIds": []string{}, "includeSubdepartments": false},
+						"collectionPolicy":  map[string]any{"captureMode": "continuous\x1b[31m"},
+					},
+					"bindingStatus": map[string]any{
+						"state":              "incomplete\x1b[31m",
+						"feishuPublishState": "pending\u2028_approval",
+						"missing":            []string{"encryptKey\x1b[31m", "token\u202e"},
+					},
+				}},
+			}
+		default:
+			return errors.New("unexpected: " + w.path)
+		}
+	}, "channel", "feishu", "config", "demo", "--app", "shop", "--capture-mode", "continuous", "--expected-version-id", "rev2", "--dry-run", "--context", "dev", "--output", "table")
+	if err != nil {
+		t.Fatalf("feishu config table failed: %v", err)
+	}
+	assertSanitized(t, "config report table", cfgTableOut)
+	if !strings.Contains(cfgTableOut, "cli_cfg") || !strings.Contains(cfgTableOut, "encryptKey, token") {
+		t.Fatalf("config report table missing sanitized fields:\n%s", cfgTableOut)
+	}
+
+	// 6. StartFeishuRegistration API error sanitized at reportExecuteError default text exit.
+	_, _, startErr := runAgentWithRootFlags(t, func(w waveRequest) any {
+		switch w.path + "|" + w.action {
+		case "agent/v1/agent|GetResource":
+			return json.RawMessage(unboundFeishuAgent)
+		case "agent/v1/feishu-registration|CreateResource":
+			return waveResponse(400, map[string]any{"reason": "invalid_request", "message": dirty}, false)
+		default:
+			return errors.New("unexpected: " + w.path)
+		}
+	}, "channel", "feishu", "register", "demo", "--app", "shop", "--no-wait", "--context", "dev")
+	if startErr == nil {
+		t.Fatal("expected start API error")
+	}
+	prevOut := resolvedOutput
+	resolvedOutput = outputTable
+	var startErrBuf strings.Builder
+	reportExecuteError(&startErrBuf, startErr)
+	resolvedOutput = prevOut
+	assertSanitized(t, "start API text error", startErrBuf.String())
 }
 
 // TestAgentManagementGuideExecutableExamples (T-10) extracts EVERY Feishu & Vault CLI example directly from
@@ -887,6 +1164,9 @@ func TestAgentManagementGuideExecutableExamples(t *testing.T) {
 		if !strings.HasPrefix(line, "makecli agent channel ") && !strings.HasPrefix(line, "makecli agent vault ") {
 			continue
 		}
+		if !strings.Contains(line, `--context "$CTX"`) || !strings.Contains(line, `--profile "$PROFILE"`) {
+			t.Fatalf("remote guide example missing --context/--profile: %s", line)
+		}
 		tokens := splitShellExample(line)
 		if len(tokens) < 3 {
 			continue
@@ -909,18 +1189,18 @@ func TestAgentManagementGuideExecutableExamples(t *testing.T) {
 			joined := strings.Join(args, " ")
 			isFreshCreate := strings.Contains(joined, "feishu register") && !strings.Contains(joined, "--replace") && !strings.Contains(joined, "upgrade_scopes")
 			isManualBind := strings.Contains(joined, "feishu credential") && strings.Contains(joined, "--app-id")
-			_, err := runWave(t, func(w waveRequest) any {
+			_, _, err := runAgentWithRootFlags(t, func(w waveRequest) any {
 				switch w.path + "|" + w.action {
 				case "meta/v1/app|GetResource":
 					return vaultMetaHandler("shop_beta_")
 				case "secret/v1/vault|Vault.ListCredentials", "secret/v1/vault|Vault.ListMyAuthorizations":
 					return map[string]any{"items": []map[string]any{}}
 				case "secret/v1/vault|Vault.GetCredential":
-					return map[string]any{"connectionId": connID, "category": "shared", "scopeType": "APP_SHARED", "lifecycle": "manual", "referenceName": "GitLab", "target": "https://git.qtech.cn", "kind": "secret", "version": 1}
+					return map[string]any{"connectionId": connID, "category": "shared", "scopeType": "APP_SHARED", "lifecycle": "manual", "referenceName": "GitLab", "target": "https://gitlab.example.com", "kind": "secret", "version": 1}
 				case "secret/v1/vault|Vault.CreateCredential":
-					return map[string]any{"connectionId": connID, "category": "shared", "scopeType": "APP_SHARED", "lifecycle": "manual", "referenceName": "GitLab", "target": "https://git.qtech.cn", "kind": w.body["kind"], "version": 1}
+					return map[string]any{"connectionId": connID, "category": "shared", "scopeType": "APP_SHARED", "lifecycle": "manual", "referenceName": "GitLab", "target": "https://gitlab.example.com", "kind": w.body["kind"], "version": 1}
 				case "secret/v1/vault|Vault.ReplaceCredential":
-					return map[string]any{"connectionId": connID, "category": "shared", "scopeType": "APP_SHARED", "lifecycle": "manual", "referenceName": "GitLab", "target": "https://git.qtech.cn", "kind": "secret", "version": 2}
+					return map[string]any{"connectionId": connID, "category": "shared", "scopeType": "APP_SHARED", "lifecycle": "manual", "referenceName": "GitLab", "target": "https://gitlab.example.com", "kind": "secret", "version": 2}
 				case "secret/v1/vault|Vault.DeleteCredential", "secret/v1/vault|Vault.RevokeMyAuthorization":
 					return map[string]any{}
 				case "agent/v1/agent|GetResource":

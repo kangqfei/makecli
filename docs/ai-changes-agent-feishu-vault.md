@@ -62,6 +62,10 @@
 - **十轮终审元数据与回归收口**：
   - `internal/api/client.go`、`agent_transport.go`、`vault.go`、`secret.go` 与 `cmd/errors.go` 为 `AmbiguousResponseError` 保留真实 `HTTPStatus`，在响应读体失败、畸形非 JSON 网关响应（504 HTML / 502 空正文）及缺 `code` 响应下透传真实状态而不伪造 `code`；修正网关 502/504 优先于共享 `990300403` 鉴权探针、无 `code` 的 4xx JSON 保持确定失败，并在 Web Vault 与飞书写入命令边界统一补齐 `stage`。
   - `internal/api/agent_feishu.go` 在 `feishuRegistrationPollWire` 及返回映射中补回 `CanAutoSyncConfig` 并补充 `completed` 契约样例；`cmd/agent_vault.go` 与 `cmd/errors.go` 按真实 `category`、操作类型（创建用 `vault list --category <cat> --all`、轮换用 `vault get <connId> --category <cat>`）及非默认 `--context` / `--profile` 生成精确恢复核对指令。
+- **beta.6 实测体验优化与复审收口**：
+  - `cmd/errors.go`、`cmd/agent_vault.go` 与 `cmd/agent_channel_feishu.go` 统一强化终端内联清理（清除 ANSI CSI/OSC、8 位 C1 CSI、控制字符、Unicode 行/段分隔符 U+2028/U+2029 与 BiDi 格式符 `unicode.Cf`），覆盖扫码启动、等待预检不匹配、`--no-wait` 表格、终态错误（`expired`/`denied`/`tenant_mismatch`/`app_id_mismatch`）以及 `completed`/`sync`/`credential` 表格与步骤详情；恢复指引参数使用 POSIX 安全引用 `shellQuoteArg`，并显式识别 `MAKE_CLI_CONTEXT` 环境变量，保留 `--context` / `--profile`（不拼入 token/凭据）。
+  - `feishu register` 终端扫码输出新增 `formatFeishuLaunchTip`，显式提醒优先手机飞书扫码或确保浏览器 `open.feishu.cn` 与桌面飞书客户端均切换到同一正式企业。
+  - `internal/skillcontent/reader.go` 将 `makecli/SKILL.md` 去重升级为遵循 CommonMark 规则的 `hasMarkdownH2`（跳过围栏/缩进代码块、归一化空白与大小写、排除 H3/正文/后缀误判）；`internal/skillcontent/agent-management.md` 同步分阶段 YAML 安全示例、统一远端 `--context "$CTX" --profile "$PROFILE"` 与写操作 `--expected-version-id "$REV"`，并使用中立示例域名。
 
 ## 验证范围
 
