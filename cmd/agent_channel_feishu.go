@@ -272,9 +272,13 @@ func wrapFeishuWriteOutcomeError(stage, agentKey, appKey, epContext string, err 
 	return err
 }
 
+func feishuRegisterResumeCommand(agentKey, appKey, sessionID, epContext string) string {
+	return fmt.Sprintf("makecli agent channel feishu register %s --app %s --session-id %s%s", shellQuoteArg(agentKey), shellQuoteArg(appKey), shellQuoteArg(sessionID), recoveryGlobalFlags(epContext))
+}
+
 func wrapFeishuPollError(agentKey, appKey, sessionID, epContext string, err error) error {
 	cleanSession := sanitizeTerminalInlineText(sessionID)
-	resume := fmt.Sprintf("makecli agent channel feishu register %s --app %s --session-id %s%s", shellQuoteArg(agentKey), shellQuoteArg(appKey), shellQuoteArg(sessionID), recoveryGlobalFlags(epContext))
+	resume := feishuRegisterResumeCommand(agentKey, appKey, sessionID, epContext)
 	var cause error
 	var msg string
 	switch {
@@ -636,10 +640,14 @@ By default prints the authorization link, opens the browser, and polls until com
 			}
 			if noWait {
 				safe := safeStartForOutput(started)
+				resumeCmd := feishuRegisterResumeCommand(agentKey, s.app, safe.SessionID, ep.context)
 				if s.json() {
-					return writeJSON(safe)
+					return writeJSON(feishuStartNoWaitOutput{
+						FeishuRegistrationStartResponse: safe,
+						ResumeCommand:                   resumeCmd,
+					})
 				}
-				return renderFeishuStart(safe)
+				return renderFeishuStart(safe, resumeCmd)
 			}
 			rawLaunchURL := started.LaunchURL()
 			normalizedLaunchURL, launchURLErr := validateAndNormalizeFeishuURL(rawLaunchURL)
@@ -1459,7 +1467,12 @@ func secureReadyPrinter(noOpenBrowser bool) secureinput.SessionReady {
 	}
 }
 
-func renderFeishuStart(r *api.FeishuRegistrationStartResponse) error {
+type feishuStartNoWaitOutput struct {
+	*api.FeishuRegistrationStartResponse
+	ResumeCommand string `json:"resumeCommand,omitempty"`
+}
+
+func renderFeishuStart(r *api.FeishuRegistrationStartResponse, resumeCmd string) error {
 	table := tablewriter.NewTable(os.Stdout)
 	table.Header("FIELD", "VALUE")
 	safe := safeStartForOutput(r)
@@ -1482,10 +1495,20 @@ func renderFeishuStart(r *api.FeishuRegistrationStartResponse) error {
 		[]string{"Expires In (s)", fmt.Sprint(r.ExpiresIn)},
 		[]string{"Poll Interval (s)", fmt.Sprint(r.PollInterval)},
 	)
+	if strings.TrimSpace(resumeCmd) != "" {
+		rows = append(rows, []string{"Resume Command", sanitizeTerminalInlineText(resumeCmd)})
+	}
 	if err := table.Bulk(rows); err != nil {
 		return err
 	}
-	return table.Render()
+	if err := table.Render(); err != nil {
+		return err
+	}
+	fmt.Fprintln(os.Stderr, formatFeishuLaunchTip(r.ExpectedOrgName))
+	if strings.TrimSpace(resumeCmd) != "" {
+		fmt.Fprintf(os.Stderr, "  重要: 仅扫码创建飞书应用不会自动完成回调/加密配置确认；用户完成扫码后请运行下方命令核验结果：\n  %s\n", sanitizeTerminalInlineText(resumeCmd))
+	}
+	return nil
 }
 
 func renderFeishuPollResult(r *api.FeishuRegistrationPollResponse, agentKey, appKey, epContext string) error {

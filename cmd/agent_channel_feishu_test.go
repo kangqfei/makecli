@@ -1234,3 +1234,52 @@ func TestAgentManagementGuideExecutableExamples(t *testing.T) {
 		})
 	}
 }
+
+func TestAgentChannelFeishuRegisterNoWaitPrintsResumeCommandAndTip(t *testing.T) {
+	startReply := func(w waveRequest) any {
+		switch w.path + "|" + w.action {
+		case "agent/v1/agent|GetResource":
+			return json.RawMessage(unboundFeishuAgent)
+		case "agent/v1/feishu-registration|CreateResource":
+			return map[string]any{
+				"sessionId":         "freg_nowait_1",
+				"verificationUrl":   "https://open.feishu.cn/qr/direct",
+				"qrVerificationUrl": "https://make.example.com/precheck/qr",
+				"precheckEnabled":   true,
+				"expectedOrgName":   "企飞科技",
+				"userCode":          "NW-1",
+				"expiresIn":         600,
+				"pollInterval":      3,
+			}
+		default:
+			t.Fatalf("unexpected request: %+v", w)
+			return nil
+		}
+	}
+
+	outTable, errTable, err := runAgentWithRootFlags(t, startReply,
+		"channel", "feishu", "register", "demo", "--app", "shop", "--no-wait", "--no-open-browser", "--context", "test", "--output", "table")
+	if err != nil {
+		t.Fatalf("register --no-wait table failed: %v", err)
+	}
+	wantResume := "makecli agent channel feishu register demo --app shop --session-id freg_nowait_1 --context test"
+	if !strings.Contains(outTable, "Resume Command") || !strings.Contains(outTable, wantResume) {
+		t.Fatalf("table output missing Resume Command %q:\n%s", wantResume, outTable)
+	}
+	if !strings.Contains(errTable, wantResume) || !strings.Contains(errTable, "仅扫码创建飞书应用不会自动完成回调/加密配置确认") || !strings.Contains(errTable, "企飞科技") {
+		t.Fatalf("stderr missing launch tip or resume warning:\n%s", errTable)
+	}
+
+	outJSON, _, err := runAgentWithRootFlags(t, startReply,
+		"channel", "feishu", "register", "demo", "--app", "shop", "--no-wait", "--no-open-browser", "--context", "test", "--output", "json")
+	if err != nil {
+		t.Fatalf("register --no-wait json failed: %v", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(outJSON), &parsed); err != nil {
+		t.Fatalf("invalid json output: %v\n%s", err, outJSON)
+	}
+	if parsed["sessionId"] != "freg_nowait_1" || parsed["resumeCommand"] != wantResume {
+		t.Fatalf("json output missing expected sessionId/resumeCommand: %+v", parsed)
+	}
+}
