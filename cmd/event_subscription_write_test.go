@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 event_subscription_write.go、cmd 的测试辅助和 net/http/httptest
- * [OUTPUT]: 覆盖事件组文件与内联输入、写入请求、凭据脱敏、版本冲突与删除确认
+ * [OUTPUT]: 覆盖事件组帮助示例、文件与内联输入、写入请求、凭据脱敏、版本冲突与删除确认
  * [POS]: cmd/event subscription 写命令的 CLI 到 HTTP 契约测试
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -19,6 +19,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/fstest"
+
+	"github.com/spf13/cobra"
 )
 
 func eventConfigFile(t *testing.T, data string) string {
@@ -28,6 +31,31 @@ func eventConfigFile(t *testing.T, data string) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func TestEventGuideMatchesEmbeddedSkills(t *testing.T) {
+	old := SkillContentFS
+	t.Cleanup(func() { SkillContentFS = old })
+	files := fstest.MapFS{}
+	SkillContentFS = files
+	const ref = "makecli/references/event-subscriptions.md"
+	for _, present := range []bool{false, true} {
+		if present {
+			files[ref] = &fstest.MapFile{Data: []byte("# Event subscriptions")}
+		}
+		for _, args := range [][]string{{"--help"}, {"subscription", "create", "--help"}, {"subscription", "update", "--help"}} {
+			cmd := newEventCmd()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetArgs(args)
+			if err := cmd.Execute(); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(out.String(), "makecli skills read "+ref) != present {
+				t.Errorf("%v: embedded reference present=%t", args, present)
+			}
+		}
+	}
 }
 
 func TestEventSubscriptionWriteHelpExplainsInputAndSafeRetry(t *testing.T) {
@@ -40,7 +68,35 @@ func TestEventSubscriptionWriteHelpExplainsInputAndSafeRetry(t *testing.T) {
 			if err := cmd.Execute(); err != nil {
 				t.Fatal(err)
 			}
-			want := []string{"--json", "--data-json", "inline JSON configuration object",
+			help := out.String()
+			examples := strings.Split(help, "--data-json '")
+			if len(examples) < 2 {
+				t.Fatal("missing inline example")
+			}
+			for _, example := range examples[1:] {
+				inline, tail, closed := strings.Cut(example, "'")
+				if !closed {
+					t.Fatal("unterminated JSON example")
+				}
+				sample := &cobra.Command{}
+				var opts eventSubscriptionWriteOptions
+				opts.addFlags(sample)
+				args := []string{"--data-json", inline}
+				if strings.HasPrefix(tail, " --from-stdin") {
+					args = append(args, "--from-stdin")
+					sample.SetIn(strings.NewReader(`{"verificationToken":"` + strings.Repeat("t", 32) + `","encryptKey":"` + strings.Repeat("k", 32) + `"}`))
+				}
+				if err := sample.Flags().Parse(args); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := opts.changes(sample, action == "create"); err != nil {
+					t.Fatalf("invalid help example: %v", err)
+				}
+			}
+			want := []string{
+				"--from-stdin <", "verificationToken", "encryptKey", "challenge", "decrypt",
+				"app secret", "app deploy", "KSgmwW8uoiAzcIkGz8bcvCMlnrz", "UAWzdsBsToLdyux4DZOcAocgneh",
+				"--json", "--data-json", "inline JSON configuration object",
 				"times out", "same Make context and app environment", "original --client-request-id"}
 			if action == "update" {
 				want = append(want, "original --expected-version")
@@ -92,6 +148,14 @@ func testEventSubscriptionWrites(t *testing.T, configFlag string) {
 			request:  `{"appKey":"preview_demo","subscriptionId":"sub-1","expectedVersion":"1","clientRequestId":"rename-rotate-1","changes":{"name":"巡店记录同步","callback":{"verificationToken":"` + token + `"}}}`,
 			response: `{"code":200,"data":{"subscriptionId":"sub-1","configVersion":"2"}}`,
 			want:     []string{`"configVersion": "2"`},
+		},
+		{
+			name: "enable encryption without rotating the token", target: "UpdateResource",
+			args:     []string{"update", "sub-1", "--expected-version", "7", "--from-stdin", "--client-request-id", "encrypt-1"},
+			input:    `{"encryptKey":"` + key + `"}`,
+			request:  `{"appKey":"preview_demo","subscriptionId":"sub-1","expectedVersion":"7","clientRequestId":"encrypt-1","changes":{"callback":{"encryptKey":"` + key + `"}}}`,
+			response: `{"code":200,"data":{"subscriptionId":"sub-1","configVersion":"8"}}`,
+			want:     []string{`"configVersion": "8"`},
 		},
 		{
 			name: "update credentials only", target: "UpdateResource",

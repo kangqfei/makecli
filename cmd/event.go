@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 依赖 cmd/client、cmd/output、internal/api、Cobra 和 tablewriter
+ * [INPUT]: 依赖 cmd/client、cmd/output、internal/api、Cobra、tablewriter 和内嵌 Skill 目录
  * [OUTPUT]: 提供 event 命令组、目录和事件组查询、共享输出与分页
  * [POS]: cmd/ 的事件与回调入口，要求 --app 指定主应用，按 --appRole 选择环境
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
@@ -11,6 +11,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
 	"strings"
 
 	"github.com/olekukonko/tablewriter"
@@ -26,12 +27,23 @@ func newEventCmd() *cobra.Command {
 		newEventNotificationListCmd(), newEventNotificationGetCmd(), newEventNotificationRetryCmd())
 	cmd := eventCommandGroup("event", "Manage event subscriptions and inspect delivery",
 		newEventCatalogCmd(), subscription, notification)
-	cmd.Long = `Manage event subscriptions and inspect delivery. Commands target the beta environment unless you specify --appRole prod.
+	cmd.Long = `Manage event subscriptions and inspect delivery. Commands target the beta environment unless you specify --appRole prod.` + eventGuides()
+	return cmd
+}
+
+func eventGuides() string {
+	const ref = "makecli/references/event-subscriptions.md"
+	guides := `
 
 Guides
-  Event and callback setup         https://zhishuqifei.feishu.cn/docx/QCXpdmXINoQXYgx33TbczdmTn8g
+  Event and callback setup         https://zhishuqifei.feishu.cn/wiki/KSgmwW8uoiAzcIkGz8bcvCMlnrz
   Callback receiver development    https://zhishuqifei.feishu.cn/docx/UAWzdsBsToLdyux4DZOcAocgneh`
-	return cmd
+	if SkillContentFS != nil {
+		if _, err := fs.Stat(SkillContentFS, ref); err == nil {
+			guides += "\n  Agent guide                      makecli skills read " + ref
+		}
+	}
+	return guides
 }
 
 func eventCommandGroup(use, short string, children ...*cobra.Command) *cobra.Command {
