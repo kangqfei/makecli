@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.5.28] - 2026-12-23
+
+### ⚠ Breaking Changes
+
+- **automation**: Add `--confirm` to scripts that call `automation enable`. The command now requires explicit confirmation (#64).
+- **event**: Supply both `--event-time-from` and `--event-time-to` when filtering notifications by time. Use RFC 3339 timestamps with the start before the end (#64).
+- **api**: Use direct HTTPS endpoints outside the local machine. The API client rejects redirects and refuses to send saved credentials to a different origin (#62).
+
+### Features
+
+- **agent**: Manage agents and skills with CLI commands or declarative manifests using `diff` and `apply` (#62).
+- **agent**: Configure Feishu group chats and manage vault credentials through a one-time local input page (#67).
+- **agent**: Validate, publish, and declare skills from public GitHub URLs (#70).
+- **app**: Rebuild and deploy the latest remote build source for Beta or production with `app redeploy`. Use `--status` to check progress (#68).
+- **automation**: Retry failed runs or replay failed scheduled runs with `--confirm` and `--request-id` (#64).
+- **login**: Prefer device authorization and fall back to the authorization code flow when the server lacks a device endpoint (#63).
+
+### Bug Fixes
+
+- **agent**: Fix skill installation into empty directories on macOS.
+- **agent**: Preserve the context and profile when resuming Feishu setup, clarify tenant selection, and remove duplicate embedded guidance (#69).
+- **automation**: Reject unknown subcommands under both `automation` and `automation run` (#60).
+- **automation**: Preserve the current status when an update omits it and verify the saved state (#64).
+- **deploy**: Apply runtime variables and secrets when deploying the same commit again to Beta (#66).
+- **redeploy**: Keep the selected context and profile in status commands shown after a timeout (#68).
+- **skills**: Report an unknown update status when directory hashes cannot be compared (#64).
+
+### Documentation
+
+- **agent**: Remove obsolete design references (#45).
+
+### Maintenance
+
+- **skills**: Update embedded platform skills to `859c8ae`.
+- **ship**: Share the release skill with maintainers.
+
 ## [v0.5.27] - 2026-12-21
 
 ### Bug Fixes
@@ -466,7 +502,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases before v0.3.0 (v0.1.x–v0.2.x) predate this changelog. See the
 [GitHub releases](https://github.com/qfeius/makecli/releases) for their notes.
 
-[Unreleased]: https://github.com/qfeius/makecli/compare/v0.5.27...HEAD
+[Unreleased]: https://github.com/qfeius/makecli/compare/v0.5.28...HEAD
+[v0.5.28]: https://github.com/qfeius/makecli/releases/tag/v0.5.28
 [v0.5.27]: https://github.com/qfeius/makecli/releases/tag/v0.5.27
 [v0.5.26]: https://github.com/qfeius/makecli/releases/tag/v0.5.26
 [v0.5.25]: https://github.com/qfeius/makecli/releases/tag/v0.5.25
