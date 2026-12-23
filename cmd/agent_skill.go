@@ -198,6 +198,17 @@ func (o *skillPush) run(ctx context.Context) error {
 		}
 	}
 	req.Source.ExpectedManifestDigest = preview.Candidate.Package.ManifestDigest
+	// 在向 stderr 打印发布 requestId 之前先确认当前客户端令牌未本地过期，
+	// 避免预览与确认等待期间跨过到期时刻时提前输出从未提交的发布 ID。
+	if err := c.CheckTokenExpired(); err != nil {
+		return &commandErrorContext{
+			Stage:          "skill_publish",
+			ResourceKey:    req.Key,
+			ManifestDigest: req.Source.ExpectedManifestDigest,
+			Message:        "skill publication not sent",
+			Err:            &api.PreSendError{Err: err},
+		}
+	}
 	req.RequestID = agentRequestID(o.id)
 	req.DryRun = false
 	fmt.Fprintf(os.Stderr, "Publishing requestId=%s\n", req.RequestID)
@@ -246,10 +257,10 @@ func previewSkill(ctx context.Context, c *api.Client, req api.PluginWrite) (*api
 func publishSkill(ctx context.Context, c *api.Client, req api.PluginWrite) (*api.PluginWriteResult, error) {
 	saved, err := c.WriteSkillContext(ctx, req)
 	if err != nil {
-		// 确定在发包前失败（例如预览与发布之间 JWT 过期）时请求从未送达远端，
-		// 不得暴露未提交的 requestId 或误导用户去查 agent skill status。
+		// 仅在确定发包前因本地鉴权/过期拦停时请求从未送达远端，才省略 requestId 与 status 核对提示；
+		// 重定向拒绝（303/307）等首跳 POST 已抵达服务端的错误仍保留 requestId 与核对指引，防止诱导重复发布。
 		var preSend *api.PreSendError
-		if errors.As(err, &preSend) {
+		if errors.As(err, &preSend) && errors.Is(err, api.ErrAuthFailed) {
 			return nil, &commandErrorContext{
 				Stage:          "skill_publish",
 				ResourceKey:    req.Key,

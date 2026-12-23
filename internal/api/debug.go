@@ -78,6 +78,7 @@ type debugSink struct {
 	color           bool
 	start           time.Time    // 最近一次 request 的起点，response 据此算耗时
 	pending         debugRequest // JSON 模式暂存的请求，与响应合成一个对象
+	reqSecrets      []string     // 本次出站凭据值，仅用于脱敏响应回显，绝不输出
 	hideBody        bool         // 密钥写入等调用隐藏双方正文
 	redactVariables bool         // 配置列表保留请求及响应元数据，只移除密钥值
 }
@@ -118,9 +119,16 @@ func (d *debugSink) request(r debugRequest) {
 	if d.hideBody {
 		r.Body = debugSummary(len(r.Body))
 	}
+	d.reqSecrets = nil
 	r.Headers = slices.Clone(r.Headers)
 	for i := range r.Headers {
 		if debugCredentialHeader(r.Headers[i][0]) {
+			if rawVal := strings.TrimSpace(r.Headers[i][1]); rawVal != "" {
+				d.reqSecrets = append(d.reqSecrets, rawVal)
+				if trimmed := strings.TrimSpace(strings.TrimPrefix(rawVal, "Bearer ")); trimmed != "" && trimmed != rawVal {
+					d.reqSecrets = append(d.reqSecrets, trimmed)
+				}
+			}
 			r.Headers[i][1] = "[REDACTED]"
 		}
 	}
@@ -148,6 +156,9 @@ func (d *debugSink) response(resp *http.Response, raw []byte) {
 	case d.redactVariables:
 		raw = redactVariableList(raw)
 	}
+	if !d.hideBody && len(d.reqSecrets) > 0 {
+		raw = redactDebugSecrets(raw, d.reqSecrets, resp.StatusCode == http.StatusUnauthorized)
+	}
 	dur := time.Since(d.start)
 	if d.format == DebugJSON {
 		d.writeJSON(resp, raw, dur)
@@ -156,6 +167,33 @@ func (d *debugSink) response(resp *http.Response, raw []byte) {
 	head := d.paint(statusColor(resp.StatusCode), "← "+resp.Status) + "  " +
 		d.paint(ansiDim, fmt.Sprintf("%s  %s", dur.Round(time.Millisecond), humanBytes(size)))
 	_, _ = fmt.Fprintf(d.w, "\n%s\n%s\n\n", head, indent(string(prettyJSON(raw))))
+}
+
+// redactDebugSecrets 脱敏调试响应中回显的本次出站凭据（含 JSON 转义形式），
+// 在保持正常响应 JSON 结构完整的同时防止 --debug 把服务端回显的 token 写到 stderr。
+func redactDebugSecrets(raw []byte, secrets []string, always bool) []byte {
+	out := string(raw)
+	changed := false
+	for _, secret := range secrets {
+		if secret == "" || (!always && len(secret) < 8) {
+			continue
+		}
+		if encoded, err := json.Marshal(secret); err == nil && len(encoded) >= 2 {
+			escaped := string(encoded[1 : len(encoded)-1])
+			if escaped != secret && strings.Contains(out, escaped) {
+				out = strings.ReplaceAll(out, escaped, "[REDACTED]")
+				changed = true
+			}
+		}
+		if strings.Contains(out, secret) {
+			out = strings.ReplaceAll(out, secret, "[REDACTED]")
+			changed = true
+		}
+	}
+	if !changed {
+		return raw
+	}
+	return []byte(out)
 }
 
 // redactVariableList 保留原始字段及数值精度，损坏的 data 单独隐藏，错误码与消息仍可诊断。

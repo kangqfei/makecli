@@ -34,6 +34,13 @@ func stubCmdNow(t *testing.T, fn func() time.Time) {
 	t.Cleanup(func() { cmdNow = orig })
 }
 
+// isolateConfigEnv 同时隔离 HOME 与 MAKE_CLI_CONFIG_DIR，防止在设置了 MAKE_CLI_CONFIG_DIR 的主机上覆写真实凭证和配置。
+func isolateConfigEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv(config.EnvConfigDir, t.TempDir())
+}
+
 func fakeJWTRawPayload(payload string) string {
 	enc := base64.RawURLEncoding.EncodeToString
 	return enc([]byte(`{"alg":"RS256","typ":"JWT"}`)) + "." + enc([]byte(payload)) + "." + enc([]byte("signature"))
@@ -61,7 +68,7 @@ func TestExpiredJWTBlocksAgentUpdateWithoutNetworkOrAccountSwitch(t *testing.T) 
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
+			isolateConfigEnv(t)
 			t.Setenv(EnvAccessToken, "")
 			t.Setenv(EnvContext, "")
 			setAccessTokenFlag(t, "")
@@ -176,7 +183,7 @@ func TestMalformedIATAndNonPositiveOrMalformedExpBlockedAcrossVerifyAndAgentUpda
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
+			isolateConfigEnv(t)
 			t.Setenv(EnvAccessToken, "")
 			t.Setenv(EnvContext, "")
 			setAccessTokenFlag(t, "")
@@ -239,7 +246,7 @@ func TestShortLivedTokenNaturalExpiryBlocksAgentUpdate(t *testing.T) {
 	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
 	stubCmdNow(t, func() time.Time { return now })
 
-	t.Setenv("HOME", t.TempDir())
+	isolateConfigEnv(t)
 	t.Setenv(EnvAccessToken, "")
 	t.Setenv(EnvContext, "")
 	setAccessTokenFlag(t, "")
@@ -501,7 +508,7 @@ func TestRemote401OnGetAppAndUpdateAgentReturnJSONWithLoginHint(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
+			isolateConfigEnv(t)
 			t.Setenv(EnvAccessToken, "")
 			t.Setenv(EnvContext, "")
 			setAccessTokenFlag(t, "")
@@ -586,7 +593,7 @@ func TestCommandErrorContextPreservesAuthAndUnknownRecoveryHints(t *testing.T) {
 	stubCmdNow(t, func() time.Time { return now })
 
 	t.Run("publishSkill pre-send expiry omits unsent requestId and skill status hint", func(t *testing.T) {
-		t.Setenv("HOME", t.TempDir())
+		isolateConfigEnv(t)
 		t.Setenv(EnvAccessToken, "")
 		t.Setenv(EnvContext, "")
 		setAccessTokenFlag(t, "")
@@ -639,7 +646,7 @@ func TestCommandErrorContextPreservesAuthAndUnknownRecoveryHints(t *testing.T) {
 	})
 
 	t.Run("feishu poll 401 surfaces auth renewal first and preserves session resume command", func(t *testing.T) {
-		t.Setenv("HOME", t.TempDir())
+		isolateConfigEnv(t)
 		t.Setenv(EnvAccessToken, "")
 		t.Setenv(EnvContext, "")
 		setAccessTokenFlag(t, "")
@@ -675,7 +682,7 @@ func TestCommandErrorContextPreservesAuthAndUnknownRecoveryHints(t *testing.T) {
 	})
 
 	t.Run("genuine outcomeUnknown 502 with code 401 never overwritten by auth hint", func(t *testing.T) {
-		t.Setenv("HOME", t.TempDir())
+		isolateConfigEnv(t)
 		t.Setenv(EnvAccessToken, "")
 		setAccessTokenFlag(t, "")
 		setContextFlag(t, "test")
@@ -726,7 +733,7 @@ func TestExpiredOverrideTokenAndRepoClientFailClosed(t *testing.T) {
 		{"expired $MAKE_ACCESS_TOKEN", "", expiredTok, "$" + EnvAccessToken},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
+			isolateConfigEnv(t)
 			t.Setenv(EnvAccessToken, tc.envTok)
 			setAccessTokenFlag(t, tc.flagTok)
 			setProfile(t, "default")
@@ -766,7 +773,7 @@ func TestWhoamiAutoReloginAndDoctorDetectExpiredJWT(t *testing.T) {
 	freshTok := fakeJWTWithClaims(t, map[string]any{"exp": now.Add(time.Hour).Unix()})
 
 	t.Run("whoami credentials expired triggers login without sending expired token", func(t *testing.T) {
-		t.Setenv("HOME", t.TempDir())
+		isolateConfigEnv(t)
 		t.Setenv(EnvAccessToken, "")
 		setAccessTokenFlag(t, "")
 		setProfile(t, "default")
@@ -815,7 +822,7 @@ func TestWhoamiAutoReloginAndDoctorDetectExpiredJWT(t *testing.T) {
 	})
 
 	t.Run("whoami env override expired fails without login or HTTP", func(t *testing.T) {
-		t.Setenv("HOME", t.TempDir())
+		isolateConfigEnv(t)
 		t.Setenv(EnvAccessToken, expiredTok)
 		setAccessTokenFlag(t, "")
 		setProfile(t, "default")
@@ -859,6 +866,7 @@ func TestWhoamiAutoReloginAndDoctorDetectExpiredJWT(t *testing.T) {
 	})
 
 	t.Run("text authFailedHint preserves explicit context and strips control chars", func(t *testing.T) {
+		isolateConfigEnv(t)
 		oldOut := resolvedOutput
 		resolvedOutput = outputTable
 		t.Cleanup(func() { resolvedOutput = oldOut })
@@ -874,4 +882,225 @@ func TestWhoamiAutoReloginAndDoctorDetectExpiredJWT(t *testing.T) {
 			t.Fatalf("unexpected text auth error output: %q", got)
 		}
 	})
+
+	t.Run("doctor reports malformed exp distinctly from expired", func(t *testing.T) {
+		healthyDoctorEnv(t)
+		setAccessTokenFlag(t, "")
+		setContextFlag(t, "test")
+		malformedTok := fakeJWTRawPayload(`{"exp":"soon"}`)
+		if err := config.Save(config.Credentials{"default": {AccessToken: malformedTok, Context: "test"}}); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		out := squash(captureStdout(t, func() { err = runDoctor(false) }))
+		if !errors.Is(err, errDoctorFailed) {
+			t.Fatalf("expected errDoctorFailed, got %v\n%s", err, out)
+		}
+		if !strings.Contains(out, "malformed exp claim") || strings.Contains(out, "token expired") {
+			t.Fatalf("doctor expected malformed exp wording (not expired):\n%s", out)
+		}
+	})
+}
+
+func TestSkillPushRunExpiryBeforePublishAndPostSendRedirect(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	readyCandidate := map[string]any{
+		"name":        "Demo",
+		"description": "demo skill",
+		"package": map[string]any{
+			"sourceType":     "github",
+			"entryPath":      "SKILL.md",
+			"manifestDigest": digest,
+			"files": []map[string]any{
+				{"path": "SKILL.md", "mediaType": "text/markdown", "size": 10, "digestSha256": digest},
+			},
+		},
+	}
+
+	t.Run("token expires between preview and publish suppresses Publishing requestId on stderr and omits status hint", func(t *testing.T) {
+		now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+		stubCmdNow(t, func() time.Time { return now })
+		isolateConfigEnv(t)
+		t.Setenv(EnvAccessToken, "")
+		t.Setenv(EnvContext, "")
+		setAccessTokenFlag(t, "")
+		setContextFlag(t, "test")
+		setProfile(t, "default")
+
+		shortTok := fakeJWTWithClaims(t, map[string]any{"exp": now.Add(3 * time.Second).Unix()})
+		if err := config.Save(config.Credentials{"default": {AccessToken: shortTok, Context: "test"}}); err != nil {
+			t.Fatal(err)
+		}
+
+		var previewHits, publishHits atomic.Int32
+		var previewReqID string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				RequestID string `json:"requestId"`
+				DryRun    bool   `json:"dryRun"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Make-Agent-Capabilities", api.PluginPackageV1)
+			if body.DryRun {
+				previewHits.Add(1)
+				previewReqID = body.RequestID
+				// 预览成功后推进时钟使其越过到期边界，模拟确认等待期间自然过期。
+				now = now.Add(10 * time.Second)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 200, "msg": "ok",
+					"data": map[string]any{
+						"requestId":  body.RequestID,
+						"dryRun":     true,
+						"status":     "ready",
+						"sourceKind": "github",
+						"candidate":  readyCandidate,
+					},
+				})
+				return
+			}
+			publishHits.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+		if err := config.SaveConfig(config.Config{"default": {MetaServerURL: srv.URL, Context: "test"}}); err != nil {
+			t.Fatal(err)
+		}
+		stubMetaServer(t, "")
+
+		oldOut := resolvedOutput
+		t.Cleanup(func() { resolvedOutput = oldOut })
+		var runErr error
+		stderr := captureStderr(t, func() {
+			cmd := newAgentCmd()
+			cmd.PersistentPreRun = func(c *cobra.Command, _ []string) { resolveInvokedOutput(c) }
+			cmd.SetOut(&bytes.Buffer{})
+			cmd.SetErr(&bytes.Buffer{})
+			cmd.SetArgs([]string{
+				"skill", "push", "gh:org/repo",
+				"--app", "shop_beta_", "--yes",
+				"--request-id", "pub_unsent_42",
+				"--output", "json",
+			})
+			runErr = cmd.Execute()
+		})
+
+		if !errors.Is(runErr, api.ErrAuthFailed) {
+			t.Fatalf("expected api.ErrAuthFailed, got: %v", runErr)
+		}
+		if previewHits.Load() != 1 || publishHits.Load() != 0 {
+			t.Fatalf("hits preview=%d publish=%d, want 1/0", previewHits.Load(), publishHits.Load())
+		}
+		if previewReqID == "" || !strings.Contains(stderr, previewReqID) {
+			t.Fatalf("stderr missing preview receipt requestId %q:\n%s", previewReqID, stderr)
+		}
+		if strings.Contains(stderr, "Publishing requestId=") || strings.Contains(stderr, "pub_unsent_42") {
+			t.Fatalf("stderr must not print unsent publish requestId:\n%s", stderr)
+		}
+
+		var errBuf bytes.Buffer
+		reportExecuteError(&errBuf, runErr)
+		var decoded map[string]any
+		if uerr := json.Unmarshal(errBuf.Bytes(), &decoded); uerr != nil {
+			t.Fatalf("invalid JSON error: %v\n%s", uerr, errBuf.String())
+		}
+		if decoded["stage"] != "skill_publish" {
+			t.Fatalf("stage = %v, want skill_publish", decoded["stage"])
+		}
+		if _, hasReq := decoded["requestId"]; hasReq {
+			t.Fatalf("pre-send expiry must omit unsent requestId: %+v", decoded)
+		}
+		hint, _ := decoded["recoveryHint"].(string)
+		if !strings.Contains(hint, "makecli login --context test --profile default") || strings.Contains(hint, "agent skill status") {
+			t.Fatalf("unexpected recoveryHint: %q", hint)
+		}
+	})
+
+	for _, redirectCode := range []int{http.StatusSeeOther, http.StatusTemporaryRedirect} {
+		t.Run(fmt.Sprintf("post-send HTTP %d redirect keeps requestId and skill status hint", redirectCode), func(t *testing.T) {
+			now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+			stubCmdNow(t, func() time.Time { return now })
+			isolateConfigEnv(t)
+			t.Setenv(EnvAccessToken, "")
+			t.Setenv(EnvContext, "")
+			setAccessTokenFlag(t, "")
+			setContextFlag(t, "test")
+			setProfile(t, "default")
+
+			liveTok := fakeJWTWithClaims(t, map[string]any{"exp": now.Add(time.Hour).Unix()})
+			if err := config.Save(config.Credentials{"default": {AccessToken: liveTok, Context: "test"}}); err != nil {
+				t.Fatal(err)
+			}
+
+			var previewHits, publishHits, redirectHits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/redirected" {
+					redirectHits.Add(1)
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				var body struct {
+					RequestID string `json:"requestId"`
+					DryRun    bool   `json:"dryRun"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if body.DryRun {
+					previewHits.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					w.Header().Set("X-Make-Agent-Capabilities", api.PluginPackageV1)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"code": 200, "msg": "ok",
+						"data": map[string]any{
+							"requestId":  body.RequestID,
+							"dryRun":     true,
+							"status":     "ready",
+							"sourceKind": "github",
+							"candidate":  readyCandidate,
+						},
+					})
+					return
+				}
+				// 首个正式 POST 已送达服务端，返回 303/307 重定向。
+				publishHits.Add(1)
+				w.Header().Set("Location", "/redirected")
+				w.WriteHeader(redirectCode)
+			}))
+			defer srv.Close()
+			if err := config.SaveConfig(config.Config{"default": {MetaServerURL: srv.URL, Context: "test"}}); err != nil {
+				t.Fatal(err)
+			}
+			stubMetaServer(t, "")
+
+			oldOut := resolvedOutput
+			t.Cleanup(func() { resolvedOutput = oldOut })
+			var runErr error
+			stderr := captureStderr(t, func() {
+				cmd := newAgentCmd()
+				cmd.PersistentPreRun = func(c *cobra.Command, _ []string) { resolveInvokedOutput(c) }
+				cmd.SetOut(&bytes.Buffer{})
+				cmd.SetErr(&bytes.Buffer{})
+				cmd.SetArgs([]string{
+					"skill", "push", "gh:org/repo",
+					"--app", "shop_beta_", "--yes",
+					"--request-id", "pub_redirect_77",
+					"--output", "json",
+				})
+				runErr = cmd.Execute()
+			})
+
+			if runErr == nil || errors.Is(runErr, api.ErrAuthFailed) {
+				t.Fatalf("expected non-auth redirect refusal error, got: %v", runErr)
+			}
+			if previewHits.Load() != 1 || publishHits.Load() != 1 || redirectHits.Load() != 0 {
+				t.Fatalf("hits preview=%d publish=%d redirect=%d, want 1/1/0", previewHits.Load(), publishHits.Load(), redirectHits.Load())
+			}
+			if !strings.Contains(stderr, "Publishing requestId=pub_redirect_77") {
+				t.Fatalf("stderr should record sent publish requestId:\n%s", stderr)
+			}
+			ctxErr := mergeCommandErrorContext(runErr)
+			if ctxErr == nil || ctxErr.RequestID != "pub_redirect_77" || !strings.Contains(ctxErr.RecoveryHint, "makecli agent skill status pub_redirect_77 --app shop_beta_") {
+				t.Fatalf("post-send redirect must preserve requestId and status recovery hint, got ctx=%+v err=%v", ctxErr, runErr)
+			}
+		})
+	}
 }

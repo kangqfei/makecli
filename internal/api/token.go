@@ -10,7 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math"
+	"math/big"
 	"strconv"
 	"strings"
 	"time"
@@ -22,8 +22,19 @@ var tokenNow = time.Now
 const (
 	// RFC 3339 合法 4 位年份区间：0001-01-01T00:00:00Z .. 9999-12-31T23:59:59Z。
 	// 超出此区间的极大/极小数值视为畸形 exp（fail-closed），避免静默吞掉溢出值。
-	minJWTUnixSec = -62135596800
-	maxJWTUnixSec = 253402300799
+	minJWTUnixSec       = -62135596800
+	maxJWTUnixSec       = 253402300799
+	maxJWTNumberLiteral = 64
+	maxJWTExponentAbs   = 20
+)
+
+var (
+	minJWTUnixRat = big.NewRat(minJWTUnixSec, 1)
+	maxJWTUnixRat = big.NewRat(maxJWTUnixSec, 1)
+	nanoScaleRat  = big.NewRat(1_000_000_000, 1)
+	nanoScaleInt  = big.NewInt(1_000_000_000)
+	bigOne        = big.NewInt(1)
+	bigTwo        = big.NewInt(2)
 )
 
 // JWTTimeClaims 显式区分 JWT payload 中时间声明的三种状态：缺失、有效数值与畸形。
@@ -151,7 +162,7 @@ func parseJWTTimeClaimsObject(payload []byte) (JWTTimeClaims, bool) {
 
 func parseJWTNumericDate(raw json.RawMessage) (time.Time, bool) {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
+	if len(trimmed) == 0 || len(trimmed) > maxJWTNumberLiteral {
 		return time.Time{}, false
 	}
 	first := trimmed[0]
@@ -178,12 +189,34 @@ func parseJWTNumericDate(raw json.RawMessage) (time.Time, bool) {
 		}
 		return time.Unix(sec, 0), true
 	}
-	v, err := strconv.ParseFloat(numStr, 64)
-	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < minJWTUnixSec || v > maxJWTUnixSec {
+	// 先限制科学计数法指数范围，防止超大指数导致 big.Rat 内存膨胀。
+	if idx := strings.IndexAny(numStr, "eE"); idx >= 0 {
+		expVal, err := strconv.Atoi(numStr[idx+1:])
+		if err != nil || expVal > maxJWTExponentAbs || expVal < -maxJWTExponentAbs {
+			return time.Time{}, false
+		}
+	}
+	r, ok := new(big.Rat).SetString(numStr)
+	if !ok || r.Cmp(minJWTUnixRat) < 0 || r.Cmp(maxJWTUnixRat) > 0 {
 		return time.Time{}, false
 	}
-	sec, frac := math.Modf(v)
-	return time.Unix(int64(sec), int64(math.Round(frac*1e9))), true
+	// 用精确有理数换算到纳秒，消除 float64 对 .2 等十进制小数的纳秒级舍入偏差。
+	nsRat := new(big.Rat).Mul(r, nanoScaleRat)
+	numInt := nsRat.Num()
+	denInt := nsRat.Denom()
+	totalNs, rem := new(big.Int).QuoRem(numInt, denInt, new(big.Int))
+	if rem.Sign() != 0 {
+		twiceRem := new(big.Int).Mul(new(big.Int).Abs(rem), bigTwo)
+		if twiceRem.Cmp(denInt) >= 0 {
+			if numInt.Sign() >= 0 {
+				totalNs.Add(totalNs, bigOne)
+			} else {
+				totalNs.Sub(totalNs, bigOne)
+			}
+		}
+	}
+	secInt, nsecInt := new(big.Int).QuoRem(totalNs, nanoScaleInt, new(big.Int))
+	return time.Unix(secInt.Int64(), nsecInt.Int64()), true
 }
 
 // ParseJWTTimeClaims 免验签提取 JWT payload 中的 iat/exp（独立解析，畸形 iat 不影响 exp）：

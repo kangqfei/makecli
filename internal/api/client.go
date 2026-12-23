@@ -227,6 +227,15 @@ func (c *Client) nowTime() time.Time {
 	return tokenNow()
 }
 
+// CheckTokenExpired 按当前 Client 绑定的令牌与时钟执行本地 JWT exp fail-closed 检查，
+// 供长流程命令在打印即将提交的请求 ID 等副作用之前先行自检。
+func (c *Client) CheckTokenExpired() error {
+	if c == nil {
+		return nil
+	}
+	return CheckTokenExpired(c.token, c.nowTime())
+}
+
 // New 创建新的 API 客户端，30s 超时
 func New(baseURL, token string, opts ...Option) *Client {
 	c := &Client{
@@ -923,6 +932,9 @@ func (c *Client) requestContext(ctx context.Context, method, target, path string
 	}
 	if receiver, ok := result.(interface{ setHTTPStatus(int) }); ok {
 		receiver.setHTTPStatus(resp.StatusCode)
+	}
+	if vault && resp.StatusCode == http.StatusUnauthorized && len(bytes.TrimSpace(raw)) == 0 {
+		raw = []byte("{}")
 	}
 	if err := json.Unmarshal(raw, result); err != nil {
 		if (resp.StatusCode >= 200 && resp.StatusCode < 300) || isAmbiguousGatewayCode(resp.StatusCode) {

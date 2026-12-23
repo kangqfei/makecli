@@ -77,6 +77,25 @@ func TestParseJWTTimeClaimsAndCheckTokenExpired(t *testing.T) {
 		if err := CheckTokenExpired(tok, base.Add(time.Second)); !errors.Is(err, ErrAuthFailed) {
 			t.Fatalf("expected expired after fractional exp, got: %v", err)
 		}
+
+		// 十进制 .2（float64 无法精确表示）必须精确到纳秒，不因 float64 舍入放过 exact now == exp。
+		dec2Tok := makeTestJWTRawPayload([]byte(`{"exp":` + jsonInt(base.Unix()) + `.2}`))
+		if err := CheckTokenExpired(dec2Tok, base.Add(199999999*time.Nanosecond)); err != nil {
+			t.Fatalf("expected valid 1ns before .2 exp, got: %v", err)
+		}
+		if err := CheckTokenExpired(dec2Tok, base.Add(200*time.Millisecond)); !errors.Is(err, ErrAuthFailed) {
+			t.Fatalf("expected expired at exact .2 exp boundary, got: %v", err)
+		}
+
+		// 负十进制小数 -0.2 与极大指数防 DoS 边界。
+		negDecTok := makeTestJWTRawPayload([]byte(`{"exp":-0.2}`))
+		if err := CheckTokenExpired(negDecTok, base); !errors.Is(err, ErrAuthFailed) {
+			t.Fatalf("expected negative fractional exp -0.2 to be expired, got: %v", err)
+		}
+		hugeExpTok := makeTestJWTRawPayload([]byte(`{"exp":1e99999999}`))
+		if err := CheckTokenExpired(hugeExpTok, base); !errors.Is(err, ErrAuthFailed) {
+			t.Fatalf("expected huge exponent exp to fail closed, got: %v", err)
+		}
 	})
 
 	t.Run("malformed iat never hides valid expired exp", func(t *testing.T) {
@@ -348,6 +367,60 @@ func TestMetaAndOCRHTTP401MapToErrAuthFailedAndRedactSecrets(t *testing.T) {
 		}
 		if strings.Contains(err.Error(), secretTok) {
 			t.Fatalf("OCR 401 error leaked echoed token: %v", err)
+		}
+	})
+
+	t.Run("Meta 401 with --debug redacts echoed token from debug output", func(t *testing.T) {
+		for _, format := range []DebugFormat{DebugText, DebugJSON} {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"code":401,"msg":"rejected Bearer ` + secretTok + `"}`))
+			}))
+			var dbg strings.Builder
+			c := New(srv.URL+"/api/make", secretTok, WithDebug(true, format))
+			c.debug.w = &dbg
+			c.debug.color = false
+			_, err := c.GetApp("shop_beta_")
+			srv.Close()
+			if !errors.Is(err, ErrAuthFailed) {
+				t.Fatalf("format %v expected ErrAuthFailed, got: %v", format, err)
+			}
+			if strings.Contains(dbg.String(), secretTok) {
+				t.Fatalf("format %v --debug output leaked echoed token:\n%s", format, dbg.String())
+			}
+		}
+	})
+
+	t.Run("Vault HTTP 401 empty body and code 401 redact token and preserve VaultError", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			status int
+			body   string
+		}{
+			{"empty body HTTP 401", http.StatusUnauthorized, ``},
+			{"code 401 echoing token", http.StatusOK, `{"code":401,"msg":"bad Bearer ` + secretTok + `"}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(tc.body))
+				}))
+				defer srv.Close()
+
+				_, err := New(srv.URL+"/api/make", secretTok).ListVaultCredentials(t.Context(), VaultListRequest{
+					VaultScope: VaultScope{AppID: "1", AppKey: "shop_beta_", AppRole: RoleBeta},
+					Category:   VaultCategoryShared,
+				})
+				var ve *VaultError
+				if !errors.As(err, &ve) || !errors.Is(err, ErrAuthFailed) {
+					t.Fatalf("expected VaultError wrapping ErrAuthFailed, got: %T %v", err, err)
+				}
+				if strings.Contains(ve.Message, secretTok) || strings.Contains(err.Error(), secretTok) {
+					t.Fatalf("Vault 401 leaked echoed token: %+v / %v", ve, err)
+				}
+			})
 		}
 	})
 
