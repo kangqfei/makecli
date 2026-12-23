@@ -265,6 +265,21 @@ func reportExecuteError(w io.Writer, err error) {
 			out.RecoveryHint = defaultUnknownOutcomeHint
 		}
 	}
+	// 鉴权恢复提示优先于普通上下文续查提示（如飞书轮询 --session-id 或已发包的 skill status），
+	// 但绝不覆盖或掺入真实结果未知（outcomeUnknown / AmbiguousResponseError）的核对提示。
+	mergeAuthRecoveryHint := func(out *jsonAgentError) {
+		if outcomeUnknown || ambigErr != nil || !errors.Is(err, api.ErrAuthFailed) {
+			return
+		}
+		authHint := authRecoveryHint()
+		switch {
+		case out.RecoveryHint == "":
+			out.RecoveryHint = authHint
+		case strings.Contains(out.RecoveryHint, authHint):
+		default:
+			out.RecoveryHint = authHint + " Next: " + out.RecoveryHint
+		}
+	}
 	switch {
 	case err == nil:
 		return
@@ -294,6 +309,7 @@ func reportExecuteError(w io.Writer, err error) {
 			out.Version = ctxErr.Version
 			out.ManifestDigest = ctxErr.ManifestDigest
 		}
+		mergeAuthRecoveryHint(&out)
 		applyOutcome(&out)
 		_ = json.NewEncoder(w).Encode(out)
 	case resolvedOutput == outputJSON && errors.As(err, &vaultErr):
@@ -315,6 +331,27 @@ func reportExecuteError(w io.Writer, err error) {
 			out.RequestID = ctxErr.RequestID
 			out.RecoveryHint = ctxErr.RecoveryHint
 		}
+		mergeAuthRecoveryHint(&out)
+		applyOutcome(&out)
+		_ = json.NewEncoder(w).Encode(out)
+	case resolvedOutput == outputJSON && errors.Is(err, api.ErrAuthFailed) && !outcomeUnknown && ambigErr == nil:
+		out := jsonAgentError{
+			Message: err.Error(),
+			Stage:   "auth",
+		}
+		if ctxErr != nil {
+			if ctxErr.Stage != "" {
+				out.Stage = ctxErr.Stage
+			}
+			out.ResourceKey = ctxErr.ResourceKey
+			out.RequestID = ctxErr.RequestID
+			out.SessionID = ctxErr.SessionID
+			out.RecoveryHint = ctxErr.RecoveryHint
+			out.PluginKey = ctxErr.PluginKey
+			out.Version = ctxErr.Version
+			out.ManifestDigest = ctxErr.ManifestDigest
+		}
+		mergeAuthRecoveryHint(&out)
 		applyOutcome(&out)
 		_ = json.NewEncoder(w).Encode(out)
 	case resolvedOutput == outputJSON && (ctxErr != nil || outcomeUnknown):
@@ -333,7 +370,7 @@ func reportExecuteError(w io.Writer, err error) {
 		}
 		applyOutcome(&out)
 		_ = json.NewEncoder(w).Encode(out)
-	case errors.Is(err, api.ErrAuthFailed):
+	case errors.Is(err, api.ErrAuthFailed) && !outcomeUnknown && ambigErr == nil:
 		_, _ = fmt.Fprintln(w, "error:", sanitizeTerminalMultilineText(authFailedHint(err)))
 	default:
 		_, _ = fmt.Fprintln(w, "error:", sanitizeTerminalMultilineText(err.Error()))
@@ -365,6 +402,62 @@ func ExitCode(err error) int {
 	}
 }
 
+// loginCommandHint 生成带显式/非默认 --context 与当前 --profile 的登录命令示例，
+// 供 JSON recoveryHint、configure verify 与 doctor 统一复用。
+func loginCommandHint() string {
+	var args []string
+	ctx := strings.TrimSpace(firstNonEmpty(Context, os.Getenv(EnvContext)))
+	if ctx == "" {
+		if resolved := contextName(); resolved != "" && resolved != "unknown" && resolved != config.DefaultContext {
+			ctx = resolved
+		}
+	}
+	if ctx != "" {
+		args = append(args, "--context "+shellQuoteArg(ctx))
+	}
+	if prof := strings.TrimSpace(Profile); prof != "" {
+		args = append(args, "--profile "+shellQuoteArg(prof))
+	}
+	if len(args) == 0 {
+		return "makecli login"
+	}
+	return "makecli login " + strings.Join(args, " ")
+}
+
+// loginCommandHintForText 用于多行文本鉴权引导：默认 context 且默认 profile 时保持简洁的 `makecli login`，
+// 存在显式/非默认 --context 或非默认 --profile 时附带完整定位参数，避免重登到错误后端或 profile。
+func loginCommandHintForText() string {
+	ctx := strings.TrimSpace(firstNonEmpty(Context, os.Getenv(EnvContext)))
+	if ctx == "" {
+		if resolved := contextName(); resolved != "" && resolved != "unknown" && resolved != config.DefaultContext {
+			ctx = resolved
+		}
+	}
+	prof := strings.TrimSpace(Profile)
+	if ctx == "" && (prof == "" || prof == "default") {
+		return "makecli login"
+	}
+	return loginCommandHint()
+}
+
+// authRecoveryHintForSource 按 token 来源生成统一的续凭证指引：
+// 来自 flag/env 时提醒更换或撤掉覆盖值；来自 credentials 时给出带 --context/--profile 的 makecli login 示例。
+func authRecoveryHintForSource(source string) string {
+	switch source {
+	case tokenSourceFlag:
+		return "Token came from --access-token; pass a valid one or drop the flag to fall back to credentials."
+	case tokenSourceEnv:
+		return fmt.Sprintf("Token came from $%s; export a valid one or unset it to fall back to credentials.", EnvAccessToken)
+	default:
+		return fmt.Sprintf("Run %q to renew token.", loginCommandHint())
+	}
+}
+
+// authRecoveryHint 为 --output json 模式的鉴权失败生成可执行的恢复提示。
+func authRecoveryHint() string {
+	return authRecoveryHintForSource(accessTokenSource())
+}
+
 // authFailedHint 把鉴权失败错误渲染成多行引导文案。首行复用 err 本身
 // （= "鉴权失败 [990300403]: token验证失败"），由 reportExecuteError 贴上 "error:" 前缀；
 // 其后回显当前 profile/context（帮助识别后端串号）并给出 makecli login 等 next-step。
@@ -373,9 +466,9 @@ func authFailedHint(err error) string {
 当前 profile: %s | context: %s | token 来源: %s
 
 凭证无效或已过期,请重新登陆:
-    makecli login
+    %s
 
 若已登陆仍报此错,请确认 --context 与 token 颁发的后端一致,
 可用 makecli configure verify 自检当前凭证。
-token 来自 --access-token / $%s 时 login 不会覆盖它,请更换或撤掉该覆盖值。`, err, Profile, contextName(), accessTokenSource(), EnvAccessToken)
+token 来自 --access-token / $%s 时 login 不会覆盖它,请更换或撤掉该覆盖值。`, err, Profile, contextName(), accessTokenSource(), loginCommandHintForText(), EnvAccessToken)
 }

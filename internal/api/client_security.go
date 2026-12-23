@@ -1,5 +1,5 @@
-// [INPUT]: 出站请求、配置基址、可选 savedCredOrigin 可信源约束与 Git 克隆地址。
-// [OUTPUT]: 在不修改共享 httpClient 的前提下，拒绝非本机明文 http://、非法协议、userinfo、基址查询/片段、非法/跨源凭据覆写与所有自动重定向；对外提供 ValidateServerURL / ValidateGitCloneURL。
+// [INPUT]: 出站请求、配置基址、访问令牌本地有效期、可选 savedCredOrigin 可信源约束与 Git 克隆地址。
+// [OUTPUT]: 在不修改共享 httpClient 的前提下，拒绝本地已过期 JWT、非本机明文 http://、非法协议、userinfo、基址查询/片段、非法/跨源凭据覆写与所有自动重定向；对外提供 ValidateServerURL / ValidateGitCloneURL。
 // [POS]: internal/api 传输层统一安全守卫，所有出站请求经 doHTTP 发送前强制执行。
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package api
@@ -21,6 +21,9 @@ var (
 )
 
 func (c *Client) doHTTP(req *http.Request) (*http.Response, error) {
+	if err := CheckTokenExpired(c.token, c.nowTime()); err != nil {
+		return nil, &PreSendError{Err: err}
+	}
 	if err := c.validateRequestURL(req.URL); err != nil {
 		return nil, err
 	}

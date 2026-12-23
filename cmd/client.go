@@ -16,10 +16,14 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/qfeius/makecli/internal/api"
 	"github.com/qfeius/makecli/internal/config"
 )
+
+// cmdNow 是 cmd 包内本地 token 过期判定的时钟接缝，单测可替换，生产默认 time.Now。
+var cmdNow = time.Now
 
 // EnvAccessToken 是 access token 的环境变量名。命名对齐 flag --access-token 与
 // credentials 键 access_token 三者同名；前缀取 MAKE_（平台凭证族，同 MAKE_AGENT_TOKEN），
@@ -66,7 +70,8 @@ func resolveAccessToken() (string, string, error) {
 }
 
 // resolveProfile 按当前全局 Profile 读取凭证与配置，返回 token、profile 配置与附加 headers。
-// token 走 resolveAccessToken（flag / env 覆盖只替换凭证本身，tenant / operator / URL 仍取自 profile config）
+// token 走 resolveAccessToken（flag / env 覆盖只替换凭证本身，tenant / operator / URL 仍取自 profile config），
+// 并与 configure verify 共用本地 JWT exp fail-closed 判定：已过期即返回包装 api.ErrAuthFailed 的错误，绝不外发请求。
 func resolveProfile() (string, config.ConfigProfile, map[string]string, error) {
 	if err := config.ValidateProfileName(Profile); err != nil {
 		return "", config.ConfigProfile{}, nil, err
@@ -78,6 +83,9 @@ func resolveProfile() (string, config.ConfigProfile, map[string]string, error) {
 	}
 	if token == "" {
 		return "", config.ConfigProfile{}, nil, fmt.Errorf("profile '%s' 未配置，请先运行: makecli login --profile %s（或设置 $%s）", Profile, Profile, EnvAccessToken)
+	}
+	if err := api.CheckTokenExpired(token, cmdNow()); err != nil {
+		return "", config.ConfigProfile{}, nil, err
 	}
 
 	cfg, err := config.LoadConfig()
@@ -262,7 +270,7 @@ type clientEndpoint struct{ context, server, tenant string }
 // 当凭据来自本地保存的 credentials 文件且服务端地址被命令行或环境变量覆写时，强制绑定预期可信源（fail-closed）。
 func buildProfileClient(rawServer, expectedServer, token, tokenSource string, overridden bool, headers map[string]string, extra ...api.Option) *api.Client {
 	server := withGateway(rawServer)
-	opts := []api.Option{debugOption(), api.WithHeaders(headers)}
+	opts := []api.Option{debugOption(), api.WithHeaders(headers), api.WithClock(func() time.Time { return cmdNow() })}
 	if overridden && tokenSource == tokenSourceCredentials {
 		opts = append(opts, api.WithSavedCredentialOrigin(expectedServer))
 	}

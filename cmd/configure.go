@@ -412,13 +412,16 @@ func validateConfiguredServerURL(key, value string) error {
 	return nil
 }
 
-// validateJWT 校验 token 是否符合 JWT 格式（三段 base64url，不验证签名）
+// validateJWT 校验 token 是否符合 JWT 格式（三段无填充 base64url，禁止空白/换行，不验证签名）
 func validateJWT(token string) error {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
 		return fmt.Errorf("invalid token format: expected JWT (3 base64url segments separated by '.')")
 	}
 	for i, part := range parts {
+		if part == "" || strings.ContainsAny(part, " \t\r\n") {
+			return fmt.Errorf("invalid token format: segment %d is not valid base64url", i+1)
+		}
 		if _, err := base64.RawURLEncoding.DecodeString(part); err != nil {
 			return fmt.Errorf("invalid token format: segment %d is not valid base64url", i+1)
 		}

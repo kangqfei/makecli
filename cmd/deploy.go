@@ -14,23 +14,70 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	stdhttp "net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/config"
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/transport"
 	"github.com/go-git/go-git/v5/plumbing/transport/client"
-	"github.com/go-git/go-git/v5/plumbing/transport/http"
+	githttp "github.com/go-git/go-git/v5/plumbing/transport/http"
 	"github.com/qfeius/makecli/internal/api"
 	"github.com/spf13/cobra"
 )
 
+type gitAuthExpiryTransport struct {
+	base stdhttp.RoundTripper
+}
+
+func (t *gitAuthExpiryTransport) RoundTrip(req *stdhttp.Request) (*stdhttp.Response, error) {
+	if _, password, ok := req.BasicAuth(); ok && password != "" {
+		if err := api.CheckTokenExpired(password, cmdNow()); err != nil {
+			return nil, &api.PreSendError{Err: err}
+		}
+	} else if authz := strings.TrimSpace(req.Header.Get("Authorization")); len(authz) > 7 && strings.EqualFold(authz[:7], "Bearer ") {
+		if token := strings.TrimSpace(authz[7:]); token != "" {
+			if err := api.CheckTokenExpired(token, cmdNow()); err != nil {
+				return nil, &api.PreSendError{Err: err}
+			}
+		}
+	}
+	base := t.base
+	if base == nil {
+		base = stdhttp.DefaultTransport
+	}
+	return base.RoundTrip(req)
+}
+
+// normalizeGitTransportError 解包 go-git 未实现 Unwrap() 的 UnexpectedError/PermanentError，
+// 保留发包前过期守卫产生的 api.ErrAuthFailed / *api.PreSendError，同时将远端 401 映射为 api.ErrAuthFailed 并脱敏 URL。
+func normalizeGitTransportError(err error) error {
+	var unexpected *plumbing.UnexpectedError
+	if errors.As(err, &unexpected) && unexpected.Err != nil {
+		err = unexpected.Err
+	}
+	var permanent *plumbing.PermanentError
+	if errors.As(err, &permanent) && permanent.Err != nil {
+		err = permanent.Err
+	}
+	sanitized := api.SanitizeTransportError(err)
+	if errors.Is(err, transport.ErrAuthenticationRequired) && !errors.Is(sanitized, api.ErrAuthFailed) {
+		return fmt.Errorf("%w: %w", api.ErrAuthFailed, sanitized)
+	}
+	return sanitized
+}
+
 func init() {
-	// 禁止 go-git 在首次 /info/refs 或后续请求跟随 HTTP 重定向，防止 Basic Auth 发往其他端口/主机/协议。
-	strictGitHTTP := http.NewClientWithOptions(nil, &http.ClientOptions{
-		RedirectPolicy: http.NoFollowRedirects,
-	})
+	// 禁止 go-git 在首次 /info/refs 或后续请求跟随 HTTP 重定向，并在每次携凭证出站前复核 JWT exp，
+	// 防止 Basic Auth 发往其他主机或跨过到期边界继续外发（CreateRepository 后到期 / 发现与传输之间到期）。
+	strictGitHTTP := githttp.NewClientWithOptions(
+		&stdhttp.Client{Transport: &gitAuthExpiryTransport{base: stdhttp.DefaultTransport}},
+		&githttp.ClientOptions{RedirectPolicy: githttp.NoFollowRedirects},
+	)
 	client.InstallProtocol("http", strictGitHTTP)
 	client.InstallProtocol("https", strictGitHTTP)
 }
@@ -600,6 +647,9 @@ func pushHead(repo *git.Repository, sha, cloneURL, token string, force bool) err
 		if err := api.ValidateGitCloneURL(cloneURL, ""); err != nil {
 			return fmt.Errorf("准备推送目标失败: %w", err)
 		}
+		if err := api.CheckTokenExpired(token, cmdNow()); err != nil {
+			return fmt.Errorf("准备推送目标失败: %w", &api.PreSendError{Err: err})
+		}
 	}
 	remote, err := repo.CreateRemoteAnonymous(&config.RemoteConfig{
 		Name: anonymousRemote,
@@ -613,12 +663,12 @@ func pushHead(repo *git.Repository, sha, cloneURL, token string, force bool) err
 	err = remote.Push(&git.PushOptions{
 		RemoteName: anonymousRemote,
 		RefSpecs:   []config.RefSpec{refspec},
-		Auth:       &http.BasicAuth{Username: "make", Password: token},
+		Auth:       &githttp.BasicAuth{Username: "make", Password: token},
 		Force:      force,
 		Progress:   os.Stdout,
 	})
 	if err != nil && !errors.Is(err, git.NoErrAlreadyUpToDate) {
-		return fmt.Errorf("git push 失败: %w", api.SanitizeTransportError(err))
+		return fmt.Errorf("git push 失败: %w", normalizeGitTransportError(err))
 	}
 	return nil
 }

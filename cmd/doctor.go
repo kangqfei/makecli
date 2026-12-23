@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/qfeius/makecli/internal/api"
 	"github.com/qfeius/makecli/internal/config"
 	"github.com/spf13/cobra"
 )
@@ -137,7 +138,13 @@ func checkToken() doctorResult {
 		return doctorResult{msg: err.Error()}
 	}
 	if token == "" {
-		return doctorResult{msg: fmt.Sprintf("profile %q has no access token — run: makecli login --profile %s", Profile, Profile)}
+		return doctorResult{msg: fmt.Sprintf("profile %q has no access token — run: %s", Profile, loginCommandHint())}
+	}
+	if err := api.CheckTokenExpired(token, cmdNow()); err != nil {
+		if claims, ok := api.InspectJWTTimeClaims(token); ok && claims.ExpMalformed {
+			return doctorResult{msg: fmt.Sprintf("profile %q token invalid (malformed exp claim, from %s) — %s", Profile, source, renewTokenHint(source))}
+		}
+		return doctorResult{msg: fmt.Sprintf("profile %q token expired (from %s) — %s", Profile, source, renewTokenHint(source))}
 	}
 	return doctorResult{ok: true, msg: fmt.Sprintf("profile %q (from %s)", Profile, source)}
 }

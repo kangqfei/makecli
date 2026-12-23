@@ -179,6 +179,7 @@ func vaultDo[T any](ctx context.Context, c *Client, appKey, target string, body 
 			var cause error
 			switch envelope.httpStatus {
 			case http.StatusUnauthorized:
+				msg = sanitizeServerMessage(msg, [][2]string{{"Authorization", "Bearer " + c.token}})
 				cause = authFailedErr(envelope.httpStatus, msg)
 			case http.StatusNotFound:
 				cause = fmt.Errorf("%w: %s", ErrNotFound, msg)
@@ -194,7 +195,8 @@ func vaultDo[T any](ctx context.Context, c *Client, appKey, target string, body 
 	switch code {
 	case 200:
 	case 401:
-		return nil, &VaultError{HTTPStatus: envelope.httpStatus, Code: code, Target: target, Message: envelope.Message, cause: authFailedErr(code, envelope.Message)}
+		msg := sanitizeServerMessage(envelope.Message, [][2]string{{"Authorization", "Bearer " + c.token}})
+		return nil, &VaultError{HTTPStatus: envelope.httpStatus, Code: code, Target: target, Message: msg, cause: authFailedErr(code, msg)}
 	case 404:
 		return nil, &VaultError{HTTPStatus: envelope.httpStatus, Code: code, Target: target, Message: envelope.Message, cause: fmt.Errorf("%w: %s", ErrNotFound, envelope.Message)}
 	case 409:
