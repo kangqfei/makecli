@@ -119,6 +119,11 @@ type bulkCreateResponse struct {
 }
 
 func (response bulkCreateResponse) batch(status, requested int, requestErr error) (BulkCreateRecordsResult, error) {
+	// 发包前明确失败（如本地 JWT 过期）从未向服务端发送任何记录，绝不误判为结果未知。
+	var preSend *PreSendError
+	if errors.As(requestErr, &preSend) {
+		return BulkCreateRecordsResult{}, requestErr
+	}
 	if requestErr != nil && !errors.Is(requestErr, ErrAuthFailed) {
 		return BulkCreateRecordsResult{}, fmt.Errorf("%w: %w", ErrBulkCreateOutcomeUnknown, requestErr)
 	}

@@ -160,6 +160,7 @@ type Client struct {
 	appRole            string // 非空时非 Agent 请求带 ?appRole=，选中 App 对里的哪一半（prod / beta）
 	savedCredOrigin    string // 非空时限制已保存凭据只能发往该可信源
 	savedCredOriginErr error  // 可信源配置畸形时 fail-closed，拒绝发送已保存凭据
+	now                func() time.Time
 }
 
 // Option 是 Client 的功能选项
@@ -207,6 +208,23 @@ func WithSavedCredentialOrigin(expectedURL string) Option {
 		c.savedCredOrigin = origin
 		c.savedCredOriginErr = nil
 	}
+}
+
+// WithClock 为当前 Client 实例注入本地 JWT 过期判定使用的时钟（不修改全局包级时钟），
+// 便于命令层与并发单元测试按实例独立推进时间；传入 nil 时保持默认时钟。
+func WithClock(fn func() time.Time) Option {
+	return func(c *Client) {
+		if fn != nil {
+			c.now = fn
+		}
+	}
+}
+
+func (c *Client) nowTime() time.Time {
+	if c != nil && c.now != nil {
+		return c.now()
+	}
+	return tokenNow()
 }
 
 // New 创建新的 API 客户端，30s 超时
@@ -744,7 +762,7 @@ func (c *Client) request(method, target, path string, body, result any) error {
 func (c *Client) requestContext(ctx context.Context, method, target, path string, body, result any) error {
 	// 本地 JWT exp fail-closed 守卫：哪怕长流程命令在创建 Client 后自然跨过到期时刻，
 	// 也在任何出站写入/读取发包之前拦停并返回可判定为发包前失败的 ErrAuthFailed。
-	if err := CheckTokenExpired(c.token, tokenNow()); err != nil {
+	if err := CheckTokenExpired(c.token, c.nowTime()); err != nil {
 		return &PreSendError{Err: err}
 	}
 	var data []byte
@@ -866,15 +884,34 @@ func (c *Client) requestContext(ctx context.Context, method, target, path string
 			receiver.setCapabilities(resp.Header.Values(agentCapabilitiesHeader))
 		}
 	}
-	// 鉴权失败是横切错误：轻量探针先读 code，命中鉴权码即抛 ErrAuthFailed 哨兵，
-	// 让 cmd 层统一翻译成 `makecli login` 引导，无需各方法各自识别。
+	// 鉴权失败是横切错误：轻量探针先读 code，命中鉴权码或非 Vault 路径的 HTTP 401 / code 401 即抛 ErrAuthFailed 哨兵，
+	// 让 cmd 层统一翻译成 `makecli login` 引导，无需各方法各自识别；回显消息按凭据规则脱敏。
+	// Vault 路径保留给 vaultDo 构造结构化 *VaultError（同时包装 ErrAuthFailed）。
 	// 网关 502/504 优先按结果未知处理，避免异常网关正文中的鉴权码掩盖结果未知语义。
 	var probe struct {
 		Code    int    `json:"code"`
 		Message string `json:"msg"`
 	}
-	if !isAmbiguousGatewayCode(resp.StatusCode) && json.Unmarshal(raw, &probe) == nil && probe.Code == authFailedCode {
-		return authFailedErr(probe.Code, probe.Message)
+	probeOK := json.Unmarshal(raw, &probe) == nil
+	vault := path == vaultPath
+	if !isAmbiguousGatewayCode(resp.StatusCode) {
+		if probeOK && probe.Code == authFailedCode {
+			return authFailedErr(probe.Code, sanitizeServerMessage(probe.Message, headers))
+		}
+		if !vault && (resp.StatusCode == http.StatusUnauthorized || (probeOK && probe.Code == http.StatusUnauthorized)) {
+			code := http.StatusUnauthorized
+			if probeOK && probe.Code != 0 {
+				code = probe.Code
+			}
+			msg := ""
+			if probeOK {
+				msg = strings.TrimSpace(probe.Message)
+			}
+			if msg == "" {
+				msg = http.StatusText(http.StatusUnauthorized)
+			}
+			return authFailedErr(code, sanitizeServerMessage(msg, headers))
+		}
 	}
 	if agent {
 		dec := json.NewDecoder(bytes.NewReader(raw))

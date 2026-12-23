@@ -246,6 +246,18 @@ func previewSkill(ctx context.Context, c *api.Client, req api.PluginWrite) (*api
 func publishSkill(ctx context.Context, c *api.Client, req api.PluginWrite) (*api.PluginWriteResult, error) {
 	saved, err := c.WriteSkillContext(ctx, req)
 	if err != nil {
+		// 确定在发包前失败（例如预览与发布之间 JWT 过期）时请求从未送达远端，
+		// 不得暴露未提交的 requestId 或误导用户去查 agent skill status。
+		var preSend *api.PreSendError
+		if errors.As(err, &preSend) {
+			return nil, &commandErrorContext{
+				Stage:          "skill_publish",
+				ResourceKey:    req.Key,
+				ManifestDigest: req.Source.ExpectedManifestDigest,
+				Message:        "skill publication not sent",
+				Err:            err,
+			}
+		}
 		return nil, &commandErrorContext{
 			Stage:          "skill_publish",
 			ResourceKey:    req.Key,

@@ -54,6 +54,9 @@ func (e *AgentError) IsNotFound() bool {
 }
 
 func (e *AgentError) Unwrap() error {
+	if isAmbiguousGatewayCode(e.HTTPStatus) || isAmbiguousGatewayCode(e.Code) {
+		return nil
+	}
 	switch {
 	case e.Code == 401 || e.Code == authFailedCode || e.HTTPStatus == 401:
 		return ErrAuthFailed
@@ -129,6 +132,21 @@ func safeDetail(v any, clean func(string) string) any {
 	return nil
 }
 
+func sanitizeServerMessage(value string, headers [][2]string) string {
+	value = privateKeyMessage.ReplaceAllString(value, "[REDACTED]")
+	value = unsafeMessage.ReplaceAllString(value, "[REDACTED]")
+	for _, header := range headers {
+		if !debugCredentialHeader(header[0]) {
+			continue
+		}
+		secret := strings.TrimPrefix(header[1], "Bearer ")
+		if secret != "" {
+			value = strings.ReplaceAll(value, secret, "[REDACTED]")
+		}
+	}
+	return value
+}
+
 func checkAgentResponse(status int, raw []byte, headers [][2]string) error {
 	var head struct {
 		Code *int    `json:"code"`
@@ -145,18 +163,7 @@ func checkAgentResponse(status int, raw []byte, headers [][2]string) error {
 		return nil
 	}
 	clean := func(value string) string {
-		value = privateKeyMessage.ReplaceAllString(value, "[REDACTED]")
-		value = unsafeMessage.ReplaceAllString(value, "[REDACTED]")
-		for _, header := range headers {
-			if !debugCredentialHeader(header[0]) {
-				continue
-			}
-			secret := strings.TrimPrefix(header[1], "Bearer ")
-			if secret != "" {
-				value = strings.ReplaceAll(value, secret, "[REDACTED]")
-			}
-		}
-		return value
+		return sanitizeServerMessage(value, headers)
 	}
 	if parsed, ok := parseStrictErrorEnvelope(raw); ok {
 		parsed.HTTPStatus = status

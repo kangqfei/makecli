@@ -21,7 +21,7 @@ var (
 )
 
 func (c *Client) doHTTP(req *http.Request) (*http.Response, error) {
-	if err := CheckTokenExpired(c.token, tokenNow()); err != nil {
+	if err := CheckTokenExpired(c.token, c.nowTime()); err != nil {
 		return nil, &PreSendError{Err: err}
 	}
 	if err := c.validateRequestURL(req.URL); err != nil {

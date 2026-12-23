@@ -138,7 +138,7 @@ func checkToken() doctorResult {
 		return doctorResult{msg: err.Error()}
 	}
 	if token == "" {
-		return doctorResult{msg: fmt.Sprintf("profile %q has no access token — run: makecli login --profile %s", Profile, Profile)}
+		return doctorResult{msg: fmt.Sprintf("profile %q has no access token — run: %s", Profile, loginCommandHint())}
 	}
 	if err := api.CheckTokenExpired(token, cmdNow()); err != nil {
 		return doctorResult{msg: fmt.Sprintf("profile %q token expired (from %s) — %s", Profile, source, renewTokenHint(source))}

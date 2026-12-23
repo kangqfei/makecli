@@ -270,7 +270,7 @@ type clientEndpoint struct{ context, server, tenant string }
 // 当凭据来自本地保存的 credentials 文件且服务端地址被命令行或环境变量覆写时，强制绑定预期可信源（fail-closed）。
 func buildProfileClient(rawServer, expectedServer, token, tokenSource string, overridden bool, headers map[string]string, extra ...api.Option) *api.Client {
 	server := withGateway(rawServer)
-	opts := []api.Option{debugOption(), api.WithHeaders(headers)}
+	opts := []api.Option{debugOption(), api.WithHeaders(headers), api.WithClock(func() time.Time { return cmdNow() })}
 	if overridden && tokenSource == tokenSourceCredentials {
 		opts = append(opts, api.WithSavedCredentialOrigin(expectedServer))
 	}

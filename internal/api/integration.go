@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/qfeius/makecli/internal/trace"
 )
@@ -141,7 +142,7 @@ func (c *Client) OCR(filename string, content io.Reader, opts OCROptions) (map[s
 	for _, h := range headers {
 		req.Header.Set(h[0], h[1])
 	}
-	if err := CheckTokenExpired(c.token, tokenNow()); err != nil {
+	if err := CheckTokenExpired(c.token, c.nowTime()); err != nil {
 		return nil, &PreSendError{Err: err}
 	}
 	debug := c.debug.forRequest(false)
@@ -176,11 +177,28 @@ func (c *Client) OCR(filename string, content io.Reader, opts OCROptions) (map[s
 		RequestID string         `json:"request_id"`
 		Data      map[string]any `json:"data"`
 	}
-	if err := json.Unmarshal(raw, &result); err != nil {
-		return nil, fmt.Errorf("无效的响应格式: %w", err)
+	unmarshalErr := json.Unmarshal(raw, &result)
+	if !isAmbiguousGatewayCode(resp.StatusCode) {
+		if unmarshalErr == nil && result.Code == authFailedCode {
+			return nil, authFailedErr(result.Code, sanitizeServerMessage(result.Message, headers))
+		}
+		if resp.StatusCode == http.StatusUnauthorized || (unmarshalErr == nil && result.Code == http.StatusUnauthorized) {
+			code := http.StatusUnauthorized
+			if unmarshalErr == nil && result.Code != 0 {
+				code = result.Code
+			}
+			msg := ""
+			if unmarshalErr == nil {
+				msg = strings.TrimSpace(result.Message)
+			}
+			if msg == "" {
+				msg = http.StatusText(http.StatusUnauthorized)
+			}
+			return nil, authFailedErr(code, sanitizeServerMessage(msg, headers))
+		}
 	}
-	if result.Code == authFailedCode {
-		return nil, authFailedErr(result.Code, result.Message)
+	if unmarshalErr != nil {
+		return nil, fmt.Errorf("无效的响应格式: %w", unmarshalErr)
 	}
 	if result.Code != 200 {
 		return nil, fmt.Errorf("API 错误 [%d]: %s", result.Code, result.Message)
