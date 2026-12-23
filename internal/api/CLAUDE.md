@@ -20,6 +20,7 @@
 
 ## ErrAuthFailed 哨兵契约
 - `ErrAuthFailed = errors.New("鉴权失败")` 是包级导出哨兵，用 `errors.Is(err, api.ErrAuthFailed)` 判定
+- **本地 JWT `exp` fail-closed 守卫**（`token.go`：`ParseJWTTimeClaims` / `CheckTokenExpired`）：免验签解析 3 段 JWT 的 `iat`/`exp`（兼容 RFC 7519 整数与小数 NumericDate），`now >= exp` 时在发包前直接返回包装 `ErrAuthFailed` 的错误（`requestContext` / `doHTTP` / `integration.go` 额外包裹 `PreSendError`，确保不触发任何网络请求且不被安全输入层误判为结果未知）；非 JWT（测试桩/不透明令牌）或无 `exp`（如永不过期 PAT）不下本地结论，交由服务端验证。
 - 后端走 HTTP 200 包 `{code,msg}`，拿不到 401 → 只能靠**业务码**识别：`authFailedCode = 990300403`（已知 token 验证失败码，后端无公开码表，有新鉴权码段在此扩展）
 - 识别点：`do()` 用轻量探针读 code（覆盖 Meta/Data/Repo 全部走 do 的方法）；`integration.go` 的 OCR 自发请求，单独以 `result.Code` 判定；`user.go` 的 GetUserInfo 走 GET，用接口自身的直白 401（`notLoggedInCode`）判定（探针也会先命中 990300403）。三处共用 `authFailedErr(code,msg)` 单一构造点（`%w` 包裹哨兵 + 保留原始 code/msg 供上层展示）
 - 设计意图：把横切的"鉴权失败"语义收口到单一哨兵，api 层只报事实、不管呈现；cmd 层（errors.go reportExecuteError）用 errors.Is 统一翻译成 `makecli login` 引导。与 ErrNotFound 同为"事实 vs 呈现"的分层边界

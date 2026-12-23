@@ -141,6 +141,9 @@ func (c *Client) OCR(filename string, content io.Reader, opts OCROptions) (map[s
 	for _, h := range headers {
 		req.Header.Set(h[0], h[1])
 	}
+	if err := CheckTokenExpired(c.token, tokenNow()); err != nil {
+		return nil, &PreSendError{Err: err}
+	}
 	debug := c.debug.forRequest(false)
 	if debug != nil {
 		form := [][2]string{{"file", "@" + filename}}

@@ -1,18 +1,15 @@
 /**
- * [INPUT]: 依赖 internal/config（LoadConfig）、internal/api（New/WithHeaders）、cmd/client（resolveAccessToken/metaServerURL/resolveContext/tokenSource 常量/EnvAccessToken）、cmd/output（outputJSON/resolveOutputFormat/writeJSON）、encoding/base64、encoding/json、fmt、os、strings、time
- * [OUTPUT]: 对外提供 newConfigureVerifyCmd 函数；包内 parseJWTTimeClaims 免验签提取 iat/exp、renewTokenHint 按 token 来源给换 token 指引
- * [POS]: cmd/configure 的 verify 子命令，token 走 resolveAccessToken 取值链（结果带 source 字段），本地 exp fail-closed 判定 + 在线验证 token 有效性并输出 profile 状态
+ * [INPUT]: 依赖 internal/config（LoadConfig）、internal/api（New/WithHeaders/ParseJWTTimeClaims）、cmd/client（resolveAccessToken/metaServerURL/resolveContext/cmdNow/tokenSource 常量/EnvAccessToken）、cmd/output（outputJSON/resolveOutputFormat/writeJSON）、fmt、os、time
+ * [OUTPUT]: 对外提供 newConfigureVerifyCmd 函数；包内 parseJWTTimeClaims 委托 api.ParseJWTTimeClaims、renewTokenHint 按 token 来源给换 token 指引
+ * [POS]: cmd/configure 的 verify 子命令，token 走 resolveAccessToken 取值链（结果带 source 字段），与 resolveProfile 共用本地 exp fail-closed 判定 + 在线验证 token 有效性并输出 profile 状态
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 
 package cmd
 
 import (
-	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/qfeius/makecli/internal/api"
@@ -57,32 +54,10 @@ type verifyResult struct {
 	Message       string `json:"message"`
 }
 
-// parseJWTTimeClaims 免验签提取 JWT payload 中的 iat/exp——过期判定不依赖签名真伪：
-// exp 已过则无论签名是否有效 token 都不可用，这正是 fail-closed 的依据；
-// 缺失的 claim 返回零值 time.Time，由调用方按「无法判定」处理
+// parseJWTTimeClaims 委托 internal/api.ParseJWTTimeClaims，确保 configure verify 与
+// resolveProfile / 传输层使用同一份 JWT iat/exp 解析实现。
 func parseJWTTimeClaims(token string) (issuedAt, expiresAt time.Time, err error) {
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 {
-		return time.Time{}, time.Time{}, fmt.Errorf("not a JWT")
-	}
-	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return time.Time{}, time.Time{}, err
-	}
-	var claims struct {
-		Iat int64 `json:"iat"`
-		Exp int64 `json:"exp"`
-	}
-	if err := json.Unmarshal(payload, &claims); err != nil {
-		return time.Time{}, time.Time{}, err
-	}
-	if claims.Iat > 0 {
-		issuedAt = time.Unix(claims.Iat, 0)
-	}
-	if claims.Exp > 0 {
-		expiresAt = time.Unix(claims.Exp, 0)
-	}
-	return issuedAt, expiresAt, nil
+	return api.ParseJWTTimeClaims(token)
 }
 
 func runConfigureVerify(output string) (*verifyResult, error) {
@@ -135,7 +110,7 @@ func runConfigureVerify(output string) (*verifyResult, error) {
 		}
 		if !expiresAt.IsZero() {
 			result.ExpiresAt = expiresAt.Format(time.RFC3339)
-			if time.Now().After(expiresAt) {
+			if !cmdNow().Before(expiresAt) {
 				result.Message = "token expired. " + renewTokenHint(source)
 				outputVerifyResult(&result, output)
 				return &result, nil

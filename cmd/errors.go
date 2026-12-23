@@ -294,6 +294,9 @@ func reportExecuteError(w io.Writer, err error) {
 			out.Version = ctxErr.Version
 			out.ManifestDigest = ctxErr.ManifestDigest
 		}
+		if out.RecoveryHint == "" && errors.Is(err, api.ErrAuthFailed) {
+			out.RecoveryHint = authRecoveryHint()
+		}
 		applyOutcome(&out)
 		_ = json.NewEncoder(w).Encode(out)
 	case resolvedOutput == outputJSON && errors.As(err, &vaultErr):
@@ -314,6 +317,31 @@ func reportExecuteError(w io.Writer, err error) {
 			out.ResourceKey = ctxErr.ResourceKey
 			out.RequestID = ctxErr.RequestID
 			out.RecoveryHint = ctxErr.RecoveryHint
+		}
+		if out.RecoveryHint == "" && errors.Is(err, api.ErrAuthFailed) {
+			out.RecoveryHint = authRecoveryHint()
+		}
+		applyOutcome(&out)
+		_ = json.NewEncoder(w).Encode(out)
+	case resolvedOutput == outputJSON && errors.Is(err, api.ErrAuthFailed):
+		out := jsonAgentError{
+			Message:      err.Error(),
+			Stage:        "auth",
+			RecoveryHint: authRecoveryHint(),
+		}
+		if ctxErr != nil {
+			if ctxErr.Stage != "" {
+				out.Stage = ctxErr.Stage
+			}
+			out.ResourceKey = ctxErr.ResourceKey
+			out.RequestID = ctxErr.RequestID
+			out.SessionID = ctxErr.SessionID
+			if ctxErr.RecoveryHint != "" {
+				out.RecoveryHint = ctxErr.RecoveryHint
+			}
+			out.PluginKey = ctxErr.PluginKey
+			out.Version = ctxErr.Version
+			out.ManifestDigest = ctxErr.ManifestDigest
 		}
 		applyOutcome(&out)
 		_ = json.NewEncoder(w).Encode(out)
@@ -363,6 +391,32 @@ func ExitCode(err error) int {
 	default:
 		return 1
 	}
+}
+
+// authRecoveryHint 为 --output json 模式的鉴权失败生成可执行的恢复提示：
+// 凭据来自 credentials 时保留显式 --context 与 --profile；来自 flag/env 时提醒更换或撤掉覆盖值。
+func authRecoveryHint() string {
+	source := accessTokenSource()
+	if source != tokenSourceCredentials {
+		return renewTokenHint(source)
+	}
+	var args []string
+	ctx := strings.TrimSpace(firstNonEmpty(Context, os.Getenv(EnvContext)))
+	if ctx == "" {
+		if resolved := contextName(); resolved != "" && resolved != "unknown" && resolved != config.DefaultContext {
+			ctx = resolved
+		}
+	}
+	if ctx != "" {
+		args = append(args, "--context "+shellQuoteArg(ctx))
+	}
+	if prof := strings.TrimSpace(Profile); prof != "" {
+		args = append(args, "--profile "+shellQuoteArg(prof))
+	}
+	if len(args) == 0 {
+		return `Run "makecli login" to renew token.`
+	}
+	return fmt.Sprintf(`Run "makecli login %s" to renew token.`, strings.Join(args, " "))
 }
 
 // authFailedHint 把鉴权失败错误渲染成多行引导文案。首行复用 err 本身

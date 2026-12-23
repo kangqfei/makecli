@@ -742,6 +742,11 @@ func (c *Client) request(method, target, path string, body, result any) error {
 // requestContext shares authentication, tracing and decoding with existing requests,
 // while allowing log followers to cancel both task lookup and HTTP body reads.
 func (c *Client) requestContext(ctx context.Context, method, target, path string, body, result any) error {
+	// 本地 JWT exp fail-closed 守卫：哪怕长流程命令在创建 Client 后自然跨过到期时刻，
+	// 也在任何出站写入/读取发包之前拦停并返回可判定为发包前失败的 ErrAuthFailed。
+	if err := CheckTokenExpired(c.token, tokenNow()); err != nil {
+		return &PreSendError{Err: err}
+	}
 	var data []byte
 	if body != nil {
 		var err error
