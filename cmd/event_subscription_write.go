@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 event.go、app secret 掩码输入、删除确认及 Change 客户端
- * [OUTPUT]: 提供事件组创建、修改、删除和写入超时后的重试指引
+ * [OUTPUT]: 提供事件组创建、修改、删除和凭据输入示例与超时重试指引
  * [POS]: cmd/event subscription 写命令，配置文件或内联 JSON 与回调凭据分别读取
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -22,12 +22,6 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const eventSubscriptionRetryHelp = `
-
-If a request times out or the connection drops before you receive a result, rerun it
-in the same Make context and app environment with the original --client-request-id,
-arguments, configuration, and credentials. The command prints the ID if it generates one.`
-
 type eventSubscriptionWriteOptions struct {
 	eventOptions
 	file              string
@@ -44,7 +38,7 @@ func (o *eventSubscriptionWriteOptions) addFlags(cmd *cobra.Command) {
 	cmd.Flags().StringVar(&o.file, "json", "", "path to a JSON configuration file (without credentials)")
 	cmd.Flags().StringVar(&o.dataJSON, "data-json", "", "inline JSON configuration object (without credentials)")
 	cmd.Flags().StringVar(&o.requestID, "client-request-id", "", "idempotency key (generated when omitted)")
-	cmd.Flags().BoolVar(&o.fromStdin, "from-stdin", false, "read a JSON object with verificationToken and/or encryptKey from stdin")
+	cmd.Flags().BoolVar(&o.fromStdin, "from-stdin", false, "read callback credentials as JSON from stdin")
 	cmd.MarkFlagsMutuallyExclusive("json", "data-json")
 }
 
@@ -52,10 +46,28 @@ func newEventSubscriptionCreateCmd() *cobra.Command {
 	var opts eventSubscriptionWriteOptions
 	cmd := &cobra.Command{
 		Use: "create", Short: "Create an event subscription", Args: cobra.NoArgs, SilenceUsage: true,
-		Long: "Create an event subscription. Choose --json for a configuration file or --data-json for an inline JSON object. " +
-			"Provide callback credentials separately. Use --appRole prod only when targeting the production environment." + eventSubscriptionRetryHelp,
+		Long: `Create a subscription from --json or --data-json. Use a trusted public HTTPS URL.
+The receiver must echo the challenge in JSON within 3s (HTTP 200).
+With encryption, verify signatures and decrypt both checks and notifications.
+
+Verification Token is required. Encrypt Key is optional. Keep both out of the config.
+Each must be 32-128 printable ASCII characters without spaces.
+Use masked prompts or pass one JSON object via --from-stdin:
+  {"verificationToken":"<token>"}
+  {"verificationToken":"<token>","encryptKey":"<key>"}
+
+After a timeout, retry the same request with the original --client-request-id.
+For setup and receiver guides, see makecli event --help.`,
 		Example: `  makecli event subscription create --app visit_app --json subscription.json
-  makecli event subscription create --app visit_app --data-json "$SUBSCRIPTION_JSON"`,
+  makecli event subscription create --app visit_app --encrypt --json subscription.json
+  makecli event subscription create --app visit_app --data-json '{
+    "name":"Store visits",
+    "callback":{"url":"https://receiver.example.com/events"},
+    "eventSubscriptions":[
+      {"entityKey":"visit","eventTypes":["make.record.created","make.record.updated"]},
+      {"entityKey":"store","eventTypes":["make.record.created"]}
+    ]
+  }' --from-stdin < "$HOME/.config/make/visit-credentials.json"`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			appKey, client, output, err := opts.target()
 			if err != nil {
@@ -96,11 +108,19 @@ func newEventSubscriptionUpdateCmd() *cobra.Command {
 	var removed []string
 	cmd := &cobra.Command{
 		Use: "update <subscription-id>", Short: "Update an event subscription", Args: cobra.ExactArgs(1), SilenceUsage: true,
-		Long: "Update selected subscription fields from --json or --data-json. Omit both when changing only credentials. " +
-			"When setting eventSubscriptions, supply the complete desired list. Use --confirm-removed to confirm each removed object." +
-			eventSubscriptionRetryHelp + "\nFor an update, also reuse the original --expected-version.",
-		Example: `  makecli event subscription update <subscription-id> --app visit_app --expected-version 1 --json changes.json
-  makecli event subscription update <subscription-id> --app visit_app --expected-version 1 --data-json '{"name":"Store visits"}'`,
+		Long: `Update selected fields. Run makecli event subscription get for the current configVersion.
+For eventSubscriptions, send the complete list. Confirm removals with --confirm-removed.
+Use a trusted URL. Address verification may send existing credentials to it.
+
+To enable encryption and keep the current token, use --rotate-encrypt-key
+or pass {"encryptKey":"<key>"} via --from-stdin. No configuration file is needed.
+
+After a timeout, retry the same request with the original --client-request-id
+and original --expected-version. For guides, see makecli event --help.`,
+		Example: `  makecli event subscription update "$ID" --app visit_app --expected-version 1 --json changes.json
+  makecli event subscription update "$ID" --app visit_app --expected-version 1 --data-json '{"name":"Store visits"}'
+  makecli event subscription update "$ID" --app visit_app --expected-version 1 --rotate-encrypt-key
+  makecli event subscription update "$ID" --app visit_app --expected-version 1 --from-stdin < "$HOME/.config/make/visit-key.json"`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := checkEventExpectedVersion(version); err != nil {
 				return err
@@ -135,7 +155,7 @@ func newEventSubscriptionUpdateCmd() *cobra.Command {
 	addEventExpectedVersionFlag(cmd, &version)
 	cmd.Flags().StringSliceVar(&removed, "confirm-removed", nil, "confirm the object keys removed by this update")
 	cmd.Flags().BoolVar(&opts.rotateToken, "rotate-token", false, "prompt for a new Verification Token")
-	cmd.Flags().BoolVar(&opts.rotateEncryptKey, "rotate-encrypt-key", false, "prompt for a new Encrypt Key")
+	cmd.Flags().BoolVar(&opts.rotateEncryptKey, "rotate-encrypt-key", false, "enable encryption or replace the Encrypt Key using a masked prompt")
 	cmd.Flags().BoolVar(&opts.disableEncryption, "disable-encryption", false, "remove the configured Encrypt Key")
 	cmd.MarkFlagsMutuallyExclusive("rotate-token", "from-stdin")
 	cmd.MarkFlagsMutuallyExclusive("rotate-encrypt-key", "from-stdin")

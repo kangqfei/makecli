@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"os"
 	"strings"
 	"testing"
 
@@ -16,7 +17,7 @@ func TestAutomationHelpExamples(t *testing.T) {
 		installUsageTemplate(root)
 		return root
 	}
-	for _, path := range []string{"automation", "automation create", "automation validate", "automation get", "automation list", "automation update", "automation enable", "automation disable", "automation run", "automation run list", "automation run get"} {
+	for _, path := range []string{"automation", "automation create", "automation validate", "automation get", "automation list", "automation update", "automation enable", "automation disable", "automation run", "automation run list", "automation run get", "automation run retry", "automation run replay"} {
 		t.Run(path, func(t *testing.T) {
 			root := newRoot()
 			c, _, err := root.Find(strings.Fields(path))
@@ -78,6 +79,20 @@ func TestAutomationGroupArguments(t *testing.T) {
 					t.Fatalf("expected group help, got err=%v output=%q", err, out.String())
 				}
 			})
+		}
+	}
+}
+
+func TestAutomationActivationExamples(t *testing.T) {
+	for _, path := range []string{"../README.md", "../docs/automation.md"} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for line := range strings.Lines(string(data)) {
+			if strings.HasPrefix(line, "makecli automation enable ") && !strings.Contains(line, "--confirm") {
+				t.Errorf("%s: missing confirmation: %s", path, line)
+			}
 		}
 	}
 }

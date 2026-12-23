@@ -591,13 +591,13 @@ makecli automation get purchase_alert --app purchasing > purchase-alert.json
 makecli automation update purchase_alert -f purchase-alert.json --app purchasing
 ```
 
-`list` 返回规则摘要；修改要用 `get` 返回的完整定义。`update` 替换定义但不改变启停状态。如果规则已启用，先查看命令列出的变更字段路径，确认后在同一条更新命令末尾加 `--confirm`。
+`list` 返回规则摘要；修改要用 `get` 返回的完整定义。`update` 替换完整定义，省略 `status` 才会保留当前启停状态。如果规则已启用，先查看命令列出的变更字段路径，确认后在同一条更新命令末尾加 `--confirm`。
 
 #### 启用或停用自动化规则
 
 ```bash
-# 开始监听新的采购订单
-makecli automation enable purchase_alert --app purchasing
+# 确认接收地址和发送内容后，开始监听新的采购订单
+makecli automation enable purchase_alert --app purchasing --confirm
 
 # 不再触发新执行，保留已有执行记录
 makecli automation disable purchase_alert --app purchasing
@@ -611,6 +611,8 @@ makecli automation run list --key purchase_alert --app purchasing
 # 查看一次执行的动作结果（将 10001 换成上一步返回的 runId）
 makecli automation run get 10001 --app purchasing
 ```
+
+执行失败时，先核对已完成的动作，再选择[从失败步骤恢复或重新执行](docs/automation.md#恢复失败的执行)。
 
 默认输出 JSON。`recordReady=false` 表示执行记录尚未就绪，可稍后用同一 `runId` 再查；就绪后从 `run.actionResults` 查看各动作的状态和失败原因。
 
