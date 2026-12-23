@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -53,5 +54,43 @@ func TestAutomationRefusesRedirects(t *testing.T) {
 				t.Fatalf("expected app lookup redirect rejection, got %v", err)
 			}
 		})
+	}
+}
+
+func TestAutomationRecoveryGatewayHint(t *testing.T) {
+	for _, op := range []string{"retry", "replay"} {
+		for _, tc := range []struct {
+			name   string
+			status int
+			body   string
+			hint   bool
+		}{
+			{"json", 504, `{"code":504,"msg":"Gateway Timeout"}`, true},
+			{"html", 504, "<html>Gateway Timeout</html>", true},
+			{"missing code", 504, `{"message":"timeout"}`, true},
+			{"misleading success", 504, `{"code":200,"data":{"runId":"42"}}`, true},
+			{"wrapped timeout", 200, `{"code":504,"msg":"Gateway Timeout"}`, true},
+			{"bad gateway", 502, `{"code":502}`, true},
+			{"rejected", 200, `{"code":40000002,"msg":"task disabled"}`, false},
+		} {
+			t.Run(op+"/"+tc.name, func(t *testing.T) {
+				var calls int
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					calls++
+					w.WriteHeader(tc.status)
+					_, _ = fmt.Fprint(w, tc.body)
+				}))
+				defer srv.Close()
+				_, err := New(srv.URL, "test").AutomationRequest(t.Context(), op, "app", nil)
+				if err == nil || calls != 1 {
+					t.Fatalf("calls=%d err=%v", calls, err)
+				}
+				for _, hint := range []string{"automation run get", "do not resend automatically", "same request ID", "--request-id"} {
+					if strings.Contains(err.Error(), hint) != tc.hint {
+						t.Errorf("hint %q: %v", hint, err)
+					}
+				}
+			})
+		}
 	}
 }

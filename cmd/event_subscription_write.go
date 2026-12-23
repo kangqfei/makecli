@@ -22,30 +22,6 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const eventSubscriptionRetryHelp = `
-
-If a request times out or the connection drops before you receive a result, rerun it
-in the same Make context and app environment with the original --client-request-id,
-arguments, configuration, and credentials. The command prints the ID if it generates one.`
-
-const eventReceiverHelp = `
-
-Use a trusted public HTTPS endpoint. The receiver must return HTTP 200 with
-the original challenge in JSON within 3 seconds. With encryption, verify the
-signature and decrypt both the address check and subsequent notifications
-before checking the token. Confirm the receiver is ready before submitting.
-
-Verification Token is required on creation. Encrypt Key is optional.
-Set these on the subscription. No app secret or app deploy command is required.
-Changing the receiving app requires separate authorization.
-Use matching values on the receiver (32-128 printable ASCII characters each,
-no spaces). Keep credentials out of --json, --data-json and shell history.
-For --from-stdin, supply one JSON object via a secure pipe or private file:
-  {"verificationToken":"<shared-token>","encryptKey":"<shared-key>"}
-Omit encryptKey for an unencrypted creation. On update, omitted credentials
-stay unchanged. To enable encryption on an existing subscription, supply
-only {"encryptKey":"<shared-key>"}. Back up generated values securely.`
-
 type eventSubscriptionWriteOptions struct {
 	eventOptions
 	file              string
@@ -62,7 +38,7 @@ func (o *eventSubscriptionWriteOptions) addFlags(cmd *cobra.Command) {
 	cmd.Flags().StringVar(&o.file, "json", "", "path to a JSON configuration file (without credentials)")
 	cmd.Flags().StringVar(&o.dataJSON, "data-json", "", "inline JSON configuration object (without credentials)")
 	cmd.Flags().StringVar(&o.requestID, "client-request-id", "", "idempotency key (generated when omitted)")
-	cmd.Flags().BoolVar(&o.fromStdin, "from-stdin", false, "read a JSON object with verificationToken and/or encryptKey from stdin")
+	cmd.Flags().BoolVar(&o.fromStdin, "from-stdin", false, "read callback credentials as JSON from stdin")
 	cmd.MarkFlagsMutuallyExclusive("json", "data-json")
 }
 
@@ -70,8 +46,18 @@ func newEventSubscriptionCreateCmd() *cobra.Command {
 	var opts eventSubscriptionWriteOptions
 	cmd := &cobra.Command{
 		Use: "create", Short: "Create an event subscription", Args: cobra.NoArgs, SilenceUsage: true,
-		Long: "Create an event subscription. Choose --json for a configuration file or --data-json for an inline JSON object. " +
-			"Provide callback credentials separately. Use --appRole prod only when targeting the production environment." + eventReceiverHelp + eventSubscriptionRetryHelp + eventGuides(),
+		Long: `Create a subscription from --json or --data-json. Use a trusted public HTTPS URL.
+The receiver must echo the challenge in JSON within 3s (HTTP 200).
+With encryption, verify signatures and decrypt both checks and notifications.
+
+Verification Token is required. Encrypt Key is optional. Keep both out of the config.
+Each must be 32-128 printable ASCII characters without spaces.
+Use masked prompts or pass one JSON object via --from-stdin:
+  {"verificationToken":"<token>"}
+  {"verificationToken":"<token>","encryptKey":"<key>"}
+
+After a timeout, retry the same request with the original --client-request-id.
+For setup and receiver guides, see makecli event --help.`,
 		Example: `  makecli event subscription create --app visit_app --json subscription.json
   makecli event subscription create --app visit_app --encrypt --json subscription.json
   makecli event subscription create --app visit_app --data-json '{
@@ -122,15 +108,19 @@ func newEventSubscriptionUpdateCmd() *cobra.Command {
 	var removed []string
 	cmd := &cobra.Command{
 		Use: "update <subscription-id>", Short: "Update an event subscription", Args: cobra.ExactArgs(1), SilenceUsage: true,
-		Long: "Update selected subscription fields from --json or --data-json. Omit both when changing only credentials. " +
-			"When setting eventSubscriptions, supply the complete desired list. Use --confirm-removed to confirm each removed object." +
-			" Run makecli event subscription get first. Set ID to the subscription ID and use its current configVersion. " +
-			"Confirm the destination before changing callback.url. Verification may send existing credentials to the new endpoint." +
-			eventReceiverHelp + eventSubscriptionRetryHelp + "\nFor an update, also reuse the original --expected-version." + eventGuides(),
+		Long: `Update selected fields. Run makecli event subscription get for the current configVersion.
+For eventSubscriptions, send the complete list. Confirm removals with --confirm-removed.
+Use a trusted URL. Address verification may send existing credentials to it.
+
+To enable encryption and keep the current token, use --rotate-encrypt-key
+or pass {"encryptKey":"<key>"} via --from-stdin. No configuration file is needed.
+
+After a timeout, retry the same request with the original --client-request-id
+and original --expected-version. For guides, see makecli event --help.`,
 		Example: `  makecli event subscription update "$ID" --app visit_app --expected-version 1 --json changes.json
   makecli event subscription update "$ID" --app visit_app --expected-version 1 --data-json '{"name":"Store visits"}'
-  makecli event subscription update "$ID" --app visit_app --expected-version 1 --confirm-removed store --data-json '{"eventSubscriptions":[{"entityKey":"visit","eventTypes":["make.record.updated"]}]}'
-  makecli event subscription update "$ID" --app visit_app --expected-version 1 --from-stdin < "$HOME/.config/make/visit-credentials.json"`,
+  makecli event subscription update "$ID" --app visit_app --expected-version 1 --rotate-encrypt-key
+  makecli event subscription update "$ID" --app visit_app --expected-version 1 --from-stdin < "$HOME/.config/make/visit-key.json"`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := checkEventExpectedVersion(version); err != nil {
 				return err

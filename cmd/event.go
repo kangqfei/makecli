@@ -27,7 +27,9 @@ func newEventCmd() *cobra.Command {
 		newEventNotificationListCmd(), newEventNotificationGetCmd(), newEventNotificationRetryCmd())
 	cmd := eventCommandGroup("event", "Manage event subscriptions and inspect delivery",
 		newEventCatalogCmd(), subscription, notification)
-	cmd.Long = `Manage event subscriptions and inspect delivery. Commands target the beta environment unless you specify --appRole prod.` + eventGuides()
+	cmd.Long = `Manage event subscriptions and inspect delivery. Use --appRole prod for production (default beta).
+Configure credentials on the subscription. No app secret or app deploy command is required.
+Back up generated credentials securely. Get separate permission to change the receiver.` + eventGuides()
 	return cmd
 }
 
@@ -35,7 +37,7 @@ func eventGuides() string {
 	const ref = "makecli/references/event-subscriptions.md"
 	guides := `
 
-Guides
+GUIDES
   Event and callback setup         https://zhishuqifei.feishu.cn/wiki/KSgmwW8uoiAzcIkGz8bcvCMlnrz
   Callback receiver development    https://zhishuqifei.feishu.cn/docx/UAWzdsBsToLdyux4DZOcAocgneh`
 	if SkillContentFS != nil {

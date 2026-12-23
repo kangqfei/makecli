@@ -43,16 +43,20 @@ func TestEventGuideMatchesEmbeddedSkills(t *testing.T) {
 		if present {
 			files[ref] = &fstest.MapFile{Data: []byte("# Event subscriptions")}
 		}
-		for _, args := range [][]string{{"--help"}, {"subscription", "create", "--help"}, {"subscription", "update", "--help"}} {
-			cmd := newEventCmd()
-			var out bytes.Buffer
-			cmd.SetOut(&out)
-			cmd.SetArgs(args)
-			if err := cmd.Execute(); err != nil {
-				t.Fatal(err)
-			}
-			if strings.Contains(out.String(), "makecli skills read "+ref) != present {
-				t.Errorf("%v: embedded reference present=%t", args, present)
+		cmd := newEventCmd()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetArgs([]string{"--help"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatal(err)
+		}
+		help := out.String()
+		if strings.Contains(help, "makecli skills read "+ref) != present {
+			t.Errorf("embedded reference present=%t", present)
+		}
+		for _, text := range []string{"app secret", "app deploy", "separate permission", "KSgmwW8uoiAzcIkGz8bcvCMlnrz", "UAWzdsBsToLdyux4DZOcAocgneh"} {
+			if !strings.Contains(help, text) {
+				t.Errorf("event overview missing %q", text)
 			}
 		}
 	}
@@ -93,16 +97,20 @@ func TestEventSubscriptionWriteHelpExplainsInputAndSafeRetry(t *testing.T) {
 					t.Fatalf("invalid help example: %v", err)
 				}
 			}
-			want := []string{
-				"--from-stdin <", "verificationToken", "encryptKey", "challenge", "decrypt",
-				"app secret", "app deploy", "KSgmwW8uoiAzcIkGz8bcvCMlnrz", "UAWzdsBsToLdyux4DZOcAocgneh",
-				"--json", "--data-json", "inline JSON configuration object",
-				"times out", "same Make context and app environment", "original --client-request-id"}
-			if action == "update" {
-				want = append(want, "original --expected-version")
+			if strings.Contains(help, "feishu.cn/") {
+				t.Error("keep guide links in the event overview")
+			}
+			want := []string{"--json", "--data-json", "--from-stdin <", "makecli event --help",
+				"timeout", "original --client-request-id"}
+			if action == "create" {
+				want = append(want, "challenge", "decrypt", "Verification Token is required", "Encrypt Key is optional",
+					`{"verificationToken":"<token>"}`, `{"verificationToken":"<token>","encryptKey":"<key>"}`)
+			} else {
+				want = append(want, "original --expected-version", "complete list", "existing credentials",
+					`{"encryptKey":"<key>"}`, "keep the current token")
 			}
 			for _, text := range want {
-				if !strings.Contains(out.String(), text) {
+				if !strings.Contains(help, text) {
 					t.Errorf("help missing %q", text)
 				}
 			}

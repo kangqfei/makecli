@@ -31,6 +31,16 @@ func (c *Client) GetAutomationAppContext(ctx context.Context, key string) (*App,
 	return app, err
 }
 
+type automationResponse struct {
+	Code       int
+	Msg        string
+	Data       json.RawMessage
+	Pagination json.RawMessage
+	httpStatus int
+}
+
+func (r *automationResponse) setHTTPStatus(status int) { r.httpStatus = status }
+
 // AutomationRequest accepts only the operations available to an app user.
 func (c *Client) AutomationRequest(ctx context.Context, op, app string, body map[string]any) (json.RawMessage, error) {
 	const meta = "/meta/v1/automation"
@@ -52,19 +62,28 @@ func (c *Client) AutomationRequest(ctx context.Context, op, app string, body map
 	default:
 		return nil, fmt.Errorf("unknown automation operation %q", op)
 	}
-	var res struct {
-		Code       int
-		Msg        string
-		Data       json.RawMessage
-		Pagination json.RawMessage
+	var res automationResponse
+	err := c.automationClient().ForApp(app).requestContext(ctx, "POST", target, path, body, &res)
+	if errors.Is(err, errAutomationRedirect) {
+		return nil, errAutomationRedirect
 	}
-	if err := c.automationClient().ForApp(app).requestContext(ctx, "POST", target, path, body, &res); err != nil {
-		if errors.Is(err, errAutomationRedirect) {
-			return nil, errAutomationRedirect
+	if op == "retry" || op == "replay" {
+		// A gateway timeout can carry valid JSON, even a stale success envelope.
+		status := res.httpStatus
+		if status == http.StatusOK && isAmbiguousGatewayCode(res.Code) {
+			status = res.Code
 		}
-		if op == "retry" || op == "replay" {
-			return nil, fmt.Errorf("%w; if the result is uncertain, retry only with the same request ID", err)
+		if err == nil && isAmbiguousGatewayCode(status) {
+			err = &AmbiguousResponseError{
+				HTTPStatus: res.httpStatus,
+				Err:        fmt.Errorf("automation %s: %s (%d)", op, http.StatusText(status), status),
+			}
 		}
+		if err != nil {
+			return nil, fmt.Errorf("%w; outcome unknown: check automation run get, do not resend automatically. If confirmed, reuse the same request ID (--request-id)", err)
+		}
+	}
+	if err != nil {
 		return nil, err
 	}
 	if res.Code == 401 {

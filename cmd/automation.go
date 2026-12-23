@@ -37,7 +37,7 @@ func newAutomationCmd() *cobra.Command {
 		Use: "automation", Short: "Configure automations and inspect their runs", SilenceUsage: true,
 		Args:    groupArgs(true),
 		RunE:    func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
-		Long:    "Manage event-driven and scheduled rules in an application. Validate a definition, create it disabled, then enable it when you want future triggers to execute its actions. Commands target the beta environment unless you specify --appRole prod.",
+		Long:    "Manage event-driven and scheduled rules in an application. Validate a definition, create it disabled, then enable it when you want future triggers to execute its actions. Beta is the default and can send real requests and messages. Use --appRole prod for production.",
 		Example: examplePrefix + "list" + exampleApp + "\n" + examplePrefix + "validate -f purchase-alert.yaml" + exampleApp,
 	}
 	p := root.PersistentFlags()
@@ -57,12 +57,12 @@ func newAutomationCmd() *cobra.Command {
 		{"list", "list", "List automations", "List rule summaries for the selected application. Use get to read the complete definition before editing.", "list --keyword purchase --status enabled", 0},
 		{"get", "get <key>", "Read an automation definition", "Read the full JSON definition, including the trigger, steps and current status. Use this output as the starting point for an update.", "get purchase_alert", 1},
 		{"validate", "validate", "Check a definition without saving it", "Check a definition for creation, update or activation. Invalid definitions return diagnostics and a nonzero exit code. Validation does not save the rule or execute its actions.", "validate -f purchase-alert.yaml --action create", 0},
-		{"create", "create", "Create an automation (disabled by default)", "Create a rule from a complete definition. Use status enabled with --confirm to activate on creation. If the result is uncertain, read the original key with get before retrying.", "create -f purchase-alert.yaml", 0},
+		{"create", "create", "Create an automation (disabled by default)", "Create a rule from a complete definition. Use Secret references for HTTP credentials. Use status enabled with --confirm to activate on creation. If the result is uncertain, read the original key with get before retrying.", "create -f purchase-alert.yaml", 0},
 		{"update", "update <key>", "Update an existing automation", "Replace the full definition, not just the fields you want to change. Start from get and preserve all other steps. Omit status to preserve the current state. For enabled rules, review the changed paths before using --confirm.", "update purchase_alert -f purchase-alert.json", 1},
 		{"enable", "enable <key>", "Enable future triggers", "Allow future matching events or scheduled times to run the rule's actions. This is not a manual run.", "enable purchase_alert --confirm", 1},
 		{"disable", "disable <key>", "Stop future triggers", "Stop new triggers without deleting the definition or its execution history.", "disable purchase_alert", 1},
-		{"retry", "retry <run-id>", "Resume from the failed step", "Uses the original inputs and destinations with current secrets. Verify the old target before confirming. Reuse the same request ID after a timeout.", "run retry 10001 --request-id retry-10001 --confirm", 1},
-		{"replay", "replay <run-id>", "Start a new run using the current schedule configuration", "Repeats even successful actions. Only failed executions of scheduled tasks are supported. Reuse the same request ID after a timeout.", "run replay 10001 --request-id replay-10001 --confirm", 1},
+		{"retry", "retry <run-id>", "Resume from the failed step", "Uses the original inputs and destinations with current secrets. Verify the old target before confirming. After a timeout, check the run before resubmitting with the same request ID.", "run retry 10001 --request-id retry-10001 --confirm", 1},
+		{"replay", "replay <run-id>", "Start a new run using the current schedule configuration", "Repeats even successful actions. Only failed executions of scheduled tasks are supported. After a timeout, check the run before resubmitting with the same request ID.", "run replay 10001 --request-id replay-10001 --confirm", 1},
 		{"runs", "list", "List execution records", "List runs for one automation key. Each runId identifies an execution for use with run get.", "run list --key purchase_alert --status FAILED", 0},
 		{"run", "get <run-id>", "Inspect a run and its action results", "Use the runId from run list. If recordReady is false, query the same ID again later; otherwise inspect run.status and run.actionResults for outcomes and failure reasons.", "run get 10001", 1},
 	} {
