@@ -1,4 +1,7 @@
-// 本地 Skill 包校验和确定性归档。上传前与下载落盘前共享路径和大小限制。
+// [INPUT]: 本地 Skill 源、忽略规则、文件及归档限制。
+// [OUTPUT]: 已校验的 Markdown 或确定性 ZIP、文件清单。
+// [POS]: validate、push 和声明式发布共享本地打包，下载仅复用通用路径保护。
+// [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 package cmd
 
 import (
@@ -28,13 +31,14 @@ import (
 )
 
 const (
-	skillEntry       = "SKILL.md"
-	maxSkillEntry    = 256 << 10
-	maxPackageFile   = 5 << 20
-	maxPackageTotal  = 20 << 20
-	maxPackageFiles  = 256
-	maxPackageZIP    = 5 << 20
-	maxArchiveBase64 = 7340032
+	skillEntry         = "SKILL.md"
+	maxSkillEntry      = 256 << 10
+	maxPackageFile     = 5 << 20
+	maxPackageTotal    = 20 << 20
+	maxPackageFiles    = 256
+	maxArchiveSegments = 16
+	maxPackageZIP      = 5 << 20
+	maxArchiveBase64   = 7340032
 )
 
 var packageNamePattern = regexp.MustCompile("^[a-z0-9]+(-[a-z0-9]+)*$")
@@ -47,6 +51,23 @@ func safePackagePath(path string) error {
 	for _, part := range strings.Split(path, "/") {
 		if strings.HasSuffix(part, ".") || strings.HasSuffix(part, " ") || isDotGitPathPart(part) {
 			return fmt.Errorf("unsafe package path %q", path)
+		}
+	}
+	return nil
+}
+
+// 本地 zip_upload 遵循 Context 的 splitArchiveSegments；通用插件下载不受 ZIP 规则限制。
+func validateSkillArchivePath(name string) error {
+	if err := safePackagePath(name); err != nil {
+		return err
+	}
+	parts := strings.Split(name, "/")
+	if len(parts) > maxArchiveSegments {
+		return fmt.Errorf("unsafe package path %q: exceeds %d segments", name, maxArchiveSegments)
+	}
+	for _, part := range parts {
+		if strings.HasPrefix(part, ".") {
+			return fmt.Errorf("unsafe package path %q: hidden path segment", name)
 		}
 	}
 	return nil
@@ -241,7 +262,8 @@ func archiveSkill(root *os.Root, lockFile string) (api.PluginSource, []string, e
 		if err != nil || name == "." {
 			return err
 		}
-		if isExcludedSkillLockPath(name, lockEntry) || excludedPackageName(d.Name()) {
+		// 与服务端忽略的 macOS 归档元数据保持一致，不将其计入清单。
+		if name == "__MACOSX" || isExcludedSkillLockPath(name, lockEntry) || excludedPackageName(d.Name()) {
 			if d.IsDir() {
 				return fs.SkipDir
 			}
@@ -258,13 +280,13 @@ func archiveSkill(root *os.Root, lockFile string) (api.PluginSource, []string, e
 			}
 			return nil
 		}
-		if ignored {
+		if ignored || strings.HasPrefix(d.Name(), "._") {
 			return nil
 		}
 		if d.Type()&os.ModeSymlink != 0 {
 			return fmt.Errorf("symlink rejected: %q", name)
 		}
-		if err := safePackagePath(name); err != nil {
+		if err := validateSkillArchivePath(name); err != nil {
 			return err
 		}
 		data, err := readPackageInput(root, filepath.FromSlash(name), maxPackageFile)
