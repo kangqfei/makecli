@@ -1,3 +1,7 @@
+// [INPUT]: 命令参数与服务端脱敏回执。
+// [OUTPUT]: 自动化声明回读结果。
+// [POS]: 命令行边界，区分标准输出和诊断流。
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 // Automation commands configure a rule and inspect its execution history.
 package cmd
 
@@ -398,14 +402,21 @@ func (o *automationOptions) execute(cmd *cobra.Command, op string, args []string
 	} else if d["status"] != want {
 		return fmt.Errorf("write accepted but expected status %s not confirmed", want)
 	}
-	if submitted != nil && !automationDefinitionConfirmed(previous, submitted, d) {
+	var defaults []string
+	if submitted != nil && !confirmAutomationFields(submitted, d, &defaults) {
 		return fmt.Errorf("write accepted but definition changes not confirmed; check automation get %s before retrying", key)
+	}
+	if len(defaults) > 0 {
+		sort.Strings(defaults)
+		if _, err := fmt.Fprintln(cmd.ErrOrStderr(), "已确认生效，服务端自动补齐字段", strings.Join(defaults, ", ")); err != nil {
+			return err
+		}
 	}
 	return printData(map[string]any{"key": key, "appKey": appKey, "status": want})
 }
 
 // Compare editable fields, not server-owned metadata such as appID and createdAt.
-func automationDefinitionConfirmed(before, want, got map[string]any) bool {
+func confirmAutomationFields(want, got map[string]any, defaults *[]string) bool {
 	fields := func(d map[string]any) map[string]any {
 		out := map[string]any{}
 		for _, k := range []string{"name", "properties"} {
@@ -418,19 +429,18 @@ func automationDefinitionConfirmed(before, want, got map[string]any) bool {
 		}
 		return out
 	}
-	return confirmedValue("", fields(before), fields(want), fields(got), false)
+	return confirmedValue("", fields(want), fields(got), false, defaults)
 }
 
-// Extra response keys are allowed, except when the previous definition shows the
-// user removed one. Omitted schedule timezones are filled in by the server.
-func confirmedValue(path string, before, want, got any, httpProperties bool) bool {
+// 只比对显式字段。HTTP body 属于调用方数据，必须完整相等。
+func confirmedValue(path string, want, got any, httpProperties bool, defaults *[]string) bool {
 	switch w := want.(type) {
 	case map[string]any:
 		g, ok := got.(map[string]any)
 		if !ok {
 			return false
 		}
-		b, _ := before.(map[string]any)
+
 		if httpProperties {
 			// The HTTP payload belongs to the caller: even a null body differs from no body.
 			body, sent := w["body"]
@@ -444,20 +454,16 @@ func confirmedValue(path string, before, want, got any, httpProperties bool) boo
 				continue
 			}
 			actual, exists := g[k]
-			if !exists && v == nil {
-				continue
-			}
+
 			isHTTPProperties := k == "properties" && w["type"] == "Make.Action.HTTP.Request" && strings.HasSuffix(path, "[]")
-			if !exists || !confirmedValue(path+"."+k, b[k], v, actual, isHTTPProperties) {
+			if !exists || !confirmedValue(path+"."+k, v, actual, isHTTPProperties, defaults) {
 				return false
 			}
 		}
-		for k := range b {
-			if path == ".properties.trigger.properties" && k == "timezone" {
-				continue
-			}
-			if _, keep := w[k]; !keep && g[k] != nil {
-				return false
+		// 仅提示安全字段名，不回显服务端新增的任意值或用户定义键。
+		for _, k := range []string{"timezone", "version", "updatedAt"} {
+			if _, sent := w[k]; !sent && g[k] != nil {
+				*defaults = append(*defaults, k)
 			}
 		}
 		return true
@@ -466,13 +472,8 @@ func confirmedValue(path string, before, want, got any, httpProperties bool) boo
 		if !ok || len(w) != len(g) {
 			return false
 		}
-		b, _ := before.([]any)
 		for i := range w {
-			var old any
-			if i < len(b) {
-				old = b[i]
-			}
-			if !confirmedValue(path+"[]", old, w[i], g[i], false) {
+			if !confirmedValue(path+"[]", w[i], g[i], false, defaults) {
 				return false
 			}
 		}

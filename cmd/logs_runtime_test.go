@@ -1,3 +1,7 @@
+// [INPUT]: 命令参数与服务端脱敏回执。
+// [OUTPUT]: 追踪号格式规范化的正反例。
+// [POS]: 命令行边界，区分标准输出和诊断流。
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package cmd
 
 import (
@@ -52,9 +56,14 @@ func TestLogsRuntimeQueriesTraceWithoutAppOrTimeAndPaginates(t *testing.T) {
 	root.AddCommand(newLogsCmd())
 	var out bytes.Buffer
 	root.SetOut(&out)
-	root.SetArgs([]string{"logs", "runtime", "--trace-id", traceID, "--output", "json"})
+	var notice bytes.Buffer
+	root.SetErr(&notice)
+	root.SetArgs([]string{"logs", "runtime", "--trace-id", "96152095-86BA-957B-3423-F1023FD2D601", "--output", "json"})
 	if err := root.Execute(); err != nil {
 		t.Fatal(err)
+	}
+	if !strings.Contains(notice.String(), "已自动规范") {
+		t.Fatal(notice.String())
 	}
 	if calls != 2 {
 		t.Fatalf("calls = %d", calls)
@@ -71,7 +80,7 @@ func TestLogsRuntimeQueriesTraceWithoutAppOrTimeAndPaginates(t *testing.T) {
 }
 
 func TestLogsRuntimeRejectsInvalidTraceWithoutRequest(t *testing.T) {
-	for _, id := range []string{"", "not-a-trace", "00000000000000000000000000000000"} {
+	for _, id := range []string{"", "not-a-trace", "00000000-0000-0000-0000-000000000000", "961-5209586ba957b3423f1023fd2d601", "00000000000000000000000000000000"} {
 		cmd := newLogsRuntimeCmd()
 		cmd.SetArgs([]string{"--trace-id", id})
 		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "trace") {

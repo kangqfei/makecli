@@ -1,3 +1,7 @@
+// [INPUT]: 命令参数与服务端脱敏回执。
+// [OUTPUT]: 自动化声明回读的正反例。
+// [POS]: 命令行边界，区分标准输出和诊断流。
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package cmd
 
 import (
@@ -311,7 +315,7 @@ func TestAutomationUpdateVerifiesReadback(t *testing.T) {
 		{"server defaults", `"name":"new","meta":{"appID":"9"},"properties":{"trigger":{"type":"Make.Trigger.Schedule","properties":{"timezone":"Asia/Shanghai","cron":"0 8 * * *"}}}`, true},
 		{"stale name", `"name":"old","properties":{"trigger":{"type":"Make.Trigger.Schedule","properties":{"cron":"0 8 * * *"}}}`, false},
 		{"stale nested field", `"name":"new","properties":{"trigger":{"type":"Make.Trigger.Schedule","properties":{"cron":"0 7 * * *"}}}`, false},
-		{"retained removed field", `"name":"new","properties":{"description":"private-old","trigger":{"type":"Make.Trigger.Schedule","properties":{"cron":"0 8 * * *"}}}`, false},
+		{"server retained omitted field", `"name":"new","properties":{"description":"private-old","trigger":{"type":"Make.Trigger.Schedule","properties":{"cron":"0 8 * * *"}}}`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			writes := 0
@@ -358,11 +362,11 @@ func TestAutomationReadbackMatchesOrderedSteps(t *testing.T) {
 	}
 	want := steps("check", "notify")
 	for _, got := range []map[string]any{steps("notify", "check"), steps("check"), steps("check", "notify", "extra")} {
-		if automationDefinitionConfirmed(nil, want, got) {
+		if confirmAutomationFields(want, got, new([]string)) {
 			t.Fatal("confirmed a different step sequence")
 		}
 	}
-	if !automationDefinitionConfirmed(nil, want, steps("check", "notify")) {
+	if !confirmAutomationFields(want, steps("check", "notify"), new([]string)) {
 		t.Fatal("expected matching step sequence")
 	}
 }
@@ -402,12 +406,24 @@ func TestAutomationHTTPBodyReadback(t *testing.T) {
 			}
 			for _, nested := range []bool{false, true} {
 				want, got := def(parse(tc.want), nested), def(parse(tc.got), nested)
-				for _, before := range []map[string]any{nil, def(parse(`{"body":{"old":1}}`), nested)} {
-					if automationDefinitionConfirmed(before, want, got) != tc.ok {
-						t.Errorf("nested=%t update=%t: expected confirmed=%t", nested, before != nil, tc.ok)
-					}
+				if confirmAutomationFields(want, got, new([]string)) != tc.ok {
+					t.Errorf("nested=%t: expected confirmed=%t", nested, tc.ok)
 				}
 			}
 		})
+	}
+}
+
+func TestAutomationDefaultsAndNull(t *testing.T) {
+	for _, path := range []string{"trigger", "properties"} {
+		def := func(p map[string]any) map[string]any { return map[string]any{"properties": map[string]any{path: p}} }
+		var defaults []string
+		want := def(map[string]any{"cron": "a", "x": nil})
+		if !confirmAutomationFields(want, def(map[string]any{"cron": "a", "x": nil, "timezone": "UTC"}), &defaults) || strings.Join(defaults, ",") != "timezone" {
+			t.Fatal(defaults)
+		}
+		if confirmAutomationFields(want, def(map[string]any{"cron": "a"}), &defaults) {
+			t.Fatal("explicit null was dropped")
+		}
 	}
 }

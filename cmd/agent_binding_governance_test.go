@@ -1,3 +1,7 @@
+// [INPUT]: 命令参数与服务端脱敏回执。
+// [OUTPUT]: 连接器引用体检的正反例。
+// [POS]: 命令行边界，区分标准输出和诊断流。
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package cmd
 
 import (
@@ -71,5 +75,27 @@ func TestBindingStatusTriFieldDecodeAndRender(t *testing.T) {
 	}
 	if legacy.BindingStatus == nil || legacy.BindingStatus.State != "pending" || legacy.BindingStatus.ReferenceStatus != "" {
 		t.Fatalf("unexpected legacy bindingStatus: %+v", legacy.BindingStatus)
+	}
+}
+
+func TestDoctorLiveSharedReference(t *testing.T) {
+	const id = "vc2_0123456789abcdef0123456789abcdef"
+	for _, status := range []string{"invalid", "valid", "unverified"} {
+		out, err := runWave(t, func(w waveRequest) any {
+			switch w.path {
+			case "agent/v1/runtime":
+				return json.RawMessage(`[{"key":"run","meta":{"online":true}}]`)
+			case "agent/v1/plugin":
+				return json.RawMessage(`{"key":"connector_gitlab","type":"toolset","status":"available","version":1}`)
+			default:
+				return json.RawMessage(`{"appKey":"shop","key":"demo","runtimeKey":"run","plugins":[{"id":"b","pluginKey":"connector_gitlab","enabled":true,"config":{"connectionId":"` + id + `","secret":"canary"},"bindingStatus":{"state":"active","referenceStatus":"` + status + `"}}]}`)
+			}
+		}, "doctor", "demo", "--app", "shop", "--output", "json")
+		if !json.Valid([]byte(out)) || strings.Contains(out, "canary") || !strings.Contains(out, id) || !strings.Contains(out, "connector_gitlab") || (err == nil) != (status == "valid") || strings.Contains(out, "FAIL") != (status != "valid") {
+			t.Fatalf("%s: %s %v", status, out, err)
+		}
+	}
+	if got := credentialChecks([]api.AgentPlugin{{Config: map[string]any{"connectionId": "canary"}}}); strings.Contains(got[0].Detail, "canary") {
+		t.Fatal("unsafe id")
 	}
 }

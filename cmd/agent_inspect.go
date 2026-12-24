@@ -1,3 +1,7 @@
+// [INPUT]: 命令参数与服务端脱敏回执。
+// [OUTPUT]: 连接器引用体检结果。
+// [POS]: 命令行边界，区分标准输出和诊断流。
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 // 可移植配置导出和无副作用的运行检查。
 package cmd
 
@@ -160,7 +164,7 @@ type agentCheck struct {
 
 func newAgentDoctorCmd() *cobra.Command {
 	var s agentScope
-	cmd := &cobra.Command{Use: "doctor <agentKey>", Short: "Check model, runtime, skills and channels without verification or writes", Args: cobra.ExactArgs(1)}
+	cmd := &cobra.Command{Use: "doctor <agentKey>", Short: "Check model, runtime, skills, credential references and channels without writes", Args: cobra.ExactArgs(1)}
 	s.flagsWithPrecheck(cmd, func(_ *cobra.Command, args []string) error {
 		return validResourceKey(args[0])
 	})
@@ -175,13 +179,19 @@ func newAgentDoctorCmd() *cobra.Command {
 		}
 		channels := projectChannels(a.Plugins, "")
 		if s.json() {
-			return writeJSON(map[string]any{"checks": checks, "channels": channels})
+			if err := writeJSON(map[string]any{"checks": checks, "channels": channels}); err != nil {
+				return err
+			}
+			return agentDoctorResult(checks)
 		}
 		fmt.Printf("%-22s %-16s %s\n", "CHECK", "STATUS", "DETAIL")
 		for _, r := range checks {
 			fmt.Printf("%-22s %-16s %s\n", r.Item, r.Status, r.Detail)
 		}
-		return renderChannels(channels)
+		if err := renderChannels(channels); err != nil {
+			return err
+		}
+		return agentDoctorResult(checks)
 	}
 	return cmd
 }
@@ -213,7 +223,7 @@ func inspectAgent(c *api.Client, a *api.Agent) ([]agentCheck, error) {
 			break
 		}
 	}
-	checks := []agentCheck{model, runtime}
+	checks := append([]agentCheck{model, runtime}, credentialChecks(a.Plugins)...)
 	for i := range a.Plugins {
 		p := &a.Plugins[i]
 		if p.PluginKey == "make_model" || strings.HasPrefix(p.PluginKey, "channel_") {
@@ -225,7 +235,7 @@ func inspectAgent(c *api.Client, a *api.Agent) ([]agentCheck, error) {
 		}
 		plugin, err := c.GetPlugin(a.AppKey, p.PluginKey, v)
 		if err != nil {
-			checks = append(checks, agentCheck{p.PluginKey, "unverified", err.Error()})
+			checks = append(checks, agentCheck{sanitizeTerminalInlineText(p.PluginKey), "unverified", "无法读取插件定义，请核对权限与插件版本"})
 			continue
 		}
 		if plugin.Type != "skill" {
@@ -241,4 +251,58 @@ func inspectAgent(c *api.Client, a *api.Agent) ([]agentCheck, error) {
 		checks = append(checks, agentCheck{p.PluginKey, status, fmt.Sprintf("%s version=%d resolved=%d enabled=%t", p.VersionPolicy, plugin.Version, p.ResolvedPluginVersion, p.Enabled)})
 	}
 	return checks, nil
+}
+
+// 读取 GetAgent 已按当前应用、助手和权限实时核验的引用，不请求密钥值或扩大保险箱权限。
+func credentialChecks(plugins []api.AgentPlugin) []agentCheck {
+	const item = "连接器 ↔ 保险箱引用完整性"
+	var checks []agentCheck
+	for i := range plugins {
+		p := &plugins[i]
+		id, _ := p.Config["connectionId"].(string)
+		if id == "" {
+			id, _ = p.Config["connection_id"].(string)
+		}
+		if id == "" {
+			continue
+		}
+		ref := ""
+		var missing []string
+		if p.BindingStatus != nil {
+			ref = p.BindingStatus.ReferenceStatus
+			missing = p.BindingStatus.Missing
+		}
+		if validateVaultConnectionID(id) != nil {
+			id = "（格式异常，已隐藏）"
+			ref = "invalid"
+		}
+		status, detail := "FAIL", "无法核验，请检查保险箱服务及访问权限后重试"
+		switch ref {
+		case "valid":
+			status, detail = "PASS", "引用有效"
+		case "invalid":
+			detail = "凭据失效、已删除或不在授权范围内，请联系管理员重新绑定有效共享凭据"
+			for _, reason := range missing {
+				switch reason {
+				case "credential_host_mismatch":
+					detail = "凭据与目标域名不符，请重新绑定匹配的共享凭据"
+				case "credential_scope_mismatch":
+					detail = "凭据不在当前应用授权范围内，请重新绑定"
+				}
+			}
+		}
+		checks = append(checks, agentCheck{item, status, fmt.Sprintf("%s %s %s", sanitizeTerminalInlineText(p.PluginKey), id, detail)})
+	}
+	if len(checks) == 0 {
+		return []agentCheck{{item, "N/A", "无共享凭据引用"}}
+	}
+	return checks
+}
+func agentDoctorResult(checks []agentCheck) error {
+	for _, check := range checks {
+		if check.Status == "FAIL" {
+			return fmt.Errorf("保险箱引用检查未通过，请按诊断结果修复")
+		}
+	}
+	return nil
 }

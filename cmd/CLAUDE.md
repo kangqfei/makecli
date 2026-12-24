@@ -2,8 +2,8 @@
 > L2 | 父级: /CLAUDE.md
 
 ## 渲染约定
-- `automation.go` 提供自动化配置、启停与执行记录查询。配置使用完整定义，更新保留启停状态。
-- `logs_runtime.go`：通过 Trace ID 查询运行日志，无需应用及时间；服务端正序分页，auto/table/json 输出并标识不完整结果。
+- `automation.go` 提供自动化配置、启停与执行记录查询。配置使用完整定义，更新保留启停状态，回读校验显式字段并允许自动补值，HTTP 请求体保持精确比对。
+- `logs_runtime.go`：接受标准追踪号或规范化历史 UUID 后查询运行日志，无需应用及时间；服务端正序分页，auto/table/json 输出并标识不完整结果。
 - `logs_deploy.go`：顶级 logs deploy，app.yaml/--app 与 HEAD/--commit-sha、--appRole beta（默认）/prod 定位任务；build 查询直接传 beta/prod，兼容旧任务环境并校验对应应用配对，JSON 输出 appRole（beta/prod）；stage=build/deploy/all；tail 默认每阶段 200，follow 默认总计 3m；单个进程 worker 负责正文、debug 和最终错误输出，stdout/stderr 阻塞仍可按 124/130 退出。
 - `logs_stages.go`：部署事件分页与末尾行截取；all 按构建、部署顺序输出，all + tail=0 + follow 先保存构建游标再扫描部署历史，两流独立取初始快照，后续及切换阶段按已保存游标续读；组合游标隔离字节偏移和事件序号并绑定任务；固定 ID 观察终态后再补拉事件，读到 completed 或后续空页才结束，构建失败后不等待不存在的部署。
 - `logs_deploy_test.go` / `logs_deploy_contract_test.go` / `logs_stages_test.go` / `logs_terminal_test.go` / `logs_pipe_test.go`：项目默认值、SHA 与应用归属、阶段选择、tail/分页/游标契约、终态补拉和 HTTP 取消；子进程走完整根命令，覆盖各阶段 stdout/stderr 阻塞、最终错误输出和鉴权指引。
@@ -164,7 +164,7 @@
 - `trace.go`: trace 顶级子命令（**Hidden**，内部排障工具）——按 `--id/-i` 与回溯窗口（`--days/-d`、`--hours/-H`（-h 归 help）、`--minutes/-m` 三者相加，全零默认 10 分钟，负值拒绝）拼 OpenObserve `/web/traces/trace-details` 直达 URL（org_identifier/stream 固定 default，from/to 为微秒级 Unix 时间戳，to=now、from=to−窗口），先回显 stdout 再经 openBrowserFunc 打开本地浏览器；基址随全局 --context 取 config.Context.TraceServerURL（dev/test → openobserve.qtech.cn，production → openobserve.qfei.cn）；traceURL/traceWindow 纯函数，nowFunc 包级可打桩
 - `trace_test.go`: 覆盖 Hidden 标记、短 flag（-i/-d/-H/-m）、URL 微秒时间戳与 from<to 生成规则、窗口合成（默认/相加/负值）、缺 --id 报错、三 context→OpenObserve 基址映射与 stdout 回显（openBrowserFunc/nowFunc 打桩）
 - `agent.go`、`agent_target.go` 负责命令分组、实际应用解析和远端输入约束。显式应用键不隐式切环境，工程默认 Beta。
-- `agent_update.go`、`agent_inspect.go` 按显式参数更新、脱敏导出和只读体检。
+- `agent_update.go`、`agent_inspect.go` 按显式参数更新、脱敏导出和只读体检，保险箱引用失效或无法核实时输出修复指引并非零退出。
 - `agent_binding.go`、`agent_channel.go` 负责单绑定和渠道状态。按插件读后写和停用 WebChat 时校验配置版本。只有 verify 触发实时核验。
 - `agent_skill.go`、`agent_skill_package.go`、`agent_skill_pull.go`、`agent_swap*.go` 调用 internal/skillscan 执行危险命令、凭证及外传指令阻断，负责应用 Skill 包预检、发布、回读、校验下载及替换。本地 ZIP 拒绝隐藏路径段和超过 16 段的路径。push 和 delete 的 JSON 结果与过程提示分流。
 - `agent_skill_regression_test.go` 覆盖离线归档拒绝、文件排除规则和单对象 JSON 输出。

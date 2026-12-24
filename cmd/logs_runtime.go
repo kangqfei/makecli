@@ -18,6 +18,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
+var legacyTraceUUID = regexp.MustCompile(`(?i)^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$`)
 var runtimeTraceID = regexp.MustCompile(`^[0-9a-fA-F]{32}$`)
 
 func newLogsRuntimeCmd() *cobra.Command {
@@ -26,7 +27,12 @@ func newLogsRuntimeCmd() *cobra.Command {
 		Use: "runtime", Short: "Read runtime logs for a trace", Args: cobra.NoArgs, SilenceUsage: true,
 		Example: "  makecli logs runtime --trace-id 9615209586ba957b3423f1023fd2d601",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if !runtimeTraceID.MatchString(traceID) || strings.Trim(traceID, "0") == "" {
+			id := strings.ToLower(traceID)
+			legacy := legacyTraceUUID.MatchString(id)
+			if legacy {
+				id = strings.ReplaceAll(id, "-", "")
+			}
+			if !runtimeTraceID.MatchString(id) || strings.Trim(id, "0") == "" {
 				return fmt.Errorf("--trace-id must be a non-zero 32-character hexadecimal trace ID")
 			}
 			format, err := resolveOutputFormat(output)
@@ -38,7 +44,12 @@ func newLogsRuntimeCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return readRuntimeLogs(cmd.Context(), client, strings.ToLower(traceID), format, cmd.OutOrStdout(), cmd.ErrOrStderr())
+			if legacy {
+				if _, err := fmt.Fprintln(cmd.ErrOrStderr(), "已自动规范为 32 位追踪号"); err != nil {
+					return err
+				}
+			}
+			return readRuntimeLogs(cmd.Context(), client, id, format, cmd.OutOrStdout(), cmd.ErrOrStderr())
 		},
 	}
 	command.Flags().StringVar(&traceID, "trace-id", "", "trace ID (required)")
