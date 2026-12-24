@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 context、encoding/json、errors、fmt、net/http、strings、time，复用 client.go 与 secret.go 的 hideBody 隔离和 redactSecretError 错误脱敏
  * [OUTPUT]: 对外提供 VaultError / VaultScope / VaultCredentialInput / VaultCredentialMetadata / VaultListResult / VaultListRequest / VaultCreateRequest / VaultReplaceRequest / VaultLifecycle* 及 Client.ListVaultCredentials / GetVaultCredential / CreateVaultCredential / ReplaceVaultCredential / DeleteVaultCredential / ListMyVaultAuthorizations / RevokeMyVaultAuthorization
- * [POS]: internal/api 的 Agent 保险箱客户端（POST /secret/v1/vault），全程只封装元数据与写删轮换接口，严禁封装明文回看（RevealCredentialField）；所有请求隔离 ?appRole=、关闭 X-Dry-Run 并强制隐藏 debug 正文
+ * [POS]: internal/api 的 Agent 保险箱客户端（POST /secret/v1/vault），仅允许明确列出的元数据与写删轮换接口，严禁封装明文回看（RevealCredentialField）；所有请求隔离 ?appRole=、关闭 X-Dry-Run 并强制隐藏 debug 正文
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 
@@ -166,6 +166,11 @@ type vaultEnvelope struct {
 func (e *vaultEnvelope) setHTTPStatus(code int) { e.httpStatus = code }
 
 func vaultDo[T any](ctx context.Context, c *Client, appKey, target string, body any, requireData bool) (*T, error) {
+	switch target {
+	case vaultTargetList, vaultTargetGet, vaultTargetCreate, vaultTargetReplace, vaultTargetDelete, vaultTargetListMyAuth, vaultTargetRevokeMyAuth:
+	default:
+		return nil, errors.New("CLI 不支持该保险箱操作")
+	}
 	var envelope vaultEnvelope
 	if err := c.vaultClient(appKey).requestContext(ctx, http.MethodPost, target, vaultPath, body, &envelope); err != nil {
 		return nil, err

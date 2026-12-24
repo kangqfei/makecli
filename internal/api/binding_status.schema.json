@@ -1,0 +1,187 @@
+{
+  "$ref": "#/components/schemas/PluginBindingStatus",
+  "components": {
+    "schemas": {
+      "PluginBindingStatus": {
+        "type": "object",
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "unconfigured",
+              "pending",
+              "active",
+              "degraded",
+              "failed",
+              "disabled"
+            ],
+            "minLength": 6,
+            "maxLength": 12,
+            "description": "绑定当前运行就绪状态。"
+          },
+          "activationId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "capabilities": {
+            "$ref": "#/components/schemas/ChannelCapabilities"
+          },
+          "missing": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "maxItems": 32
+          },
+          "collectionMode": {
+            "type": "string",
+            "enum": [
+              "trigger_only",
+              "continuous"
+            ],
+            "minLength": 10,
+            "maxLength": 12
+          },
+          "deploymentReady": {
+            "type": "boolean"
+          },
+          "agentComponentState": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "endpoint": {
+            "$ref": "#/components/schemas/PluginChannelEndpoint"
+          },
+          "feishuPublishState": {
+            "type": "string",
+            "enum": [
+              "published",
+              "pending_approval",
+              "pending_config"
+            ],
+            "minLength": 9,
+            "maxLength": 16
+          },
+          "unauditVersionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "canAutoSyncConfig": {
+            "type": "boolean"
+          },
+          "referenceStatus": {
+            "type": "string",
+            "enum": [
+              "valid",
+              "invalid",
+              "unverified",
+              "not_applicable"
+            ],
+            "minLength": 5,
+            "maxLength": 14,
+            "description": "凭据引用核验状态，与配置开关和外部连通性解耦。"
+          },
+          "connectivity": {
+            "type": "string",
+            "enum": [
+              "untested",
+              "reachable",
+              "unreachable"
+            ],
+            "minLength": 8,
+            "maxLength": 11,
+            "description": "外部目标最近一次独立探测连通性状态。"
+          },
+          "checkedAt": {
+            "type": "string",
+            "format": "date-time",
+            "minLength": 20,
+            "maxLength": 35,
+            "description": "本次引用核验时间（RFC3339）。"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "additionalProperties": false,
+        "maxProperties": 14,
+        "description": "插件绑定的实时激活、应用部署就绪度与回调端点只读状态。",
+        "examples": [
+          {
+            "state": "active",
+            "referenceStatus": "valid",
+            "connectivity": "untested",
+            "checkedAt": "2026-12-24T08:00:00Z"
+          }
+        ]
+      },
+      "ChannelCapabilities": {
+        "type": "object",
+        "properties": {
+          "receiveMentions": {
+            "type": "boolean"
+          },
+          "receiveAllMessages": {
+            "type": "boolean"
+          },
+          "receiveDirectMessages": {
+            "type": "boolean"
+          },
+          "reply": {
+            "type": "boolean"
+          },
+          "readHistory": {
+            "type": "boolean"
+          },
+          "media": {
+            "type": "boolean"
+          },
+          "streamingCard": {
+            "type": "boolean"
+          },
+          "receiveBotMentions": {
+            "type": "boolean"
+          },
+          "receiveBotMessages": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "receiveMentions",
+          "receiveAllMessages",
+          "reply",
+          "readHistory",
+          "media",
+          "streamingCard"
+        ],
+        "additionalProperties": false,
+        "maxProperties": 9,
+        "description": "已核实的外部渠道机器人实际收发与卡片能力。"
+      },
+      "PluginChannelEndpoint": {
+        "type": "object",
+        "properties": {
+          "serverURL": {
+            "type": "string",
+            "format": "uri",
+            "pattern": "^https://",
+            "minLength": 1,
+            "maxLength": 2048,
+            "description": "获权配置管理者可见的 HTTP 渠道入口地址（含 tenant、appKey、agentKey、bindingId）；不含内部连接或凭据秘密。"
+          }
+        },
+        "required": [
+          "serverURL"
+        ],
+        "additionalProperties": false,
+        "maxProperties": 1,
+        "description": "所属绑定的获权 HTTP 回调展示信息。"
+      }
+    }
+  }
+}
