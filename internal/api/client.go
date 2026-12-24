@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 context、bytes、encoding/json、errors、fmt、io、net/http、net/url、strings、time，依赖 debug.go 的 debugSink，依赖 internal/trace 的 TraceID/Traceparent
- * [OUTPUT]: 对外提供 Client 类型、ErrNotFound / ErrAuthFailed 哨兵错误、UniqueConstraintError 类型化错误（409 且 data 带 constraint 的唯一性冲突，errors.As 判定；其余 409 是业务规则拒绝，服务端 msg 原样返回）、Client.ForApp（不可变应用作用域副本）/ Option / WithDebug(on, DebugFormat) / WithHeaders / WithDryRun / WithAppRole 功能选项、New 构造函数、App（Role / PairAppKey / HostedEnv / KeyForEnv：prod/beta 配对知识收口，环境 → 承载 app key）、RoleForEnv（HostedEnv 逆映射：环境 → app 角色）、RoleProd / RoleBeta 常量 / Field / Entity / EntityProperties / UniqueConstraint / RelationEnd / RelationProperties / Relation / Schema 类型、CreateApp(key, name, properties) / UpdateApp(key, name, properties) / ListApps(page, size, filter) / DeleteApp(key) / AppDeletionStatus / GetAppDeletionStatus(Context) / GetApp(key) / GetAppContext(ctx, key) / CreateEntity(key, name, appKey, props) / ListEntities(appKey, page, size, filter) / GetEntity(appKey, key) / UpdateEntity(key, name, appKey, props) / DeleteEntity / CreateRelation(key, name, appKey, props) / UpdateRelation / ListRelations(appKey, ...) / GetRelation(appKey, key) / DeleteRelation / GetSchema(appKey) 方法。资源以 Key 为唯一标识符（英数下划线），Name 为用户可见展示名（支持中文）。Get* 方法在资源确实不存在时返回 ErrNotFound（可用 errors.Is 判定），其余错误（传输/非 not-found 业务码/解码）原样返回
+ * [OUTPUT]: 对外提供 Client 类型、ErrNotFound / ErrAuthFailed 哨兵错误、UniqueConstraintError 类型化错误（409 且 data 带 constraint 的唯一性冲突，errors.As 判定；其余 409 是业务规则拒绝，服务端 msg 原样返回）、Client.ForApp（不可变应用作用域副本）/ Option / WithDebug(on, DebugFormat) / WithHeaders / WithDryRun / WithAppRole 功能选项、New 构造函数、App（Role / PairAppKey / HostedEnv / KeyForEnv：prod/beta 配对知识收口，环境 → 承载 app key）、RoleForEnv（HostedEnv 逆映射：环境 → app 角色）、RoleProd / RoleBeta 常量 / Field / Entity / EntityProperties / UniqueConstraint / RelationEnd / RelationProperties / Relation / Schema 类型、CreateApp(key, name, properties) / UpdateApp(key, name, properties) / ListApps(page, size, filter) / DeleteApp(key) / AppDeletionStatus / GetAppDeletionStatus(Context) / GetApp(key) / GetAppContext(ctx, key) / CreateEntity(key, name, appKey, props) / ListEntities(appKey, page, size, filter)（动态数值用 json.Number） / GetEntity(appKey, key) / UpdateEntity(key, name, appKey, props) / DeleteEntity / CreateRelation(key, name, appKey, props) / UpdateRelation / ListRelations(appKey, ...) / GetRelation(appKey, key) / DeleteRelation / GetSchema(appKey) 方法。资源以 Key 为唯一标识符（英数下划线），Name 为用户可见展示名（支持中文）。Get* 方法在资源确实不存在时返回 ErrNotFound（可用 errors.Is 判定），其余错误（传输/非 not-found 业务码/解码）原样返回
  * [POS]: 已知 appKey 时通过 ForApp 副本携带 X-Make-App-Key；出站请求固定携带 X-Make-Source: cli；internal/api 的核心，封装 Make Meta Service 的 HTTP 调用；requestContext 支持取消，旧 request 委托同一路径以保持兼容；有界读取，Agent 隔离 appRole、调试正文与能力协商
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -528,6 +528,15 @@ func (c *Client) CreateEntity(key, name, appKey string, props EntityProperties) 
 		key, name, appKey, props)
 }
 
+// entityList 只给列表响应保留字段精度，不改变 GetEntity 或写入请求。
+type entityList []Entity
+
+func (list *entityList) UnmarshalJSON(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	return dec.Decode((*[]Entity)(list))
+}
+
 // ListEntities 调用 MakeService.ListResources 获取指定 App 下全部 Entity
 // filter 为可选的 CEL 表达式文本，空串时不发送 filter 字段
 // 返回 Entity 列表和服务端 total 数量
@@ -542,9 +551,9 @@ func (c *Client) ListEntities(appKey string, page, size int, filter string) ([]E
 		reqBody["filter"] = map[string]any{"expression": filter}
 	}
 	var result struct {
-		Code       int      `json:"code"`
-		Message    string   `json:"msg"`
-		Data       []Entity `json:"data"`
+		Code       int        `json:"code"`
+		Message    string     `json:"msg"`
+		Data       entityList `json:"data"`
 		Pagination struct {
 			Total int `json:"total"`
 		} `json:"pagination"`

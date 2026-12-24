@@ -135,6 +135,7 @@
 - `agent_manifest_plan.go` 仅计划显式字段更新和单绑定操作，按回执传递版本。服务端不支持预检的创建和待发布引用标明本地计划。
 - `agent_manifest_skill.go`、`agent_manifest_lock.go` 复用 Skill 预检、发布及回读，按后端、租户和实际应用原子保存非密钥映射。`agent_manifest*_test.go` 通过公开 Schema 校验进程内请求和生命周期。
 - `apply_test.go`: apply 子命令的单元测试，覆盖单文件、多文档、目录扫描、Relation 创建/更新/缺 appKey 字段错误、App+Entity+Relation 混合目录场景、uniqueConstraints 到达线缆 + extractUniqueConstraints 解析/错误
+- `diff_fields.go` 与 `diff_fields_test.go` 负责 Entity 字段的精确数值和按类型识别 Meta 回填的默认值，仅作用于 diff。apply 仍使用原清单。
 - `diff.go`: diff 子命令，对比远端 Meta Server 上 App **beta 环境**的 DSL（Entity + Relation + 唯一性约束）与本地 YAML 文件的差异——本地代码经 deploy 只推 beta、production 由 promote 发布，故基线固定 beta：client 经 api.WithAppRole(api.RoleBeta) 让旧 DSL 的 Meta 请求带 ?appRole=beta，Agent 通过无角色参数的客户端查询实际 Beta 键，无 --env 旋钮；App key 从 YAML 自动推断（Make.App key 或 Entity/Relation appKey 字段）；分页获取全部远端资源，按 Key 匹配后逐字段（key）/端点（entityKey）/唯一性约束（compareConstraints 按 name 匹配、fields 顺序敏感 slices.Equal）比对，约束差异并入 EntityDiff.Constraints 且影响 entity changed 判定；支持 -f（必选）/ --output / --max-depth（与 apply 同款，默认 2，0=不限，复用 loadManifestsFromDir，保证 diff/apply 目录展开一致）；退出码 0=无差异 1=有差异（table 与 json 模式一致，经 errDiffFound 哨兵上抛到 main 转译，不再用 os.Exit，可单测）；真实错误与 errDiffFound 哨兵均交由 reportExecuteError（errors.go 单一出口）处理——哨兵静默、真实错误打印
 - `diff_test.go`: 覆盖 diff 子命令核心逻辑的单元测试（computeDiff/computeRelationDiff/computeDiffUniqueConstraints/fetchAllEntities/fetchAllRelations/jsonDeepEqual/runDiff 错误路径），用 httptest 隔离网络
 - `schema.go`: schema 顶级子命令，按 appKey 调用 MakeService.GetResource 获取聚合 Schema（App + Entities + Relations），JSON 输出

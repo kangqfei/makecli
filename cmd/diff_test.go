@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 cmd 包内函数（包内白盒）、internal/config、internal/api、encoding/json、errors、io、net/http、net/http/httptest、os、path/filepath、strings、testing
- * [OUTPUT]: 覆盖 diff 子命令核心逻辑的单元测试（Entity + Relation + 唯一性约束 + 退出码契约：有差异返回 errDiffFound + 远端请求一律带 ?appRole=beta）
+ * [OUTPUT]: 覆盖 diff 子命令核心逻辑的单元测试（精确数值、Entity + Relation + 唯一性约束 + 退出码契约：有差异返回 errDiffFound + 远端请求一律带 ?appRole=beta）
  * [POS]: cmd 模块顶层 diff 命令的配套测试，用 httptest 隔离网络、临时文件测试差异对比；自包含 stdout 劫持验证 JSON/表格两种输出模式的退出语义
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -544,15 +544,10 @@ func TestJsonDeepEqual(t *testing.T) {
 		}
 	})
 
-	t.Run("preserves existing Entity diff compatibility on Meta float64 large integers", func(t *testing.T) {
-		// Meta API 的 ListEntities 仍按默认 float64 解码；相同大整数 9007199254740993 在本地 YAML(int) 与远端 Meta(float64) 下不得产生虚假漂移。
-		var remoteValidations map[string]any
-		if err := json.Unmarshal([]byte(`{"maximum":9007199254740993}`), &remoteValidations); err != nil {
-			t.Fatal(err)
-		}
-		localValidations := map[string]any{"maximum": 9007199254740993}
-		if !jsonDeepEqual(localValidations, remoteValidations) {
-			t.Fatal("existing Entity diff must not report false drift for identical large integer decoded via Meta float64")
+	t.Run("Entity diff preserves large integers from ListEntities", func(t *testing.T) {
+		remote := json.Number("9007199254740993")
+		if !jsonDeepEqual(int64(9007199254740993), remote) || jsonDeepEqual(int64(9007199254740992), remote) {
+			t.Fatal("large integers must compare exactly")
 		}
 	})
 

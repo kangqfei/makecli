@@ -1,4 +1,4 @@
-// 进程内驱动真实 Cobra 和 API 客户端。按路径和 X-Make-Target 从公开契约选择请求 Schema。
+// 进程内驱动真实 Cobra 和 API 客户端。按路径和 X-Make-Target 从公开契约选择请求 Schema，含 Entity 和 Agent 的精确数值比较。
 package cmd
 
 import (
@@ -2579,10 +2579,10 @@ properties:
 		hSame.compare(p, DiffSummary{Unchanged: 1})
 	})
 
-	t.Run("mixed Make.Entity and Make.Agent YAML isolates Entity legacy diff from Agent exact numeric comparison", func(t *testing.T) {
+	t.Run("mixed Make.Entity and Make.Agent YAML compares both numbers exactly", func(t *testing.T) {
 		h := newManifestHarness(t)
 		p := filepath.Join(t.TempDir(), "mixed_entity_agent.yaml")
-		writeTestFile(t, p, []byte(`type: Make.App
+		const mixed = `type: Make.App
 key: shop
 name: 商店
 ---
@@ -2606,7 +2606,8 @@ properties:
     - pluginKey: crm_sync
       config:
         overU64: !!int 18446744073709551617
-`))
+`
+		writeTestFile(t, p, []byte(mixed))
 		h.reply = func(w waveRequest) any {
 			switch {
 			case w.path == "meta/v1/entity" && w.action == "ListResources":
@@ -2618,7 +2619,7 @@ properties:
 							"key":        "seq",
 							"name":       "序号",
 							"type":       "Make.Field.Number",
-							"properties": map[string]any{"defaultValue": float64(9007199254740993)},
+							"properties": map[string]any{"defaultValue": json.Number("9007199254740993")},
 						}},
 					},
 				}}
@@ -2632,5 +2633,11 @@ properties:
 			}
 		}
 		h.compare(p, DiffSummary{Unchanged: 2})
+		// float64 曾将这两个值都舍入到 9007199254740992，导致真实差异漏报。
+		writeTestFile(t, p, []byte(strings.Replace(mixed, "9007199254740993", "9007199254740992", 1)))
+		result := h.compare(p, DiffSummary{Unchanged: 1, Changed: 1})
+		if len(result.Entities) != 1 || result.Entities[0].Status != diffChanged {
+			t.Fatalf("only Entity should change: %+v", result)
+		}
 	})
 }
