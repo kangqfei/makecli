@@ -1,5 +1,5 @@
 // [INPUT]: 本地 Skill 源、忽略规则、文件及归档限制。
-// [OUTPUT]: 已校验的 Markdown 或确定性 ZIP、文件清单。
+// [OUTPUT]: 经共享阻断规则校验的 Markdown 或确定性 ZIP、文件清单。
 // [POS]: validate、push 和声明式发布共享本地打包，下载仅复用通用路径保护。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 package cmd
@@ -28,6 +28,8 @@ import (
 	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
 	"gopkg.in/yaml.v3"
+
+	"github.com/qfeius/makecli/internal/skillscan"
 )
 
 const (
@@ -147,8 +149,8 @@ func validateMarkdown(raw []byte) error {
 	if err := validateMarkdownStructure(raw); err != nil {
 		return err
 	}
-	if err := rejectSecretText(skillEntry, string(raw)); err != nil {
-		return fmt.Errorf("invalid, sensitive or oversized SKILL.md")
+	if err := checkSkillText(skillEntry, raw); err != nil {
+		return fmt.Errorf("invalid, sensitive or oversized SKILL.md: %w", err)
 	}
 	return nil
 }
@@ -431,8 +433,8 @@ func checkSkillFile(limits *packageLimits, name string, data []byte) error {
 	if privateKeyPattern.Match(data) {
 		return fmt.Errorf("private key detected in %q", name)
 	}
-	if utf8.Valid(data) && bytes.IndexByte(data, 0) < 0 {
-		if err := rejectSecretText(fmt.Sprintf("%q", name), string(data)); err != nil {
+	if name != skillEntry && utf8.Valid(data) {
+		if err := checkSkillText(name, data); err != nil {
 			return err
 		}
 	}
@@ -445,4 +447,12 @@ func checkSkillFile(limits *packageLimits, name string, data []byte) error {
 		}
 	}
 	return nil
+}
+
+func checkSkillText(name string, data []byte) error {
+	text := string(data)
+	if hit := skillscan.Block(name, text); hit != nil {
+		return fmt.Errorf("BLOCK %s in %q line %d: %s", hit.Code, name, hit.Line, hit.Message)
+	}
+	return rejectSecretText(fmt.Sprintf("%q", name), text)
 }

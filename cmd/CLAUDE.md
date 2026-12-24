@@ -166,7 +166,7 @@
 - `agent.go`、`agent_target.go` 负责命令分组、实际应用解析和远端输入约束。显式应用键不隐式切环境，工程默认 Beta。
 - `agent_update.go`、`agent_inspect.go` 按显式参数更新、脱敏导出和只读体检。
 - `agent_binding.go`、`agent_channel.go` 负责单绑定和渠道状态。按插件读后写和停用 WebChat 时校验配置版本。只有 verify 触发实时核验。
-- `agent_skill.go`、`agent_skill_package.go`、`agent_skill_pull.go`、`agent_swap*.go` 负责应用 Skill 包预检、发布、回读、校验下载及替换。本地 ZIP 拒绝隐藏路径段和超过 16 段的路径。push 和 delete 的 JSON 结果与过程提示分流。
+- `agent_skill.go`、`agent_skill_package.go`、`agent_skill_pull.go`、`agent_swap*.go` 调用 internal/skillscan 执行危险命令、凭证及外传指令阻断，负责应用 Skill 包预检、发布、回读、校验下载及替换。本地 ZIP 拒绝隐藏路径段和超过 16 段的路径。push 和 delete 的 JSON 结果与过程提示分流。
 - `agent_skill_regression_test.go` 覆盖离线归档拒绝、文件排除规则和单对象 JSON 输出。
 - `agent_wave_test.go` 以进程内 HTTP 传输验证命令、应用范围、安全门禁和文件处理。`agent_swap_unix_test.go` 检查目录交换降级条件。
 - `agent_plugin.go` 查询应用插件目录、详情、使用方、校验并下载文件，复用到 agent skill。
