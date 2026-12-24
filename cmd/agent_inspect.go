@@ -1,5 +1,5 @@
 // [INPUT]: 命令参数与服务端脱敏回执。
-// [OUTPUT]: 连接器引用体检结果。
+// [OUTPUT]: 脱敏的助手配置、可供 diff 与 apply 使用的 Make.Agent 清单或连接器引用体检结果。
 // [POS]: 命令行边界，区分标准输出和诊断流。
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 // 可移植配置导出和无副作用的运行检查。
@@ -21,6 +21,7 @@ func newAgentExportCmd() *cobra.Command {
 	var s agentScope
 	cmd := &cobra.Command{Use: "export <agentKey>", Short: "Export portable configuration without binding IDs or secrets", Args: cobra.ExactArgs(1)}
 	format := cmd.Flags().String("output", "yaml", "yaml|json")
+	manifest := cmd.Flags().Bool("manifest", false, "export a Make.Agent manifest with appKey for diff and apply --dry-run")
 	addAgentTargetPrecheck(cmd, &s.app, func(_ *cobra.Command, args []string) error {
 		if *format != "yaml" && *format != "json" {
 			return fmt.Errorf("choose --output yaml or json")
@@ -35,7 +36,10 @@ func newAgentExportCmd() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		config := portableAgent(a)
+		config, err := exportAgentConfig(a, *manifest)
+		if err != nil {
+			return err
+		}
 		if *format == "json" {
 			return json.NewEncoder(os.Stdout).Encode(config)
 		}
@@ -110,8 +114,8 @@ func yamlSafeValue(v any) any {
 	return v
 }
 
-func portableAgent(a *api.Agent) map[string]any {
-	plugins := make([]map[string]any, 0, len(a.Plugins))
+func exportAgentConfig(a *api.Agent, manifest bool) (map[string]any, error) {
+	plugins := make([]any, 0, len(a.Plugins))
 	for i := range a.Plugins {
 		p := &a.Plugins[i]
 		cfg := cleanConfig(p.Config, "", p)
@@ -124,7 +128,31 @@ func portableAgent(a *api.Agent) map[string]any {
 		}
 		plugins = append(plugins, b)
 	}
-	return map[string]any{"key": a.Key, "name": a.Name, "description": a.Description, "prompt": a.Prompt, "runtimeKey": a.RuntimeKey, "status": a.Status, "plugins": plugins}
+	props := map[string]any{"description": a.Description, "prompt": a.Prompt, "runtimeKey": a.RuntimeKey, "status": a.Status, "plugins": plugins}
+	if !manifest {
+		props["key"], props["name"] = a.Key, a.Name
+		return props, nil
+	}
+
+	// GetAgent 已校验实际应用与请求一致。缺失的可选值不要变成清单里的无效空串。
+	if a.RuntimeKey == "" {
+		delete(props, "runtimeKey")
+	}
+	if a.Status == "" {
+		delete(props, "status")
+	}
+	if err := rejectSecretText("name", a.Name); err != nil {
+		return nil, err
+	}
+	if err := rejectSecretText("description", a.Description); err != nil {
+		return nil, err
+	}
+	// 输出前复用 diff/apply 的提示词、绑定与凭据校验，避免写出部分清单。
+	m := ResourceManifest{Type: agentType, Key: a.Key, Name: a.Name, AppKey: a.AppKey, Properties: props}
+	if _, err := parseAgentManifest(m); err != nil {
+		return nil, fmt.Errorf("cannot export Make.Agent: %w", err)
+	}
+	return map[string]any{"type": m.Type, "appKey": m.AppKey, "key": m.Key, "name": m.Name, "properties": m.Properties}, nil
 }
 
 // secretFields uses RFC 6901 pointers, including through arrays.

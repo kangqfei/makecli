@@ -1,5 +1,9 @@
 # Agent 配置与 Skill 管理变更说明
 
+## #7441 助手清单导出
+
+`agent export --manifest` 复用 `Make.Agent` 和现有脱敏流程，保留已核对的应用标识、助手键、名称和插件版本，导出前执行清单校验。默认扁平格式保持原样。YAML 与 JSON 往返测试覆盖原助手无差异、修改键和关闭网页渠道后预演新增、敏感字段剔除及高精度数值保真。
+
 ## 功能范围
 
 - **控制面传输与安全边界**：统一 Agent 控制面的实际环境 `appKey` 解析、Agent 接口 16 MiB 响应上限（不影响既有 Meta/Data/Integration 大响应）及结构化错误脱敏；`--debug` 隐藏所有凭据头并在 Agent 路径隐藏请求与响应正文；Make HTTP 请求（含 `configure verify`、Repo API）通过 `doHTTP` 统一校验可信源并禁止自动重定向，Git 推送/拉取单独经 `ValidateGitCloneURL` 与 go-git `NoFollowRedirects` 禁止首次及后续重定向并脱敏传输错误中的敏感 URL。

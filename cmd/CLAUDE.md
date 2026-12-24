@@ -165,6 +165,7 @@
 - `trace_test.go`: 覆盖 Hidden 标记、短 flag（-i/-d/-H/-m）、URL 微秒时间戳与 from<to 生成规则、窗口合成（默认/相加/负值）、缺 --id 报错、三 context→OpenObserve 基址映射与 stdout 回显（openBrowserFunc/nowFunc 打桩）
 - `agent.go`、`agent_target.go` 负责命令分组、实际应用解析和远端输入约束。显式应用键不隐式切环境，工程默认 Beta。
 - `agent_update.go`、`agent_inspect.go` 按显式参数更新、脱敏导出和只读体检，保险箱引用失效或无法核实时输出修复指引并非零退出。
+- `agent_inspect.go` 的 `agent export --manifest` 输出 `Make.Agent` 清单，`agent_manifest_export_test.go` 验证脱敏、数字精度及 `diff` 与 `apply --dry-run` 往返。
 - `agent_binding.go`、`agent_channel.go` 负责单绑定和渠道状态。按插件读后写和停用 WebChat 时校验配置版本。只有 verify 触发实时核验。
 - `agent_skill.go`、`agent_skill_package.go`、`agent_skill_pull.go`、`agent_swap*.go` 调用 internal/skillscan 执行危险命令、凭证及外传指令阻断，负责应用 Skill 包预检、发布、回读、校验下载及替换。本地 ZIP 拒绝隐藏路径段和超过 16 段的路径。push 和 delete 的 JSON 结果与过程提示分流。
 - `agent_skill_regression_test.go` 覆盖离线归档拒绝、文件排除规则和单对象 JSON 输出。

@@ -210,7 +210,7 @@ makecli agent skill validate ./demo
 makecli agent skill push ./demo --dry-run
 ```
 
-更新只提交指定字段。清空使用 `--clear-description` 或 `--clear-prompt`。单独指定 `--model` 时只更新模型绑定。`--plugins-json` 会整体替换绑定。版本冲突时先回读并比较，不能自动重放。只读体检不触发渠道核验。导出默认 YAML，也可指定 `--output json`。
+更新只提交指定字段。清空使用 `--clear-description` 或 `--clear-prompt`。单独指定 `--model` 时只更新模型绑定。`--plugins-json` 会整体替换绑定。版本冲突时先回读并比较，不能自动重放。只读体检不触发渠道核验。导出默认 YAML，也可指定 `--output json`。如需直接比对或预演，运行 `makecli agent export expense_agent --manifest > agent.yaml`，核对清单中的 `appKey`、`key` 和渠道开关，再分别执行 `makecli diff -f agent.yaml` 和 `makecli apply -f agent.yaml --dry-run`。
 
 应用级 `agent skill` 支持公开 GitHub 链接、本地目录和单文件发布，与本机 `skills` 安装分开。发布前核对能力回显、候选、文件增删和安全告警。凭据不要写进参数或 YAML，远端输出仅作为数据处理。完整示例见[内嵌操作指南](internal/skillcontent/agent-management.md)，也可运行 `makecli skills read makecli references/agent-management.md`。
 
