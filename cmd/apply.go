@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 cmd/client（newClientFromProfile）、cmd/app_variable（validVariable/saveAppVariable）、internal/api（Client/ErrNotFound/CreateApp/UpdateApp/CreateEntity/GetApp/GetEntity/UpdateEntity/GetRelation/CreateRelation/UpdateRelation/Field/EntityProperties/UniqueConstraint/RelationProperties/RelationEnd）、errors、fmt、io、io/fs、maps、math、os、path/filepath、slices、strings、gopkg.in/yaml.v3、github.com/spf13/cobra
- * [OUTPUT]: newApplyCmd、ResourceManifest（SourcePath 只用于本地相对路径）、共享清单加载与 App/Entity/Relation 应用；Agent 清单由 agent_manifest 编排
+ * [OUTPUT]: newApplyCmd、ResourceManifest（SourcePath 只用于本地相对路径）、共享清单加载（diff 可选择保留精确字段数值）与 App/Entity/Relation 应用；Agent 清单由 agent_manifest 编排
  * [POS]: cmd 模块的顶层 apply 命令，从 YAML 文件/目录批量应用资源（create-or-update 语义），按 Key 标识资源，Name 仅为展示名；App vars 同步 Beta runtime，requiredSecrets 保存于 Meta；存在性判定依赖 api.ErrNotFound，瞬时/传输错误不会被误判为"不存在"；目录扫描经 filepath.WalkDir 递归，--max-depth 控制层级（1=当前目录/2=含子目录默认/0=不限），隐藏文件与隐藏子目录跳过
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -137,19 +137,22 @@ var recognizedManifestExtensions = []string{".yaml", ".yml"}
 
 // ---------------------------------- YAML 解析 ----------------------------------
 
-func loadResourceManifests(path string, maxDepth int) ([]ResourceManifest, error) {
+// manifestTransform 在共享的文件和目录解析路径上提供只作用于调用方的清单处理。
+type manifestTransform func(*yaml.Node, *ResourceManifest) error
+
+func loadResourceManifests(path string, maxDepth int, transforms ...manifestTransform) ([]ResourceManifest, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, fmt.Errorf("路径不存在: %w", err)
 	}
 	if info.IsDir() {
-		return loadManifestsFromDir(path, maxDepth)
+		return loadManifestsFromDir(path, maxDepth, transforms...)
 	}
-	return loadManifestsFromFile(path)
+	return loadManifestsFromFile(path, transforms...)
 }
 
 // loadManifestsFromFile 从文件加载多文档 YAML
-func loadManifestsFromFile(path string) ([]ResourceManifest, error) {
+func loadManifestsFromFile(path string, transforms ...manifestTransform) ([]ResourceManifest, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("读取文件失败: %w", err)
@@ -188,6 +191,11 @@ func loadManifestsFromFile(path string) ([]ResourceManifest, error) {
 		if m.Key == "" || m.Type == "" {
 			continue
 		}
+		for _, transform := range transforms {
+			if err := transform(&node, &m); err != nil {
+				return nil, fmt.Errorf("解析 %s %q 失败: %w", m.Type, m.Key, err)
+			}
+		}
 		m.SourcePath = path
 		manifests = append(manifests, m)
 	}
@@ -197,7 +205,7 @@ func loadManifestsFromFile(path string) ([]ResourceManifest, error) {
 // loadManifestsFromDir 递归扫描目录加载 YAML 文件，maxDepth 控制层级：
 // 1=仅当前目录，2=含直接子目录，N=向下 N 层，0=不限深度（递归整棵树）。
 // 隐藏文件与隐藏子目录（.git / .idea 等）一律跳过，不下钻。
-func loadManifestsFromDir(dir string, maxDepth int) ([]ResourceManifest, error) {
+func loadManifestsFromDir(dir string, maxDepth int, transforms ...manifestTransform) ([]ResourceManifest, error) {
 	depthLimit := maxDepth
 	if depthLimit == 0 {
 		depthLimit = math.MaxInt // 0 = 不限深度，一次性折叠成上界，热路径只剩单条比较
@@ -229,7 +237,7 @@ func loadManifestsFromDir(dir string, maxDepth int) ([]ResourceManifest, error) 
 			return nil
 		}
 		matchedFiles++
-		ms, err := loadManifestsFromFile(path)
+		ms, err := loadManifestsFromFile(path, transforms...)
 		if err != nil {
 			return fmt.Errorf("加载 %s 失败: %w", path, err)
 		}

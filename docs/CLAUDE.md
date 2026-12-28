@@ -14,4 +14,6 @@ ai-changes-app-build-logs.md: logs deploy 的 beta/prod、build/deploy/all、tai
 ai-changes-daemon-context-execution.md: daemon Execution 协议接入的收尾、工具历史和租户路由修复记录
 ai-changes-preflight-dockerignore.md: preflight D2 的关键构建输入检查、规则有效性及测试记录
 
+ai-changes-entity-diff-7444.md 记录字段默认值、数值精度和 apply 隔离范围。
+
 [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md

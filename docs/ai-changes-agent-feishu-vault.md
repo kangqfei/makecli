@@ -73,3 +73,7 @@
 - `internal/api/agent_feishu_test.go`、`internal/api/vault_test.go`：覆盖 4 组飞书接口离线 JSON Schema 校验、组织预检 6 字段、`PatchBindingContext` 取消与脱敏、保险箱 401/403/404/409/503 错误矩阵、空 `data` 拒绝与轮换版本递增校验。
 - `cmd/agent_channel_feishu_test.go`、`cmd/agent_vault_test.go`、`cmd/errors_test.go`：覆盖真实 `--input stdin` 全边界矩阵、显式 `--version` 乐观锁与 409 不重试、`connector_bound`/工作负载拦截、`delete` 404 清理重试、三层作用域提示、飞书 4 模式意图与状态机、内嵌文档示例 Cobra 可执行契约及 `VaultError` JSON / 退出码 124/130。
 - 全量门禁：`go vet ./...`、`go test -race -count=1 ./...`、`golangci-lint run ./...`、`node --test "npm/*.test.js"`、跨平台编译及 Dev 真实环境端到端验收。
+
+## 2026-12-24 绑定状态校验与保险箱操作边界
+
+从 704d8ed19339290f5dc993428344c65f0f7c1b97 的公开与控制台 OpenAPI 核对并抽取 PluginBindingStatus、ChannelCapabilities 和 PluginChannelEndpoint。响应先按内嵌契约校验再解码，拒收未知字段、非法枚举和非法日期，错误不回显内容。飞书草稿测试使用合法 pending 状态，带控制字符的枚举改由契约拒收测试覆盖。保险箱客户端只允许元数据、写删轮换和本人授权操作，禁止明文回看。

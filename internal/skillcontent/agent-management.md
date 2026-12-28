@@ -22,7 +22,15 @@
 
 ## 用 YAML 管理 Beta
 
-把下面两份清单保存为同一个 `agents.yaml`。目录包要有根文件 `SKILL.md`。按实际目录和模型目录调整示例。
+已有助手可直接导出 `Make.Agent` 清单。以下示例使用已解析的应用标识。
+
+```sh
+makecli agent export assistant --manifest --context "$CTX" --profile "$PROFILE" > agents.yaml
+```
+
+先检查 `appKey` 和 `key`。复制到其他应用时改成目标应用的 `appKey`，新建副本时改用新的 `key`，按需将 `properties.plugins` 中网页渠道的 `enabled` 设为 `false`。导出不包含绑定 ID 或密钥，目标应用仍需具备相应插件和授权。之后按下文分步比对和预演。
+
+手写清单时，可把下面两份清单保存为同一个 `agents.yaml`。目录包要有根文件 `SKILL.md`。按实际目录和模型目录调整示例。
 
 ```yaml
 type: Make.AgentSkill
@@ -105,7 +113,7 @@ makecli agent disable assistant --expected-version-id "$REV" --dry-run --context
 makecli agent delete assistant --expected-version-id "$REV" --context "$CTX" --profile "$PROFILE"
 ```
 
-创建时默认停用（`agent create` 不支持 `--dry-run`），模型进入唯一启用的 `make_model` 绑定，省略 `--runtime` 由平台选择。更新只发送给出的字段，支持 `--name`、`--status`、`--runtime`、`--prompt` 或 `--prompt-file`、`--request-id`，修改/启停/删除均应先用本次回读的 `--expected-version-id "$REV"` 预检确认后再去掉 `--dry-run` 正式保存。模型变更单独执行。`--plugins-json @plugins.json` 会整体替换绑定，优先改一条。导出剔除应用归属、只读投影和密钥字段，分享前仍需检查自由文本。doctor 只读，运行服务在线不能证明部署兼容。
+创建时默认停用（`agent create` 不支持 `--dry-run`），模型进入唯一启用的 `make_model` 绑定，省略 `--runtime` 由平台选择。更新只发送给出的字段，支持 `--name`、`--status`、`--runtime`、`--prompt` 或 `--prompt-file`、`--request-id`，修改/启停/删除均应先用本次回读的 `--expected-version-id "$REV"` 预检确认后再去掉 `--dry-run` 正式保存。模型变更单独执行。`--plugins-json @plugins.json` 会整体替换绑定，优先改一条。默认导出为扁平配置，省略应用归属。`--manifest` 保留实际 `appKey` 并按 `Make.Agent` 输出，支持 YAML 和 JSON。两种方式均剔除只读投影和密钥字段，分享前仍需检查自由文本。doctor 只读，运行服务在线不能证明部署兼容。
 
 ## 目录与绑定
 

@@ -2,8 +2,8 @@
 > L2 | 父级: /CLAUDE.md
 
 ## 渲染约定
-- `automation.go` 提供自动化配置、启停与执行记录查询。配置使用完整定义，更新保留启停状态。
-- `logs_runtime.go`：通过 Trace ID 查询运行日志，无需应用及时间；服务端正序分页，auto/table/json 输出并标识不完整结果。
+- `automation.go` 提供自动化配置、启停与执行记录查询。配置使用完整定义，更新保留启停状态，回读校验显式字段并允许自动补值，HTTP 请求体保持精确比对。
+- `logs_runtime.go`：接受标准追踪号或规范化历史 UUID 后查询运行日志，无需应用及时间；服务端正序分页，auto/table/json 输出并标识不完整结果。
 - `logs_deploy.go`：顶级 logs deploy，app.yaml/--app 与 HEAD/--commit-sha、--appRole beta（默认）/prod 定位任务；build 查询直接传 beta/prod，兼容旧任务环境并校验对应应用配对，JSON 输出 appRole（beta/prod）；stage=build/deploy/all；tail 默认每阶段 200，follow 默认总计 3m；单个进程 worker 负责正文、debug 和最终错误输出，stdout/stderr 阻塞仍可按 124/130 退出。
 - `logs_stages.go`：部署事件分页与末尾行截取；all 按构建、部署顺序输出，all + tail=0 + follow 先保存构建游标再扫描部署历史，两流独立取初始快照，后续及切换阶段按已保存游标续读；组合游标隔离字节偏移和事件序号并绑定任务；固定 ID 观察终态后再补拉事件，读到 completed 或后续空页才结束，构建失败后不等待不存在的部署。
 - `logs_deploy_test.go` / `logs_deploy_contract_test.go` / `logs_stages_test.go` / `logs_terminal_test.go` / `logs_pipe_test.go`：项目默认值、SHA 与应用归属、阶段选择、tail/分页/游标契约、终态补拉和 HTTP 取消；子进程走完整根命令，覆盖各阶段 stdout/stderr 阻塞、最终错误输出和鉴权指引。
@@ -135,6 +135,7 @@
 - `agent_manifest_plan.go` 仅计划显式字段更新和单绑定操作，按回执传递版本。服务端不支持预检的创建和待发布引用标明本地计划。
 - `agent_manifest_skill.go`、`agent_manifest_lock.go` 复用 Skill 预检、发布及回读，按后端、租户和实际应用原子保存非密钥映射。`agent_manifest*_test.go` 通过公开 Schema 校验进程内请求和生命周期。
 - `apply_test.go`: apply 子命令的单元测试，覆盖单文件、多文档、目录扫描、Relation 创建/更新/缺 appKey 字段错误、App+Entity+Relation 混合目录场景、uniqueConstraints 到达线缆 + extractUniqueConstraints 解析/错误
+- `diff_fields.go` 与 `diff_fields_test.go` 负责 Entity 字段的精确数值和按类型识别 Meta 回填的默认值，仅作用于 diff。apply 仍使用原清单。
 - `diff.go`: diff 子命令，对比远端 Meta Server 上 App **beta 环境**的 DSL（Entity + Relation + 唯一性约束）与本地 YAML 文件的差异——本地代码经 deploy 只推 beta、production 由 promote 发布，故基线固定 beta：client 经 api.WithAppRole(api.RoleBeta) 让旧 DSL 的 Meta 请求带 ?appRole=beta，Agent 通过无角色参数的客户端查询实际 Beta 键，无 --env 旋钮；App key 从 YAML 自动推断（Make.App key 或 Entity/Relation appKey 字段）；分页获取全部远端资源，按 Key 匹配后逐字段（key）/端点（entityKey）/唯一性约束（compareConstraints 按 name 匹配、fields 顺序敏感 slices.Equal）比对，约束差异并入 EntityDiff.Constraints 且影响 entity changed 判定；支持 -f（必选）/ --output / --max-depth（与 apply 同款，默认 2，0=不限，复用 loadManifestsFromDir，保证 diff/apply 目录展开一致）；退出码 0=无差异 1=有差异（table 与 json 模式一致，经 errDiffFound 哨兵上抛到 main 转译，不再用 os.Exit，可单测）；真实错误与 errDiffFound 哨兵均交由 reportExecuteError（errors.go 单一出口）处理——哨兵静默、真实错误打印
 - `diff_test.go`: 覆盖 diff 子命令核心逻辑的单元测试（computeDiff/computeRelationDiff/computeDiffUniqueConstraints/fetchAllEntities/fetchAllRelations/jsonDeepEqual/runDiff 错误路径），用 httptest 隔离网络
 - `schema.go`: schema 顶级子命令，按 appKey 调用 MakeService.GetResource 获取聚合 Schema（App + Entities + Relations），JSON 输出
@@ -164,9 +165,11 @@
 - `trace.go`: trace 顶级子命令（**Hidden**，内部排障工具）——按 `--id/-i` 与回溯窗口（`--days/-d`、`--hours/-H`（-h 归 help）、`--minutes/-m` 三者相加，全零默认 10 分钟，负值拒绝）拼 OpenObserve `/web/traces/trace-details` 直达 URL（org_identifier/stream 固定 default，from/to 为微秒级 Unix 时间戳，to=now、from=to−窗口），先回显 stdout 再经 openBrowserFunc 打开本地浏览器；基址随全局 --context 取 config.Context.TraceServerURL（dev/test → openobserve.qtech.cn，production → openobserve.qfei.cn）；traceURL/traceWindow 纯函数，nowFunc 包级可打桩
 - `trace_test.go`: 覆盖 Hidden 标记、短 flag（-i/-d/-H/-m）、URL 微秒时间戳与 from<to 生成规则、窗口合成（默认/相加/负值）、缺 --id 报错、三 context→OpenObserve 基址映射与 stdout 回显（openBrowserFunc/nowFunc 打桩）
 - `agent.go`、`agent_target.go` 负责命令分组、实际应用解析和远端输入约束。显式应用键不隐式切环境，工程默认 Beta。
-- `agent_update.go`、`agent_inspect.go` 按显式参数更新、脱敏导出和只读体检。
+- `agent_update.go`、`agent_inspect.go` 按显式参数更新、脱敏导出和只读体检，保险箱引用失效或无法核实时输出修复指引并非零退出。
+- `agent_inspect.go` 的 `agent export --manifest` 输出 `Make.Agent` 清单，`agent_manifest_export_test.go` 验证脱敏、数字精度及 `diff` 与 `apply --dry-run` 往返。
 - `agent_binding.go`、`agent_channel.go` 负责单绑定和渠道状态。按插件读后写和停用 WebChat 时校验配置版本。只有 verify 触发实时核验。
-- `agent_skill.go`、`agent_skill_package.go`、`agent_skill_pull.go`、`agent_swap*.go` 负责应用 Skill 包预检、发布、回读、校验下载及替换。
+- `agent_skill.go`、`agent_skill_package.go`、`agent_skill_pull.go`、`agent_swap*.go` 调用 internal/skillscan 执行危险命令、凭证及外传指令阻断，负责应用 Skill 包预检、发布、回读、校验下载及替换。本地 ZIP 拒绝隐藏路径段和超过 16 段的路径。push 和 delete 的 JSON 结果与过程提示分流。
+- `agent_skill_regression_test.go` 覆盖离线归档拒绝、文件排除规则和单对象 JSON 输出。
 - `agent_wave_test.go` 以进程内 HTTP 传输验证命令、应用范围、安全门禁和文件处理。`agent_swap_unix_test.go` 检查目录交换降级条件。
 - `agent_plugin.go` 查询应用插件目录、详情、使用方、校验并下载文件，复用到 agent skill。
 - `agent_plugin_test.go`: httptest 验证插件目录请求、分页、权限凭证、完整 Schema、空列表和参数无请求。

@@ -102,6 +102,9 @@ type AgentPlugin struct {
 
 type BindingStatus struct {
 	State               string          `json:"state"`
+	ReferenceStatus     string          `json:"referenceStatus,omitempty"`
+	Connectivity        string          `json:"connectivity,omitempty"`
+	CheckedAt           string          `json:"checkedAt,omitempty"`
 	ActivationID        string          `json:"activationId,omitempty"`
 	Capabilities        map[string]bool `json:"capabilities,omitempty"`
 	Missing             []string        `json:"missing,omitempty"`

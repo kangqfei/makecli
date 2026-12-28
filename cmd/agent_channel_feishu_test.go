@@ -1,3 +1,7 @@
+// [INPUT]: 飞书渠道的模拟控制面响应及命令参数。
+// [OUTPUT]: 验证飞书渠道管理和合法状态下非可信文本的终端清理。
+// [POS]: 飞书渠道命令回归，非法枚举由 internal/api 拒收。
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package cmd
 
 import (
@@ -746,7 +750,7 @@ func TestAgentChannelFeishuCredentialBoundAndManualBindMatrix(t *testing.T) {
 			case "agent/v1/agent|GetResource":
 				return json.RawMessage(unboundFeishuAgent)
 			case "agent/v1/agent/plugin-binding|UpdateResource":
-				return json.RawMessage(`{"key":"demo","appKey":"shop","name":"Demo","runtimeKey":"run","configVersion":{"id":"rev2","version":2},"plugins":[{"id":"f_draft","pluginKey":"channel_feishu","enabled":false,"config":{"appId":"cli_draft"},"bindingStatus":{"state":"incomplete","missing":["encryptKey","verificationToken"]}}]}`)
+				return json.RawMessage(`{"key":"demo","appKey":"shop","name":"Demo","runtimeKey":"run","configVersion":{"id":"rev2","version":2},"plugins":[{"id":"f_draft","pluginKey":"channel_feishu","enabled":false,"config":{"appId":"cli_draft"},"bindingStatus":{"state":"pending","missing":["encryptKey","verificationToken"]}}]}`)
 			default:
 				t.Fatalf("unexpected request: %+v", w)
 				return nil
@@ -1045,7 +1049,7 @@ func TestAgentChannelFeishuTerminalSanitization(t *testing.T) {
 		return map[string]any{
 			"feishuPublishState": "published",
 			"message":            "同步" + dirty,
-			"bindingStatus":      map[string]any{"state": "active\x1b[31m"},
+			"bindingStatus":      map[string]any{"state": "active"},
 			"steps":              []map[string]any{{"key": "k1", "label": dirty, "status": "done", "detail": dirty}},
 		}
 	}, "channel", "feishu", "sync", "demo", "--app", "shop", "--context", "dev", "--output", "table")
@@ -1090,8 +1094,8 @@ func TestAgentChannelFeishuTerminalSanitization(t *testing.T) {
 						"collectionPolicy":  map[string]any{"captureMode": "continuous\x1b[31m"},
 					},
 					"bindingStatus": map[string]any{
-						"state":              "incomplete\x1b[31m",
-						"feishuPublishState": "pending\u2028_approval",
+						"state":              "pending",
+						"feishuPublishState": "pending_approval",
 						"missing":            []string{"encryptKey\x1b[31m", "token\u202e"},
 					},
 				}},

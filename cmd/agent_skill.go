@@ -1,4 +1,7 @@
-// 应用级 Skill 生命周期，独立于顶层 skills 安装命令。
+// [INPUT]: 应用级 Skill 参数、包来源与 API 回执。
+// [OUTPUT]: JSON 模式下仅最终结果写入命令输出流，发布与删除过程提示走错误流。
+// [POS]: 应用级 Skill 生命周期，独立于顶层 skills 安装命令。
+// [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 package cmd
 
 import (
@@ -87,7 +90,7 @@ func skillPushCommand() *cobra.Command {
   # Review candidate.package.manifestDigest, file changes and warnings first.
   makecli agent skill push "$PINNED_URL" --app "$APP" --expected-manifest-digest "$DIGEST" --yes
   makecli agent skill status "$REQUEST_ID" --app "$APP"`,
-		Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error { return o.run(cmd.Context()) }}
+		Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error { return o.run(cmd) }}
 	o.flagsWithPrecheck(cmd, func(cmd *cobra.Command, args []string) error {
 		if o.key != "" && !validPluginKey(o.key) {
 			return fmt.Errorf("invalid --key %q", o.key)
@@ -127,10 +130,13 @@ func skillPushCommand() *cobra.Command {
 
 var digestPattern = regexp.MustCompile("^[0-9a-f]{64}$")
 
-func (o *skillPush) run(ctx context.Context) error {
+func (o *skillPush) run(cmd *cobra.Command) error {
+	ctx := cmd.Context()
 	source := o.source
 	if source.Kind == "markdown_upload" {
-		fmt.Fprintln(os.Stderr, "Markdown upload replaces only SKILL.md. Other package files are preserved.")
+		if _, err := fmt.Fprintln(cmd.ErrOrStderr(), "Markdown upload replaces only SKILL.md. Other package files are preserved."); err != nil {
+			return err
+		}
 	}
 	c, err := newClientFromProfile()
 	if err != nil {
@@ -163,11 +169,11 @@ func (o *skillPush) run(ctx context.Context) error {
 	}
 	switch {
 	case !o.dry:
-		if err := json.NewEncoder(os.Stderr).Encode(review); err != nil {
+		if err := json.NewEncoder(cmd.ErrOrStderr()).Encode(review); err != nil {
 			return err
 		}
 	case o.json():
-		if err := writeJSON(review); err != nil {
+		if err := writeJSONTo(cmd.OutOrStdout(), review); err != nil {
 			return err
 		}
 	default:
@@ -211,14 +217,16 @@ func (o *skillPush) run(ctx context.Context) error {
 	}
 	req.RequestID = agentRequestID(o.id)
 	req.DryRun = false
-	fmt.Fprintf(os.Stderr, "Publishing requestId=%s\n", req.RequestID)
+	if _, err := fmt.Fprintf(cmd.ErrOrStderr(), "Publishing requestId=%s\n", req.RequestID); err != nil {
+		return err
+	}
 	receipt, err := publishSkill(ctx, c, req)
 	if err != nil {
 		return err
 	}
 	if o.json() {
 		review.PluginWriteResult = receipt
-		return writeJSON(review)
+		return writeJSONTo(cmd.OutOrStdout(), review)
 	}
 	return renderSkillWriteResult(receipt)
 }
@@ -385,7 +393,7 @@ func skillDeleteCommand() *cobra.Command {
 		if p.Type != "skill" || p.Version != *version || p.Usage == nil || !digestPattern.MatchString(p.Usage.ImpactDigest) {
 			return fmt.Errorf("expected Skill version or impact digest unavailable")
 		}
-		if err := json.NewEncoder(os.Stderr).Encode(p.Usage); err != nil {
+		if err := json.NewEncoder(cmd.ErrOrStderr()).Encode(p.Usage); err != nil {
 			return err
 		}
 		if !*yes {
@@ -401,7 +409,7 @@ func skillDeleteCommand() *cobra.Command {
 			return fmt.Errorf("skill deletion receipt mismatch")
 		}
 		if s.json() {
-			return writeJSON(result)
+			return writeJSONTo(cmd.OutOrStdout(), result)
 		}
 		return renderSkillDeleteResult(result)
 	}

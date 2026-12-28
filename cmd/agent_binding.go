@@ -226,6 +226,15 @@ func renderBindingInfo(b *api.AgentPlugin) error {
 	}
 	if b.BindingStatus != nil {
 		rows = append(rows, []string{"State", firstNonEmpty(b.BindingStatus.State, "-")})
+		if b.BindingStatus.ReferenceStatus != "" {
+			rows = append(rows, []string{"Reference Status", b.BindingStatus.ReferenceStatus})
+		}
+		if b.BindingStatus.Connectivity != "" {
+			rows = append(rows, []string{"Connectivity", b.BindingStatus.Connectivity})
+		}
+		if b.BindingStatus.CheckedAt != "" {
+			rows = append(rows, []string{"Checked At", b.BindingStatus.CheckedAt})
+		}
 		if len(b.BindingStatus.Missing) > 0 {
 			rows = append(rows, []string{"Missing", strings.Join(b.BindingStatus.Missing, ", ")})
 		}

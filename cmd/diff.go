@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 依赖 cmd/client（newClientFromProfile）、internal/api（Client/WithAppRole/RoleBeta/GetApp/ListEntities/ListRelations/Entity/Relation/UniqueConstraint/RelationProperties/RelationEnd）、cmd/apply（loadManifestsFromFile/Dir/ResourceManifest/getFieldMap/extractUniqueConstraints）、cmd/output（resolveOutputFormat/writeJSON）、encoding/json、errors、fmt、reflect、slices、sort、strings
+ * [INPUT]: 依赖 cmd/diff_fields（prepareEntityDiff/fieldSettingsEqual）、cmd/client（newClientFromProfile）、internal/api（Client/WithAppRole/RoleBeta/GetApp/ListEntities/ListRelations/Entity/Relation/UniqueConstraint/RelationProperties/RelationEnd）、cmd/apply（loadManifestsFromFile/Dir/ResourceManifest/getFieldMap/extractUniqueConstraints）、cmd/output（resolveOutputFormat/writeJSON）、encoding/json、errors、fmt、reflect、slices、sort、strings
  * [OUTPUT]: newDiffCmd、errDiffFound。DiffResult 仅在有 Agent 清单时附加对应的比较结果
  * [POS]: cmd 模块的顶层 diff 命令，对比远端 Meta Server 上 App 的 beta 环境 DSL（Entity + Relation + 唯一性约束）与本地 YAML 文件的差异——本地代码经 deploy 只推 beta，故基线固定是 beta（client 带 WithAppRole(RoleBeta)，无 --env 旋钮）；Entity 按 Key 匹配，Field 按 Key、唯一性约束按 name（字段顺序敏感）匹配；有差异时返回 errDiffFound（由 Execute 转译为退出码 1），实现 CI 漂移门禁；目录扫描与 apply 同款 --max-depth（默认 2，0=不限），确保 diff/apply 对「哪些文件构成 app」判定一致
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
@@ -146,7 +146,7 @@ func (o manifestOptions) runDiff(ctx context.Context, path, output string, maxDe
 		return err
 	}
 
-	resources, err := loadResourceManifests(path, maxDepth)
+	resources, err := loadResourceManifests(path, maxDepth, prepareEntityDiff)
 	if err != nil {
 		return err
 	}
@@ -607,51 +607,29 @@ func fieldChanges(local localField, remote api.Field) string {
 	if local.Type != remote.Type {
 		return fmt.Sprintf("type: %s → %s", remote.Type, local.Type)
 	}
-	// Properties 深度对比（JSON 归一化解决 int/float64 差异）
-	if !jsonDeepEqual(local.Properties, remote.Properties) {
+	props, validations := fieldDefaults(local.Type)
+	if !fieldSettingsEqual(local.Properties, remote.Properties, props) {
 		return "properties changed"
 	}
-	if !jsonDeepEqual(local.Validations, remote.Validations) {
+	if !fieldSettingsEqual(local.Validations, remote.Validations, validations) {
 		return "validations changed"
 	}
 	return ""
 }
 
-// jsonDeepEqual 通过 JSON 序列化归一化后对比，解决 YAML int vs JSON float64 的类型差异（供原有 Entity/Relation diff 沿用）。
-func jsonDeepEqual(a, b any) bool {
-	na := normalize(a)
-	nb := normalize(b)
-	return reflect.DeepEqual(na, nb)
-}
-
-// normalize 通过 JSON 往返消除原有 Meta 动态字段的类型差异。
-func normalize(v any) any {
-	if v == nil {
-		return nil
-	}
-	data, err := json.Marshal(v)
-	if err != nil {
-		return v
-	}
-	var out any
-	if err := json.Unmarshal(data, &out); err != nil {
-		return v
-	}
-	return out
-}
-
-// canonicalNumber 保留精确 JSON 数值表示并与普通 string 类型隔离，供输入与响应两端均保留精度的 Agent 动态配置对比使用。
+// canonicalNumber 保持精确数值和普通字符串的类型区别。
 type canonicalNumber string
 
-// agentConfigDeepEqual 专用于 Agent 插件动态配置比较，两端均经 UseNumber/AST 保留原始数字精度，
-// 避免超 2^53 整数、超 64 位整数与高精度小数在 float64 归一化中丢失精度导致 diff 漏报。
 func agentConfigDeepEqual(a, b any) bool {
-	na := normalizeAgentConfig(a)
-	nb := normalizeAgentConfig(b)
-	return reflect.DeepEqual(na, nb)
+	return jsonDeepEqual(a, b)
 }
 
-func normalizeAgentConfig(v any) any {
+// jsonDeepEqual 让 Entity 和 Agent 共用精确数值比较，避免经 float64 舍入吞掉真实变更。
+func jsonDeepEqual(a, b any) bool {
+	return reflect.DeepEqual(normalizeExactJSON(a), normalizeExactJSON(b))
+}
+
+func normalizeExactJSON(v any) any {
 	if v == nil {
 		return nil
 	}

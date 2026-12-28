@@ -1,5 +1,5 @@
 // [INPUT]: cmd 包内的 agent update / configure verify / whoami / doctor / resolveProfile / newRepoClientFromProfile / pushHead / fetchDeployBranch / publishSkill / wrapFeishuPollError / wrapFeishuWriteOutcomeError / reportExecuteError
-// [OUTPUT]: 回归验证 TC-101（正常过期、畸形 iat+过期 exp、exp<=0、畸形 exp 在 verify/agent update 均零请求拦截；不切备用账号；短时会话经统一时钟自然到期；Git push/fetch 在 CreateRepository 后与 /info/refs 发现后到期拦截；模拟服务器分别让 GetApp 与 UpdateAgent 返回 HTTP 401 均输出合法 JSON 与登录恢复引导且脱敏回显凭证；publishSkill 发包前过期不提示查 status；Feishu 轮询 401 先给续凭证再留续查；真实 outcome=unknown/502 不被鉴权提示覆盖）。
+// [OUTPUT]: 回归验证 TC-101（正常过期、畸形 iat+过期 exp、exp<=0、畸形 exp 在 verify/agent update 均零请求拦截；不切备用账号；短时会话经统一时钟自然到期；Git push/fetch 在 CreateRepository 后与 /info/refs 发现后到期拦截；模拟服务器分别让 GetApp 与 UpdateAgent 返回 HTTP 401 均输出合法 JSON 与登录恢复引导且脱敏回显凭证；publishSkill 区分命令输出与错误流，发包前过期不提示查 status；Feishu 轮询 401 先给续凭证再留续查；真实 outcome=unknown/502 不被鉴权提示覆盖）。
 // [POS]: cmd 模块本地 JWT 过期 fail-closed 与鉴权错误呈现的端到端单元测试。
 // [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 package cmd
@@ -903,6 +903,27 @@ func TestWhoamiAutoReloginAndDoctorDetectExpiredJWT(t *testing.T) {
 }
 
 func TestSkillPushRunExpiryBeforePublishAndPostSendRedirect(t *testing.T) {
+	runPush := func(t *testing.T, id string) (string, error) {
+		t.Helper()
+		oldOut := resolvedOutput
+		t.Cleanup(func() { resolvedOutput = oldOut })
+		var stdout, stderr bytes.Buffer
+		cmd := newAgentCmd()
+		cmd.PersistentPreRun = func(c *cobra.Command, _ []string) { resolveInvokedOutput(c) }
+		cmd.SilenceErrors, cmd.SilenceUsage = true, true
+		cmd.SetOut(&stdout)
+		cmd.SetErr(&stderr)
+		cmd.SetArgs([]string{
+			"skill", "push", "gh:org/repo",
+			"--app", "shop_beta_", "--yes",
+			"--request-id", id, "--output", "json",
+		})
+		err := cmd.Execute()
+		if stdout.Len() != 0 {
+			t.Fatalf("unexpected stdout on failed push: %s", stdout.String())
+		}
+		return stderr.String(), err
+	}
 	digest := strings.Repeat("a", 64)
 	readyCandidate := map[string]any{
 		"name":        "Demo",
@@ -968,22 +989,7 @@ func TestSkillPushRunExpiryBeforePublishAndPostSendRedirect(t *testing.T) {
 		}
 		stubMetaServer(t, "")
 
-		oldOut := resolvedOutput
-		t.Cleanup(func() { resolvedOutput = oldOut })
-		var runErr error
-		stderr := captureStderr(t, func() {
-			cmd := newAgentCmd()
-			cmd.PersistentPreRun = func(c *cobra.Command, _ []string) { resolveInvokedOutput(c) }
-			cmd.SetOut(&bytes.Buffer{})
-			cmd.SetErr(&bytes.Buffer{})
-			cmd.SetArgs([]string{
-				"skill", "push", "gh:org/repo",
-				"--app", "shop_beta_", "--yes",
-				"--request-id", "pub_unsent_42",
-				"--output", "json",
-			})
-			runErr = cmd.Execute()
-		})
+		stderr, runErr := runPush(t, "pub_unsent_42")
 
 		if !errors.Is(runErr, api.ErrAuthFailed) {
 			t.Fatalf("expected api.ErrAuthFailed, got: %v", runErr)
@@ -1071,22 +1077,7 @@ func TestSkillPushRunExpiryBeforePublishAndPostSendRedirect(t *testing.T) {
 			}
 			stubMetaServer(t, "")
 
-			oldOut := resolvedOutput
-			t.Cleanup(func() { resolvedOutput = oldOut })
-			var runErr error
-			stderr := captureStderr(t, func() {
-				cmd := newAgentCmd()
-				cmd.PersistentPreRun = func(c *cobra.Command, _ []string) { resolveInvokedOutput(c) }
-				cmd.SetOut(&bytes.Buffer{})
-				cmd.SetErr(&bytes.Buffer{})
-				cmd.SetArgs([]string{
-					"skill", "push", "gh:org/repo",
-					"--app", "shop_beta_", "--yes",
-					"--request-id", "pub_redirect_77",
-					"--output", "json",
-				})
-				runErr = cmd.Execute()
-			})
+			stderr, runErr := runPush(t, "pub_redirect_77")
 
 			if runErr == nil || errors.Is(runErr, api.ErrAuthFailed) {
 				t.Fatalf("expected non-auth redirect refusal error, got: %v", runErr)
