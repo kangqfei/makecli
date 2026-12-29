@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 cmd/diff、cmd/diff_fields、cmd/diff_test、internal/api、encoding/json、errors、strings、testing
- * [OUTPUT]: Entity 字段默认值、显式变化和精确数值的回归测试
+ * [OUTPUT]: Entity 字段默认值、查询派生属性、显式变化和精确数值的回归测试
  * [POS]: 通过模拟 Meta 响应验证真实 YAML 加载及 diff 退出语义
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -59,6 +59,10 @@ func TestFieldExplicitDifferences(t *testing.T) {
 		{"explicit zero", "Number", config{"precision": 0}, config{"precision": 2}, false},
 		{"remote zero", "Number", nil, config{"precision": 0}, false},
 		{"zero minimum", "Number", nil, config{"minimum": 0}, true},
+		{"currency lower bound", "Currency", nil, config{"minimum": -1}, true},
+		{"explicit maximum", "Number", config{"maximum": 9}, config{"maximum": json.Number("9999999999999.9999999999")}, true},
+		{"percent maximum", "Percent", nil, config{"maximum": json.Number("999999999999.999998")}, true},
+		{"lookup validation stays explicit", "Lookup", nil, config{"targetFieldType": "Make.Field.Text"}, true},
 		{"null vs absent", "Text", config{"maxLength": nil}, nil, true},
 		{"sibling default with drift", "Text", nil, config{"maxLength": 199, "isRequired": false}, true},
 		{"type specific length", "TextArea", nil, config{"maxLength": 200}, true},
@@ -146,5 +150,57 @@ properties:
 	got := extractLocalFields(loaded[0])
 	if _, ok := got[0].Validations["maximum"].(float64); !ok || got[0].Properties["precision"] != 0 || got[1].Validations != nil {
 		t.Fatalf("apply manifest changed: %#v", got)
+	}
+}
+
+func TestFieldReadbackProperties(t *testing.T) {
+	type config = map[string]any
+	lookup := func(target string) config {
+		return config{"relationKey": "store_orders", "targetFieldKey": target}
+	}
+	projected := lookup("name")
+	projected["targetFieldType"] = "Make.Field.Text"
+	rule := func(code any) config {
+		return config{"rule": config{"digit": 4, "code": code}}
+	}
+	id := config{"rule": config{"digit": 4}}
+	issued := rule(json.Number("517"))
+	for _, tc := range []struct {
+		name, kind    string
+		local, remote config
+		changed       bool
+	}{
+		{"derived type omitted", "Lookup", lookup("name"), projected, false},
+		{"derived type explicit", "Lookup", projected, projected, false},
+		{"explicit type missing remotely", "Lookup", projected, lookup("name"), true},
+		{"explicit type changed", "Lookup", config{"targetFieldType": "Make.Field.Number"}, config{"targetFieldType": "Make.Field.Text"}, true},
+		{"explicit null", "Lookup", config{"targetFieldType": nil}, config{"targetFieldType": "Make.Field.Text"}, true},
+		{"different target", "Lookup", lookup("city"), projected, true},
+		{"different relation", "Lookup", config{"relationKey": "other", "targetFieldKey": "name"}, projected, true},
+		{"different sort", "Lookup", config{"sortByFieldKey": "created"}, config{"sortByFieldKey": "modified", "targetFieldType": "Make.Field.Text"}, true},
+		{"different transform", "Lookup", config{"transform": config{"separator": ","}}, config{"transform": config{"separator": ";"}, "targetFieldType": "Make.Field.Text"}, true},
+		{"unknown property", "Lookup", nil, config{"targetFieldType": "Make.Field.Text", "extra": false}, true},
+		{"not a lookup", "Text", nil, config{"targetFieldType": "Make.Field.Text"}, true},
+		{"initial counter", "ID", id, rule(json.Number("0")), false},
+		{"advanced counter", "ID", id, issued, false},
+		{"explicit counter", "ID", rule(0), rule(1), true},
+		{"explicit null counter", "ID", rule(nil), rule(0), true},
+		{"missing rule", "ID", nil, rule(0), true},
+		{"different digit", "ID", config{"rule": config{"digit": 5}}, rule(0), true},
+		{"different suffix", "ID", config{"rule": config{"digit": 4, "suffix": "Z"}}, issued, true},
+		{"different prefix", "ID", config{"rule": config{"digit": 4, "prefix": "A"}}, rule(0), true},
+		{"unknown nested setting", "ID", id, config{"rule": config{"digit": 4, "code": 0, "other": false}}, true},
+		{"other rule", "Custom", id, rule(0), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kind := "Make.Field." + tc.kind
+			got := fieldChanges(localField{Type: kind, Properties: tc.local}, api.Field{Type: kind, Properties: tc.remote})
+			if (got != "") != tc.changed {
+				t.Fatalf("changed=%t, got %q", tc.changed, got)
+			}
+		})
+	}
+	if projected["targetFieldType"] != "Make.Field.Text" || len(getFieldMap(id, "rule")) != 1 || getFieldMap(issued, "rule")["code"] != json.Number("517") {
+		t.Fatal("diff mutated its input")
 	}
 }

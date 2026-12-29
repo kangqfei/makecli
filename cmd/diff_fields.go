@@ -1,6 +1,6 @@
 /**
- * [INPUT]: 依赖 fmt、encoding/json、gopkg.in/yaml.v3、cmd/apply、cmd/agent_manifest_input 和 cmd/diff 的数值比较
- * [OUTPUT]: fieldDefaults、fieldSettingsEqual、prepareEntityDiff
+ * [INPUT]: 依赖 fmt、encoding/json、maps、gopkg.in/yaml.v3、cmd/apply、cmd/agent_manifest_input 和 cmd/diff 的数值比较
+ * [OUTPUT]: fieldDefaults、fieldPropertiesForDiff、fieldSettingsEqual、prepareEntityDiff
  * [POS]: Entity diff 专用，识别 Meta 回填的字段配置，保留本地精确数字
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -10,6 +10,7 @@ package cmd
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 
 	"gopkg.in/yaml.v3"
 )
@@ -49,6 +50,29 @@ func fieldDefaults(kind string) (properties, validations map[string]any) {
 		return nil, nil
 	}
 	return properties, validations
+}
+
+// fieldPropertiesForDiff 只剔除本地未声明的只读派生值和运行计数。
+// 保留完整的关系、目标键和编码规则，不能把显式 null 当作省略。
+func fieldPropertiesForDiff(kind string, local, remote map[string]any) map[string]any {
+	switch kind {
+	case "Make.Field.Lookup":
+		// Meta 按关系对端字段推导类型，保存配置时清空。
+		if _, declared := local["targetFieldType"]; !declared {
+			remote = maps.Clone(remote)
+			delete(remote, "targetFieldType")
+		}
+	case "Make.Field.ID":
+		// 发号器从 0 开始递增。只有本地声明了 rule 且省略 code 时才忽略计数。
+		rule, stored := getFieldMap(local, "rule"), getFieldMap(remote, "rule")
+		if _, declared := rule["code"]; rule != nil && !declared && stored != nil {
+			remote = maps.Clone(remote)
+			stored = maps.Clone(stored)
+			delete(stored, "code")
+			remote["rule"] = stored
+		}
+	}
+	return remote
 }
 
 // fieldSettingsEqual 将 nil 和空对象视为无配置。仅允许远端补齐本地省略的默认键。

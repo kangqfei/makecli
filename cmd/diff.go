@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 依赖 cmd/diff_fields（prepareEntityDiff/fieldSettingsEqual）、cmd/client（newClientFromProfile）、internal/api（Client/WithAppRole/RoleBeta/GetApp/ListEntities/ListRelations/Entity/Relation/UniqueConstraint/RelationProperties/RelationEnd）、cmd/apply（loadManifestsFromFile/Dir/ResourceManifest/getFieldMap/extractUniqueConstraints）、cmd/output（resolveOutputFormat/writeJSON）、encoding/json、errors、fmt、reflect、slices、sort、strings
+ * [INPUT]: 依赖 cmd/diff_fields（prepareEntityDiff/fieldPropertiesForDiff/fieldSettingsEqual）、cmd/client（newClientFromProfile）、internal/api（Client/WithAppRole/RoleBeta/GetApp/ListEntities/ListRelations/Entity/Relation/UniqueConstraint/RelationProperties/RelationEnd）、cmd/apply（loadManifestsFromFile/Dir/ResourceManifest/getFieldMap/extractUniqueConstraints）、cmd/output（resolveOutputFormat/writeJSON）、encoding/json、errors、fmt、reflect、slices、sort、strings
  * [OUTPUT]: newDiffCmd、errDiffFound。DiffResult 仅在有 Agent 清单时附加对应的比较结果
  * [POS]: cmd 模块的顶层 diff 命令，对比远端 Meta Server 上 App 的 beta 环境 DSL（Entity + Relation + 唯一性约束）与本地 YAML 文件的差异——本地代码经 deploy 只推 beta，故基线固定是 beta（client 带 WithAppRole(RoleBeta)，无 --env 旋钮）；Entity 按 Key 匹配，Field 按 Key、唯一性约束按 name（字段顺序敏感）匹配；有差异时返回 errDiffFound（由 Execute 转译为退出码 1），实现 CI 漂移门禁；目录扫描与 apply 同款 --max-depth（默认 2，0=不限），确保 diff/apply 对「哪些文件构成 app」判定一致
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
@@ -608,7 +608,8 @@ func fieldChanges(local localField, remote api.Field) string {
 		return fmt.Sprintf("type: %s → %s", remote.Type, local.Type)
 	}
 	props, validations := fieldDefaults(local.Type)
-	if !fieldSettingsEqual(local.Properties, remote.Properties, props) {
+	remoteProps := fieldPropertiesForDiff(local.Type, local.Properties, remote.Properties)
+	if !fieldSettingsEqual(local.Properties, remoteProps, props) {
 		return "properties changed"
 	}
 	if !fieldSettingsEqual(local.Validations, remote.Validations, validations) {
